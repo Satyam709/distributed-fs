@@ -35,7 +35,7 @@ func (h *MetadataServiceHandler) CommitChunk(ctx context.Context, req *pb.Commit
 	if err != nil {
 		h.deps.Logger.Warn("cannot check chunk locations after commit", "chunkID", req.ChunkId, "err", err.Error())
 	} else if len(locations) < h.deps.ReplicationFactor {
-		h.deps.Scheduler.ScheduleRepairForChunk(req.ChunkId)
+		h.deps.Scheduler.RequestRepair(req.ChunkId)
 	}
 
 	return &pb.CommitChunkResponse{Success: true}, nil
@@ -85,8 +85,8 @@ func (h *MetadataServiceHandler) ReportCorruption(ctx context.Context, req *pb.R
 		return nil, status.Errorf(codes.Internal, "error proposing eviction command: %v", err)
 	}
 
-	// If chunk is now under-replicated, schedule repair.
-	h.deps.Scheduler.ScheduleRepairForChunk(req.ChunkId)
+	// If the chunk is now under-replicated, queue it for repair (non-blocking).
+	h.deps.Scheduler.RequestRepair(req.ChunkId)
 
 	return &pb.ReportCorruptionResponse{Success: true}, nil
 }

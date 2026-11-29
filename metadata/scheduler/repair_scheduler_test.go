@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -47,6 +48,19 @@ type recordingProposer struct {
 	mu       sync.Mutex
 	leader   bool
 	proposed []fsm.MetadataCommand
+	failNext map[fsm.MetadataCmdType]int // proposals of a type to reject unapplied
+}
+
+var errInjected = errors.New("injected proposal failure")
+
+// failOnce makes the next proposal of typ fail without being applied.
+func (p *recordingProposer) failOnce(typ fsm.MetadataCmdType) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.failNext == nil {
+		p.failNext = map[fsm.MetadataCmdType]int{}
+	}
+	p.failNext[typ]++
 }
 
 func (p *recordingProposer) IsLeader() bool {
@@ -57,6 +71,11 @@ func (p *recordingProposer) IsLeader() bool {
 
 func (p *recordingProposer) Propose(cmd fsm.MetadataCommand) error {
 	p.mu.Lock()
+	if p.failNext[cmd.Type] > 0 {
+		p.failNext[cmd.Type]--
+		p.mu.Unlock()
+		return errInjected
+	}
 	p.proposed = append(p.proposed, cmd)
 	p.mu.Unlock()
 	return applyCommand(p.fsm, cmd)
@@ -544,6 +563,164 @@ func TestOnJobComplete_StaleReportsAreIgnored(t *testing.T) {
 func TestOnJobComplete_UnknownJob(t *testing.T) {
 	h := newHarness(t)
 	assert.ErrorIs(t, h.rs.OnJobComplete("ghost", true, ""), fsm.ErrJobNotFound)
+}
+
+func TestOnJobComplete_ReplicaRegisteredEvenIfClosingFails(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b")
+	h.createJob("j1", "c1", "a", "c")
+	h.rs.DispatchForNode("a")
+	h.prop.failOnce(fsm.CmdUpdateRepairJob)
+
+	require.Error(t, h.rs.OnJobComplete("j1", true, ""))
+
+	ck, err := h.fsm.GetChunk("c1")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a", "b", "c"}, ck.Replicas, "the replica is registered first")
+	assert.Equal(t, fsm.RepairStatusInProgress, h.job("j1").Status)
+
+	// The unclosed job times out and its retry finds nothing left to do.
+	h.clock.Set(t0.Add(2*time.Minute + time.Second))
+	h.rs.Tick()
+	h.clock.Set(t0.Add(3 * time.Minute))
+	h.rs.Tick()
+
+	assert.Equal(t, fsm.RepairStatusDone, h.job("j1").Status)
+	assert.Empty(t, h.prop.ofType(fsm.CmdCreateRepairJob), "no extra copy is scheduled")
+}
+
+// ---------------------------------------------------------------------------
+// Reclaiming stalled jobs
+// ---------------------------------------------------------------------------
+
+func TestTick_ReclaimsPendingJobWithDeadSource(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b")
+	h.createJob("j1", "c1", "a", "c")
+	h.killNode("a") // the source dies before it ever heartbeats the job
+
+	h.rs.Tick()
+
+	job := h.job("j1")
+	assert.Equal(t, fsm.RepairStatusFailed, job.Status)
+	assert.Equal(t, uint64(1), job.Attempts)
+
+	// After the backoff the chunk converges to RF from the surviving source.
+	h.clock.Set(t0.Add(3 * time.Second))
+	h.rs.Tick()
+
+	active := h.fsm.ActiveRepairJobs("c1")
+	require.Len(t, active, 2, "RF=3 with one live replica needs two copies")
+	for _, j := range active {
+		assert.Equal(t, "b", j.SourceNodeID)
+	}
+	assert.NotEqual(t, fsm.RepairStatusPending, h.job("j1").Status, "the stale job must not linger as active")
+}
+
+func TestTick_ReclaimsUndispatchedPendingAfterTimeout(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b")
+	h.createJob("j1", "c1", "a", "c") // a is alive but never heartbeats
+
+	h.clock.Set(t0.Add(time.Minute))
+	h.rs.Tick()
+	require.Equal(t, fsm.RepairStatusPending, h.job("j1").Status)
+
+	now := t0.Add(2*time.Minute + time.Second)
+	h.clock.Set(now)
+	h.rs.Tick()
+
+	job := h.job("j1")
+	assert.Equal(t, fsm.RepairStatusFailed, job.Status)
+	assert.Equal(t, uint64(1), job.Attempts)
+	assert.Equal(t, now.Add(2*time.Second), job.NextAttemptAt)
+}
+
+// ---------------------------------------------------------------------------
+// Repair requests and concurrency
+// ---------------------------------------------------------------------------
+
+func TestRequestRepair_DoesNotWaitForPlanning(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b", "c")
+	h.rs.Tick() // the initial rescan finds nothing; the next is not due for 60s
+	h.apply(fsm.CmdEvictChunkFromNode, fsm.CommandEvictChunkFromNode{ChunkID: "c1", NodeID: "c", EvictedAt: t0})
+
+	h.rs.planMu.Lock() // simulate a long tick in progress
+	done := make(chan struct{})
+	go func() {
+		h.rs.RequestRepair("c1")
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("RequestRepair waited for planMu")
+	}
+	h.rs.planMu.Unlock()
+	assert.Empty(t, h.prop.ofType(fsm.CmdCreateRepairJob))
+
+	h.clock.Set(t0.Add(time.Second))
+	h.rs.Tick()
+
+	assert.Len(t, h.prop.ofType(fsm.CmdCreateRepairJob), 1)
+	assert.Len(t, h.activeTargets("c1"), 1)
+}
+
+func TestRequestRepair_WakesTickLoop(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b")
+	cfg := testConfig(h.clock)
+	cfg.TickInterval = time.Hour // only the wake-up can plan the request
+	rs := NewRepairScheduler(h.prop, h.fsm, placement.LeastLoadedStrategy{}, placement.MostFreeSpaceStrategy{}, cfg)
+	rs.Start(context.Background())
+	defer rs.Stop()
+
+	rs.RequestRepair("c1")
+
+	assert.Eventually(t, func() bool {
+		return len(h.prop.ofType(fsm.CmdCreateRepairJob)) == 1
+	}, 2*time.Second, time.Millisecond)
+}
+
+func TestConcurrentPlanningAndDispatch(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a")
+
+	var mu sync.Mutex
+	dispatched := map[string]int{}
+	dispatch := func() {
+		for range 50 {
+			for _, j := range h.rs.DispatchForNode("a") {
+				mu.Lock()
+				dispatched[j.JobID]++
+				mu.Unlock()
+			}
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 20 {
+			h.rs.ScheduleRepairForChunk("c1")
+		}
+	})
+	wg.Go(func() {
+		for range 20 {
+			h.rs.Tick()
+		}
+	})
+	wg.Go(dispatch)
+	wg.Go(dispatch)
+	wg.Wait()
+	for _, j := range h.rs.DispatchForNode("a") { // whatever was created last
+		dispatched[j.JobID]++
+	}
+
+	assert.Len(t, h.prop.ofType(fsm.CmdCreateRepairJob), 2, "RF=3 with one live replica needs exactly two jobs")
+	assert.Len(t, dispatched, 2)
+	for id, n := range dispatched {
+		assert.Equal(t, 1, n, "job %s dispatched more than once", id)
+	}
 }
 
 // ---------------------------------------------------------------------------

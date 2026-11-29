@@ -75,6 +75,33 @@ func (rs *RepairScheduler) planChunk(chunkID string, active []fsm.RepairJob) {
 	}
 }
 
+// stallReason says why an active job can no longer make progress, or
+// returns "" if it still can:
+//   - a pending job not dispatched within JobTimeout (its source stopped
+//     heartbeating);
+//   - an in-progress job with no report within JobTimeout of dispatch;
+//   - a job whose source no longer holds a live replica of the chunk.
+func (rs *RepairScheduler) stallReason(job fsm.RepairJob, now time.Time) string {
+	switch {
+	case job.Status == fsm.RepairStatusPending && now.Sub(job.UpdatedAt) > rs.cfg.JobTimeout:
+		return "not dispatched in time"
+	case job.Status == fsm.RepairStatusInProgress && now.Sub(job.DispatchedAt) > rs.cfg.JobTimeout:
+		return "timed out"
+	case !rs.sourceIsLive(job):
+		return "source replica unavailable"
+	}
+	return ""
+}
+
+// sourceIsLive reports whether the job's source still holds a live replica.
+func (rs *RepairScheduler) sourceIsLive(job fsm.RepairJob) bool {
+	live, err := rs.fsm.GetChunkLocations(job.ChunkID)
+	if err != nil {
+		return false
+	}
+	return slices.ContainsFunc(live, func(n fsm.NodeEntry) bool { return n.NodeID == job.SourceNodeID })
+}
+
 // retry re-plans a failed job whose backoff has elapsed: it goes back to
 // pending with a freshly chosen source and target, or is closed when the
 // chunk no longer needs it. planMu must be held.
