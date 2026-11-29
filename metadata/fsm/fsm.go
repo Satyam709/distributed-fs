@@ -1006,21 +1006,31 @@ func (mfsm *MetadataFSM) handleCmdMarkChunkLost(req CommandMarkChunkLost) error 
 	return nil
 }
 
-// handleCmdMarkChunkRecovered moves a lost chunk with at least one replica
-// back to complete: a node reported holding a copy after the chunk was
-// given up. Any other chunk is left unchanged, so the command is
-// idempotent and cannot revive a lost chunk that still has no copy.
+// handleCmdMarkChunkRecovered lists req.NodeID's copy of a lost chunk and
+// moves the chunk back to complete: a node reported holding a copy after
+// the chunk was given up. Only a lost chunk with a known checksum is
+// recovered, and only from a node that is a valid repair source (see
+// NodeStatus.IsSource); anything else is left unchanged, so the command is
+// idempotent. An unknown chunk or node is an error.
 func (mfsm *MetadataFSM) handleCmdMarkChunkRecovered(req CommandMarkChunkRecovered) error {
 	mfsm.crMutex.Lock()
 	defer mfsm.crMutex.Unlock()
+	mfsm.nrMutex.RLock()
+	defer mfsm.nrMutex.RUnlock()
 
 	chunk, err := mfsm.chunkLocked(req.ChunkID)
 	if err != nil {
 		return fmt.Errorf("cmdMarkChunkRecovered: %w: %s", err, req.ChunkID)
 	}
-	if chunk.Status == ChunkStatusLost && len(chunk.Replicas) > 0 {
-		chunk.Status = ChunkStatusComplete
+	node, err := mfsm.nodeLocked(req.NodeID)
+	if err != nil {
+		return fmt.Errorf("cmdMarkChunkRecovered: %w: %s", err, req.NodeID)
 	}
+	if chunk.Status != ChunkStatusLost || len(chunk.Checksum) == 0 || !node.Status.IsSource() {
+		return nil
+	}
+	chunk.Replicas = unionReplicas(chunk.Replicas, []string{req.NodeID})
+	chunk.Status = ChunkStatusComplete
 	return nil
 }
 
@@ -1101,11 +1111,14 @@ func (mfsm *MetadataFSM) handleCmdPruneRepairJobs(req CommandPruneRepairJobs) er
 // This is used after a successful repair to register the new replica.
 // A repair that lands on a deleting chunk is recorded too, so the new
 // holder is told to delete its copy. The operation is idempotent — if
-// the node is already present, it's a no-op.
+// the node is already present, it's a no-op. A dead node is never added,
+// as in normalizeReplicaNodeIDsLocked.
 // The replica slice is replaced, never appended in place (copy-on-write).
 func (mfsm *MetadataFSM) handleCmdAddChunkReplica(req CommandAddChunkReplica) error {
 	mfsm.crMutex.Lock()
 	defer mfsm.crMutex.Unlock()
+	mfsm.nrMutex.RLock()
+	defer mfsm.nrMutex.RUnlock()
 
 	chunk, err := mfsm.chunkLocked(req.ChunkID)
 	if err != nil {
@@ -1113,6 +1126,9 @@ func (mfsm *MetadataFSM) handleCmdAddChunkReplica(req CommandAddChunkReplica) er
 	}
 	if slices.Contains(chunk.Replicas, req.NodeID) {
 		return nil // already present, idempotent
+	}
+	if node, err := mfsm.nodeLocked(req.NodeID); err == nil && node.Status == NodeStatusDead {
+		return nil
 	}
 	replicas := make([]string, 0, len(chunk.Replicas)+1)
 	replicas = append(replicas, chunk.Replicas...)
@@ -1317,6 +1333,9 @@ type ReplicaView struct {
 	// Durable is the number of Serving replicas, the count toward the
 	// replication factor.
 	Durable int
+	// Alive is the number of Serving replicas on alive (not suspect)
+	// nodes: the ones certain to still be there.
+	Alive int
 }
 
 // Draining returns the Sources that are not Serving: replicas on draining
@@ -1351,11 +1370,14 @@ func (mfsm *MetadataFSM) ReplicaView(chunkID string) (ReplicaView, error) {
 		if !ok {
 			continue
 		}
-		switch node.Status {
-		case NodeStatusAlive, NodeStatusSuspect:
+		switch {
+		case node.Status.Serves():
 			v.Serving = append(v.Serving, *node)
 			v.Sources = append(v.Sources, *node)
-		case NodeStatusDraining:
+			if node.Status == NodeStatusAlive {
+				v.Alive++
+			}
+		case node.Status.IsSource():
 			v.Sources = append(v.Sources, *node)
 		}
 	}

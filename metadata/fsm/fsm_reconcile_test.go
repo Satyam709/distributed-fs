@@ -14,46 +14,105 @@ func markDead(t *testing.T, m *MetadataFSM, nodeID string) {
 	applyOK(t, m, CmdMarkNodeDead, CommandMarkNodeDead{NodeID: nodeID, UpdatedAt: gcT0})
 }
 
-func TestMarkChunkRecovered_LostWithReplicaBecomesComplete(t *testing.T) {
+// lostChunk returns an FSM with alive nodes a and b, a draining node
+// "drain" and a dead node "dead", where chunk c1 of file f1 is lost.
+func lostChunk(t *testing.T) *MetadataFSM {
+	t.Helper()
 	m := newTestFSM(t)
 	gcCompleteFile(t, m, "f1", []string{"c1"}, "a")
+	seedNode(t, m, "b", "b:4000")
+	seedNode(t, m, "drain", "drain:4000")
+	applyOK(t, m, CmdDeregisterNode, CommandDeregisterNode{NodeID: "drain", UpdatedAt: gcT0})
+	seedNode(t, m, "dead", "dead:4000")
+	markDead(t, m, "dead")
 	evict(t, m, "c1", "a")
 	applyOK(t, m, CmdMarkChunkLost, CommandMarkChunkLost{ChunkID: "c1"})
+	return m
+}
 
-	applyOK(t, m, CmdAddChunkReplica, CommandAddChunkReplica{ChunkID: "c1", NodeID: "a"})
-	applyOK(t, m, CmdMarkChunkRecovered, CommandMarkChunkRecovered{ChunkID: "c1"})
+func TestMarkChunkRecovered_ListsCopyAndCompletesChunk(t *testing.T) {
+	for _, nodeID := range []string{"b", "drain"} {
+		m := lostChunk(t)
+		applyOK(t, m, CmdMarkChunkRecovered, CommandMarkChunkRecovered{ChunkID: "c1", NodeID: nodeID})
+
+		ck, err := m.GetChunk("c1")
+		require.NoError(t, err)
+		assert.Equal(t, ChunkStatusComplete, ck.Status, nodeID)
+		assert.Equal(t, []string{nodeID}, ck.Replicas)
+		assert.Equal(t, []byte("sum"), ck.Checksum, "the original checksum is kept")
+
+		applyOK(t, m, CmdMarkChunkRecovered, CommandMarkChunkRecovered{ChunkID: "c1", NodeID: nodeID})
+		ck, err = m.GetChunk("c1")
+		require.NoError(t, err)
+		assert.Equal(t, []string{nodeID}, ck.Replicas, "idempotent")
+	}
+}
+
+func TestMarkChunkRecovered_IgnoresDeadNode(t *testing.T) {
+	m := lostChunk(t)
+	applyOK(t, m, CmdMarkChunkRecovered, CommandMarkChunkRecovered{ChunkID: "c1", NodeID: "dead"})
 
 	ck, err := m.GetChunk("c1")
 	require.NoError(t, err)
-	assert.Equal(t, ChunkStatusComplete, ck.Status)
-	assert.Equal(t, []string{"a"}, ck.Replicas)
-	assert.Equal(t, []byte("sum"), ck.Checksum, "the original checksum is kept")
+	assert.Equal(t, ChunkStatusLost, ck.Status)
+	assert.Empty(t, ck.Replicas)
+}
+
+func TestMarkChunkRecovered_RequiresChecksum(t *testing.T) {
+	m := lostChunk(t)
+	m.chunkRegistry["c1"].Checksum = nil
+
+	applyOK(t, m, CmdMarkChunkRecovered, CommandMarkChunkRecovered{ChunkID: "c1", NodeID: "b"})
+	ck, err := m.GetChunk("c1")
+	require.NoError(t, err)
+	assert.Equal(t, ChunkStatusLost, ck.Status)
+	assert.Empty(t, ck.Replicas)
 }
 
 func TestMarkChunkRecovered_LeavesOtherChunksAlone(t *testing.T) {
 	m := newTestFSM(t)
-	gcCompleteFile(t, m, "f1", []string{"lost"}, "a")
-	evict(t, m, "lost", "a")
-	applyOK(t, m, CmdMarkChunkLost, CommandMarkChunkLost{ChunkID: "lost"})
 	applyOK(t, m, CmdCreateFile, CommandCreateFile{
 		FileID: "f2", FileName: "f2.bin", ChunkIDs: []string{"alloc"}, FileSize: 1, ChunkSize: 1, CreatedAt: gcT0,
 	})
 	gcCompleteFile(t, m, "f3", []string{"gone"}, "a")
 	applyOK(t, m, CmdDeleteFile, CommandDeleteFile{FileID: "f3", UpdatedAt: gcT0})
+	seedNode(t, m, "b", "b:4000")
 
-	for id, want := range map[string]ChunkStatus{
-		"lost":  ChunkStatusLost, // no replica: still nothing to serve
-		"alloc": ChunkStatusAllocated,
-		"gone":  ChunkStatusDeleting,
-	} {
-		applyOK(t, m, CmdMarkChunkRecovered, CommandMarkChunkRecovered{ChunkID: id})
+	for id, want := range map[string]ChunkStatus{"alloc": ChunkStatusAllocated, "gone": ChunkStatusDeleting} {
+		applyOK(t, m, CmdMarkChunkRecovered, CommandMarkChunkRecovered{ChunkID: id, NodeID: "b"})
 		ck, err := m.GetChunk(id)
 		require.NoError(t, err)
 		assert.Equal(t, want, ck.Status, id)
+		assert.NotContains(t, ck.Replicas, "b", id)
 	}
 
-	err := applyErr(t, m, CmdMarkChunkRecovered, CommandMarkChunkRecovered{ChunkID: "ghost"})
+	err := applyErr(t, m, CmdMarkChunkRecovered, CommandMarkChunkRecovered{ChunkID: "ghost", NodeID: "b"})
 	assert.ErrorIs(t, err, ErrChunkNotFound)
+	err = applyErr(t, m, CmdMarkChunkRecovered, CommandMarkChunkRecovered{ChunkID: "alloc", NodeID: "ghost"})
+	assert.ErrorIs(t, err, ErrNodeNotFound)
+}
+
+func TestAddChunkReplica_IgnoresDeadNode(t *testing.T) {
+	m := newTestFSM(t)
+	gcCompleteFile(t, m, "f1", []string{"c1"}, "a")
+	seedNode(t, m, "dead", "dead:4000")
+	markDead(t, m, "dead")
+
+	applyOK(t, m, CmdAddChunkReplica, CommandAddChunkReplica{ChunkID: "c1", NodeID: "dead"})
+	ck, err := m.GetChunk("c1")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a"}, ck.Replicas)
+}
+
+func TestReplicaView_AliveExcludesSuspect(t *testing.T) {
+	m := newTestFSM(t)
+	gcCompleteFile(t, m, "f1", []string{"c1"}, "a", "b")
+	applyOK(t, m, CmdMarkNodeSuspect, CommandMarkNodeSuspect{NodeID: "b", UpdatedAt: gcT0})
+
+	v, err := m.ReplicaView("c1")
+	require.NoError(t, err)
+	assert.Equal(t, 2, v.Durable)
+	assert.Equal(t, 1, v.Alive)
 }
 
 func TestCommitChunk_DropsDeadNodesFromCompleteUnion(t *testing.T) {

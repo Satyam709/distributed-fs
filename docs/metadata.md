@@ -191,18 +191,18 @@ Repair jobs are piggybacked on heartbeat responses — metadata never opens conn
 
 ## Reconciliation
 
-Storage nodes send block reports: incrementally on every heartbeat (`added_chunk_ids`, `removed_chunk_ids`), and in full (`full_report`, `all_chunk_ids`, `report_time_unix_ms`) periodically, when the heartbeat response sets `request_full_report` (after a dead node is revived), and on `RegisterNode` (`chunk_ids`). The Reconciler (`metadata/reconcile/`) applies them right away:
+Storage nodes send block reports: incrementally on every heartbeat (`added_chunk_ids`, `removed_chunk_ids`), and in full (`full_report`, `all_chunk_ids`, `report_time_unix_ms`) periodically, when the heartbeat response sets `request_full_report` (after a dead node is revived, or when the node's queued reports overflowed), and on `RegisterNode` (`chunk_ids`). The RPC handlers only queue a report; a leader-local worker (`metadata/reconcile/`) applies the queued reports in order per node (a full report supersedes the node's older queued ones) with these rules:
 
 | Reported chunk | Action |
 |---|---|
 | Unknown, or of a deleted file | Node deletes it |
-| Complete, node not listed | Listed again if the node is alive and the chunk is under-replicated; otherwise the node deletes it |
+| Complete, node not listed | Deleted if the chunk's alive replicas already meet the replication factor; listed again if the node is alive and the chunk is under-replicated; otherwise kept unlisted |
 | Allocated (upload in flight) | Ignored |
-| Lost | Listed again, marked complete, re-replicated |
+| Lost | Listed again and marked complete (alive, suspect or draining node), then re-replicated |
 
-A chunk the node reports removed, or that a full report lacks while the FSM lists it on the node, is evicted from the node and repaired. A full report only evicts chunks committed before `report_time_unix_ms`, so a chunk committed while the report was in flight is kept.
+A chunk the node reports removed, or that a full report lacks while the FSM lists it on the node, is evicted from the node and repaired. A full report only evicts chunks committed before `report_time_unix_ms` (clamped to the time the leader received it, against storage clocks running ahead), so a chunk committed while the report was in flight is kept.
 
-Deletes go back on the heartbeat response's `delete_chunk_ids`; metadata never dials storage nodes. The FSM is always the source of truth.
+Deletes go back on a later heartbeat response's `delete_chunk_ids`; metadata never dials storage nodes. Queued reports and deletes are dropped when leadership changes. The FSM is always the source of truth.
 
 ---
 

@@ -2,6 +2,7 @@ package reconcile
 
 import (
 	"encoding/json"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,9 +16,12 @@ import (
 var t0 = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 
 // fsmProposer applies proposals straight to the FSM, as a leader would.
-type fsmProposer struct{ fsm *fsm.MetadataFSM }
+type fsmProposer struct {
+	fsm      *fsm.MetadataFSM
+	follower atomic.Bool // set to act as a follower
+}
 
-func (p *fsmProposer) IsLeader() bool { return true }
+func (p *fsmProposer) IsLeader() bool { return !p.follower.Load() }
 
 func (p *fsmProposer) Propose(cmd fsm.MetadataCommand) error {
 	raw, err := json.Marshal(cmd)
@@ -37,6 +41,7 @@ func (s *fakeScheduler) RequestRepair(chunkID string) { s.requested = append(s.r
 type harness struct {
 	t     *testing.T
 	fsm   *fsm.MetadataFSM
+	prop  *fsmProposer
 	sched *fakeScheduler
 	rec   *Reconciler
 }
@@ -46,8 +51,8 @@ type harness struct {
 func newHarness(t *testing.T, rf int) *harness {
 	t.Helper()
 	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	h := &harness{t: t, fsm: m, sched: &fakeScheduler{}}
-	h.rec = NewReconciler(m, &fsmProposer{fsm: m}, h.sched, rf)
+	h := &harness{t: t, fsm: m, prop: &fsmProposer{fsm: m}, sched: &fakeScheduler{}}
+	h.rec = NewReconciler(m, h.prop, h.sched, rf)
 	for _, id := range []string{"a", "b", "c", "d"} {
 		h.apply(fsm.CmdRegisterNode, fsm.CommandRegisterNode{NodeID: id, Address: id + ":4000", CreatedAt: t0})
 	}
@@ -131,17 +136,53 @@ func TestHeld_CompleteUnlistedAtReplicationFactorIsDeleted(t *testing.T) {
 	assert.Equal(t, []string{"a", "b"}, h.chunk("c1").Replicas)
 }
 
-func TestHeld_CompleteUnlistedOnDrainingNodeIsDeleted(t *testing.T) {
-	h := newHarness(t, 3)
-	h.file("f1", t0, []string{"c1"}, "a", "b", "c")
-	// c drained: its copy was re-replicated to d, then c was evicted.
+// drainedCopy leaves c1 of f1 listed on a and d, with draining node c
+// holding an unlisted copy: c's copy was evicted once d had it.
+func drainedCopy(t *testing.T, rf int) *harness {
+	t.Helper()
+	h := newHarness(t, rf)
+	h.file("f1", t0, []string{"c1"}, "a", "c")
 	h.apply(fsm.CmdDeregisterNode, fsm.CommandDeregisterNode{NodeID: "c", UpdatedAt: t0})
 	h.apply(fsm.CmdAddChunkReplica, fsm.CommandAddChunkReplica{ChunkID: "c1", NodeID: "d"})
 	h.evict("c1", "c")
-	h.evict("c1", "b") // even under-replicated, a draining node's copy is not adopted
+	return h
+}
+
+func TestHeld_CompleteUnlistedSurplusOnDrainingNodeIsDeleted(t *testing.T) {
+	h := drainedCopy(t, 2)
 
 	assert.Equal(t, []string{"c1"}, h.rec.ApplyIncremental("c", []string{"c1"}, nil))
 	assert.Equal(t, []string{"a", "d"}, h.chunk("c1").Replicas)
+}
+
+func TestHeld_CompleteUnlistedUnderReplicatedOnDrainingNodeIsKept(t *testing.T) {
+	h := drainedCopy(t, 2)
+	h.apply(fsm.CmdMarkNodeDead, fsm.CommandMarkNodeDead{NodeID: "d", UpdatedAt: t0}) // the new copy died
+
+	assert.Empty(t, h.rec.ApplyIncremental("c", []string{"c1"}, nil), "possibly the last good copy")
+	assert.Equal(t, []string{"a", "d"}, h.chunk("c1").Replicas, "not listed: the node is leaving")
+}
+
+func TestHeld_CompleteUnlistedOnUnrevivedNodeIsKept(t *testing.T) {
+	h := newHarness(t, 3)
+	h.file("f1", t0, []string{"c1"}, "a", "b", "c")
+	// c died and was evicted; its revival failed, so it still reads dead.
+	h.apply(fsm.CmdMarkNodeDead, fsm.CommandMarkNodeDead{NodeID: "c", UpdatedAt: t0})
+	h.evict("c1", "c")
+
+	assert.Empty(t, h.rec.ApplyFull("c", []string{"c1"}, t0.Add(time.Hour)))
+	assert.Equal(t, []string{"a", "b"}, h.chunk("c1").Replicas)
+}
+
+func TestHeld_CompleteUnlistedWithSuspectReplicaIsKept(t *testing.T) {
+	h := newHarness(t, 2)
+	h.file("f1", t0, []string{"c1"}, "a", "b")
+	h.apply(fsm.CmdMarkNodeSuspect, fsm.CommandMarkNodeSuspect{NodeID: "b", UpdatedAt: t0})
+
+	// a and b meet RF, but b may be dying: c's copy is not surplus yet, and
+	// the chunk is not under-replicated either.
+	assert.Empty(t, h.rec.ApplyIncremental("c", []string{"c1"}, nil))
+	assert.Equal(t, []string{"a", "b"}, h.chunk("c1").Replicas)
 }
 
 func TestHeld_CompleteListedIsKept(t *testing.T) {
@@ -161,6 +202,18 @@ func TestHeld_AllocatedChunkIsIgnored(t *testing.T) {
 	ck := h.chunk("c1")
 	assert.Equal(t, fsm.ChunkStatusAllocated, ck.Status)
 	assert.Empty(t, ck.Replicas)
+}
+
+func TestHeld_LostChunkOnDeadNodeIsNotRecovered(t *testing.T) {
+	h := newHarness(t, 3)
+	h.file("f1", t0, []string{"c1"}, "a")
+	h.apply(fsm.CmdMarkNodeDead, fsm.CommandMarkNodeDead{NodeID: "a", UpdatedAt: t0})
+	h.evict("c1", "a")
+	h.apply(fsm.CmdMarkChunkLost, fsm.CommandMarkChunkLost{ChunkID: "c1"})
+
+	assert.Empty(t, h.rec.ApplyFull("a", []string{"c1"}, t0.Add(time.Hour)), "kept for after the revival")
+	assert.Equal(t, fsm.ChunkStatusLost, h.chunk("c1").Status)
+	assert.Empty(t, h.sched.requested)
 }
 
 func TestHeld_LostChunkIsRecovered(t *testing.T) {

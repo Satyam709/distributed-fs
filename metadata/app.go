@@ -35,10 +35,10 @@ type MetadataApp struct {
 	raft   *raft.Raft
 	store  *raftboltdb.BoltStore
 
-	watcher    *watcher.NodeWatcher
-	Scheduler  *scheduler.RepairScheduler
-	reconciler *reconcile.Reconciler
-	collector  *gc.Collector
+	watcher   *watcher.NodeWatcher
+	Scheduler *scheduler.RepairScheduler
+	reports   *reconcile.Worker
+	collector *gc.Collector
 
 	grpcServer *grpc.Server
 	grpcLis    net.Listener
@@ -175,9 +175,7 @@ func (a *MetadataApp) initWorkers() {
 		Interval:       a.Config.GCInterval,
 	})
 
-	// The reconciler runs inside RPC handlers, so it queues repairs on the
-	// scheduler without waiting for a running tick.
-	a.reconciler = reconcile.NewReconciler(a.FSM, proposer, a.Scheduler, rf)
+	a.reports = reconcile.NewWorker(reconcile.NewReconciler(a.FSM, proposer, a.Scheduler, rf))
 }
 
 func (a *MetadataApp) Run(ctx context.Context) error {
@@ -193,6 +191,7 @@ func (a *MetadataApp) Run(ctx context.Context) error {
 
 	a.Scheduler.Start(ctx)
 	a.collector.Start(ctx)
+	a.reports.Start(ctx)
 	go a.watcher.Start()
 
 	lis, err := net.Listen("tcp", a.Config.GRPCAddr)
@@ -206,7 +205,7 @@ func (a *MetadataApp) Run(ctx context.Context) error {
 		FSM:               a.FSM,
 		Scheduler:         a.Scheduler,
 		Watcher:           a.watcher,
-		Reconciler:        a.reconciler,
+		Reports:           a.reports,
 		TargetPlacement:   a.targetPlacement,
 		Logger:            a.logger,
 		ReplicationFactor: a.Config.ReplicationCount(),
@@ -338,6 +337,7 @@ func (a *MetadataApp) Shutdown(ctx context.Context) error {
 	a.watcher.Stop()
 	a.Scheduler.Stop()
 	a.collector.Stop()
+	a.reports.Stop()
 
 	if a.grpcServer != nil {
 		done := make(chan struct{})

@@ -69,7 +69,7 @@ func (r *Reconciler) ApplyIncremental(nodeID string, added, removed []string) (d
 		if _, gone := slices.BinarySearch(removed, id); gone {
 			continue
 		}
-		if r.held(node, id) {
+		if r.shouldDelete(node, id) {
 			deletes = append(deletes, id)
 		}
 	}
@@ -103,17 +103,17 @@ func (r *Reconciler) ApplyFull(nodeID string, all []string, reportTime time.Time
 		r.evictMissing(nodeID, chunk, "chunk missing from full block report")
 	}
 	for _, id := range reported {
-		if r.held(node, id) {
+		if r.shouldDelete(node, id) {
 			deletes = append(deletes, id)
 		}
 	}
 	return deletes
 }
 
-// held applies the rules for a chunk node reports holding and reports
-// whether the node should delete its copy. When a read or a proposal fails
-// the copy is kept; a later report retries.
-func (r *Reconciler) held(node fsm.NodeEntry, chunkID string) (deleteCopy bool) {
+// shouldDelete applies the rules for a chunk node reports holding and
+// reports whether the node should delete its copy. When a read or a
+// proposal fails the copy is kept; a later report retries.
+func (r *Reconciler) shouldDelete(node fsm.NodeEntry, chunkID string) bool {
 	chunk, err := r.fsm.GetChunk(chunkID)
 	if errors.Is(err, fsm.ErrChunkNotFound) {
 		return true // an orphan, e.g. of a purged file
@@ -126,7 +126,7 @@ func (r *Reconciler) held(node fsm.NodeEntry, chunkID string) (deleteCopy bool) 
 	case fsm.ChunkStatusDeleting:
 		return true
 	case fsm.ChunkStatusLost:
-		r.recoverLost(node.NodeID, chunkID)
+		r.recoverLost(node, chunkID)
 		return false
 	case fsm.ChunkStatusComplete:
 		if slices.Contains(chunk.Replicas, node.NodeID) || len(chunk.Checksum) == 0 {
@@ -140,18 +140,22 @@ func (r *Reconciler) held(node fsm.NodeEntry, chunkID string) (deleteCopy bool) 
 }
 
 // unlistedCopy handles node's copy of a complete chunk the FSM does not list
-// on it, and reports whether the node should delete it. The copy is listed
-// again when node is alive and the chunk is below its replication factor,
-// e.g. after a revived node's replicas were evicted. Otherwise it is
-// surplus: the node is not alive (a draining node whose copy was evicted
-// once re-replicated) or the chunk is already at its replication factor.
+// on it, and reports whether the node should delete it. Only a surplus copy
+// is deleted: the chunk's alive replicas alone meet the replication factor
+// (suspect ones may yet die). The copy is listed again when node is alive
+// and the chunk is below its replication factor, e.g. after a revived
+// node's replicas were evicted. Otherwise it is kept unlisted, e.g. on a
+// draining node, and the node's next report judges it again.
 func (r *Reconciler) unlistedCopy(node fsm.NodeEntry, chunkID string) (deleteCopy bool) {
 	view, err := r.fsm.ReplicaView(chunkID)
 	if err != nil {
 		return false
 	}
-	if node.Status != fsm.NodeStatusAlive || view.Durable >= r.rf {
+	if view.Alive >= r.rf {
 		return true
+	}
+	if node.Status != fsm.NodeStatusAlive || view.Durable >= r.rf {
+		return false
 	}
 	if err := r.propose(fsm.CmdAddChunkReplica, fsm.CommandAddChunkReplica{ChunkID: chunkID, NodeID: node.NodeID}); err != nil {
 		r.logger.Warn("cannot restore reported replica", "chunkID", chunkID, "nodeID", node.NodeID, "err", err)
@@ -161,18 +165,19 @@ func (r *Reconciler) unlistedCopy(node fsm.NodeEntry, chunkID string) (deleteCop
 	return false
 }
 
-// recoverLost lists nodeID's copy of a lost chunk, returns the chunk to
-// complete and queues its re-replication.
-func (r *Reconciler) recoverLost(nodeID, chunkID string) {
-	if err := r.propose(fsm.CmdAddChunkReplica, fsm.CommandAddChunkReplica{ChunkID: chunkID, NodeID: nodeID}); err != nil {
-		r.logger.Warn("cannot record replica of lost chunk", "chunkID", chunkID, "nodeID", nodeID, "err", err)
+// recoverLost lists node's copy of a lost chunk, returns the chunk to
+// complete and queues its re-replication. The node must be a valid repair
+// source (alive, suspect or draining).
+func (r *Reconciler) recoverLost(node fsm.NodeEntry, chunkID string) {
+	if !node.Status.IsSource() {
 		return
 	}
-	if err := r.propose(fsm.CmdMarkChunkRecovered, fsm.CommandMarkChunkRecovered{ChunkID: chunkID}); err != nil {
-		r.logger.Warn("cannot mark lost chunk recovered", "chunkID", chunkID, "nodeID", nodeID, "err", err)
+	err := r.propose(fsm.CmdMarkChunkRecovered, fsm.CommandMarkChunkRecovered{ChunkID: chunkID, NodeID: node.NodeID})
+	if err != nil {
+		r.logger.Warn("cannot recover lost chunk", "chunkID", chunkID, "nodeID", node.NodeID, "err", err)
 		return
 	}
-	r.logger.Info("recovered lost chunk", "chunkID", chunkID, "nodeID", nodeID)
+	r.logger.Info("recovered lost chunk", "chunkID", chunkID, "nodeID", node.NodeID)
 	r.scheduler.RequestRepair(chunkID)
 }
 

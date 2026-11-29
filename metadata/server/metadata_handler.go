@@ -31,7 +31,7 @@ type HandlerDeps struct {
 	FSM               *fsm.MetadataFSM
 	Scheduler         *scheduler.RepairScheduler
 	Watcher           *watcher.NodeWatcher
-	Reconciler        *reconcile.Reconciler
+	Reports           *reconcile.Worker // applies block reports off the RPC path
 	TargetPlacement   placement.PlacementStrategy
 	Logger            *logging.CLogger
 	ReplicationFactor int
@@ -44,20 +44,34 @@ type MetadataServiceHandler struct {
 	pb.UnimplementedMetadataServiceServer
 	deps *HandlerDeps
 
-	// mu guards the leader-local per-node state below.
-	mu              sync.Mutex
+	// mu guards the leader-local state below.
+	mu sync.Mutex
+	// term is the raft term the leader-local state belongs to.
+	term            uint64
 	heartbeatsCount map[string]int
-	// pendingDeletes holds, per node, the deletes from its registration
-	// block report until its next heartbeat delivers them.
-	pendingDeletes map[string][]string
 }
 
 func NewMetadataServiceHandler(deps *HandlerDeps) *MetadataServiceHandler {
 	return &MetadataServiceHandler{
 		deps:            deps,
 		heartbeatsCount: map[string]int{},
-		pendingDeletes:  map[string][]string{},
 	}
+}
+
+// resetOnNewTerm drops the leader-local per-node state, the heartbeat counts
+// and the queued block reports with their deletes, the first time it is
+// called in a new raft term: state from an earlier leadership is stale.
+// Called at the start of the node RPCs, which only the leader serves.
+func (h *MetadataServiceHandler) resetOnNewTerm() {
+	term := h.deps.Raft.CurrentTerm()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if term == h.term {
+		return
+	}
+	h.term = term
+	clear(h.heartbeatsCount)
+	h.deps.Reports.Reset()
 }
 
 // isLeader checks if the current node is the leader of the Raft cluster.

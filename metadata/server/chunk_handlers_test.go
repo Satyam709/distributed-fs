@@ -68,7 +68,7 @@ func TestGetChunkLocations_ChunkNotFound(t *testing.T) {
 // Test that the handler constructor accepts the reconciler without panic.
 func TestNewMetadataServiceHandler_WithReconciler(t *testing.T) {
 	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	rec := reconcile.NewReconciler(m, nil, nil, 3)
+	reports := reconcile.NewWorker(reconcile.NewReconciler(m, nil, nil, 3))
 
 	rs := scheduler.NewRepairScheduler(nil, m, nil, nil, scheduler.SchedulerConfig{ReplicationFactor: 3})
 	nw := watcher.NewNodeWatcher(m, nil, nil, watcher.WatcherConfig{})
@@ -77,7 +77,7 @@ func TestNewMetadataServiceHandler_WithReconciler(t *testing.T) {
 		FSM:               m,
 		Scheduler:         rs,
 		Watcher:           nw,
-		Reconciler:        rec,
+		Reports:           reports,
 		ReplicationFactor: 3,
 	}
 	// This will panic if the constructor signature is wrong.

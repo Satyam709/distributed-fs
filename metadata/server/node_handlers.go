@@ -18,6 +18,7 @@ func (h *MetadataServiceHandler) RegisterNode(ctx context.Context, req *pb.Regis
 	if !h.isLeader() {
 		return nil, h.leaderRedirect(ctx)
 	}
+	h.resetOnNewTerm()
 	receivedAt := time.Now()
 
 	cmd, err := newCommand(fsm.CmdRegisterNode, fsm.CommandRegisterNode{
@@ -38,10 +39,9 @@ func (h *MetadataServiceHandler) RegisterNode(ctx context.Context, req *pb.Regis
 	// Registration counts as a heartbeat for liveness purposes.
 	h.deps.Watcher.Observe(req.NodeId)
 
-	// The registration's chunk list is a full block report. Its deletes go
-	// out on the node's next heartbeat.
-	deletes := h.deps.Reconciler.ApplyFull(req.NodeId, req.ChunkIds, reportTime(req.ReportTimeUnixMs, receivedAt))
-	h.setPendingDeletes(req.NodeId, deletes)
+	// The registration's chunk list is a full block report. It is applied
+	// in the background; its deletes go out on a later heartbeat.
+	h.deps.Reports.SubmitFull(req.NodeId, req.ChunkIds, reportTime(req.ReportTimeUnixMs, receivedAt))
 
 	return &pb.RegisterNodeResponse{NodeId: req.NodeId}, nil
 }
@@ -80,6 +80,7 @@ func (h *MetadataServiceHandler) Heartbeat(ctx context.Context, req *pb.Heartbea
 	if !h.isLeader() {
 		return nil, h.leaderRedirect(ctx)
 	}
+	h.resetOnNewTerm()
 	receivedAt := time.Now()
 	// -1 see if the node even exists if not signal it to register first
 	node, err := h.deps.FSM.GetNode(req.NodeId)
@@ -103,9 +104,9 @@ func (h *MetadataServiceHandler) Heartbeat(ctx context.Context, req *pb.Heartbea
 	if node.Status == fsm.NodeStatusSuspect || node.Status == fsm.NodeStatusDead {
 		requestFull = h.reviveNode(req.NodeId) && node.Status == fsm.NodeStatusDead
 	}
-	// 1c. Apply the block report, after the revival so the node is judged
-	// alive.
-	reportDeletes := h.applyBlockReport(req, receivedAt)
+	// 1c. Queue the block report; it is applied in the background, after
+	// the revival, so the node is judged alive.
+	h.submitBlockReport(req, receivedAt)
 	// 2. Every 10th heartbeat: propose CmdUpdateNodeSpace
 	if count%10 == 0 {
 		err := fsm.ProposeUpdateNodeSpace(h.deps.Raft, req.NodeId, uint64(req.FreeSpace), uint64(req.ChunkCount))
@@ -117,62 +118,33 @@ func (h *MetadataServiceHandler) Heartbeat(ctx context.Context, req *pb.Heartbea
 	jobs := h.deps.Scheduler.DispatchForNode(req.NodeId)
 	ins := buildRepairInstructions(h.deps.FSM, jobs, h.deps.Logger)
 	// 4. Tell the node which replicas to remove: those of deleted files,
-	// then those its block report showed to be unwanted.
-	deletes := mergeDeletes(h.deps.DeleteBatchLimit,
-		h.deps.FSM.DeletionsForNode(req.NodeId, h.deps.DeleteBatchLimit), reportDeletes)
+	// then those its earlier block reports showed to be unwanted.
+	limit := h.deps.DeleteBatchLimit
+	deleting := h.deps.FSM.DeletionsForNode(req.NodeId, limit)
+	deletes := mergeDeletes(limit, deleting, h.deps.Reports.TakeDeletes(req.NodeId, limit-len(deleting)))
+	// 5. Ask for a full report after a revival from dead, or when the
+	// node's queued reports overflowed.
+	overflowed := h.deps.Reports.TakeFullReportRequest(req.NodeId)
 	return &pb.HeartbeatResponse{
 		RepairJobs:        ins,
 		DeleteChunkIds:    deletes,
-		RequestFullReport: requestFull,
+		RequestFullReport: requestFull || overflowed,
 	}, nil
 }
 
-// applyBlockReport applies the block reports a heartbeat carries and
-// returns the chunks the node should delete.
-//
-// The deletes held back from the node's registration report are offered
-// again as added chunks rather than sent as they are: the rules are
-// re-applied to the current state, so a copy that has become needed since
-// is kept. The node still holds them; had it removed one, its report says
-// so and removal wins.
-func (h *MetadataServiceHandler) applyBlockReport(req *pb.HeartbeatRequest, receivedAt time.Time) []string {
-	added := append(h.takePendingDeletes(req.NodeId), req.AddedChunkIds...)
-	var deletes []string
-	if len(added) > 0 || len(req.RemovedChunkIds) > 0 {
-		deletes = h.deps.Reconciler.ApplyIncremental(req.NodeId, added, req.RemovedChunkIds)
+// submitBlockReport queues the block reports a heartbeat carries: the
+// incremental one, then the full one, which supersedes it.
+func (h *MetadataServiceHandler) submitBlockReport(req *pb.HeartbeatRequest, receivedAt time.Time) {
+	if len(req.AddedChunkIds) > 0 || len(req.RemovedChunkIds) > 0 {
+		h.deps.Reports.SubmitIncremental(req.NodeId, req.AddedChunkIds, req.RemovedChunkIds)
 	}
 	if req.FullReport {
-		full := h.deps.Reconciler.ApplyFull(req.NodeId, req.AllChunkIds, reportTime(req.ReportTimeUnixMs, receivedAt))
-		deletes = append(deletes, full...)
+		h.deps.Reports.SubmitFull(req.NodeId, req.AllChunkIds, reportTime(req.ReportTimeUnixMs, receivedAt))
 	}
-	return deletes
-}
-
-// setPendingDeletes records the deletes from nodeID's registration report,
-// replacing any earlier ones, for its next heartbeat.
-func (h *MetadataServiceHandler) setPendingDeletes(nodeID string, ids []string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if len(ids) == 0 {
-		delete(h.pendingDeletes, nodeID)
-		return
-	}
-	h.pendingDeletes[nodeID] = ids
-}
-
-// takePendingDeletes removes and returns nodeID's pending deletes.
-func (h *MetadataServiceHandler) takePendingDeletes(nodeID string) []string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	ids := h.pendingDeletes[nodeID]
-	delete(h.pendingDeletes, nodeID)
-	return ids
 }
 
 // mergeDeletes concatenates the lists in order, dropping repeats, and keeps
-// the first limit IDs. Deletes cut by the limit are not lost: deleting
-// chunks are listed again on the next heartbeat, and unwanted copies show
-// up again in the node's next full report.
+// the first limit IDs.
 func mergeDeletes(limit int, lists ...[]string) []string {
 	var out []string
 	seen := make(map[string]struct{})
@@ -192,12 +164,19 @@ func mergeDeletes(limit int, lists ...[]string) []string {
 }
 
 // reportTime returns when a block report was generated: unixMs, or
-// receivedAt for a sender that does not set it.
+// receivedAt for a sender that does not set it. It is never later than
+// receivedAt: the report time comes from the storage node's clock while
+// chunk commit times come from the leader's, and a storage clock running
+// ahead would otherwise evict chunks committed just before the report
+// arrived.
 func reportTime(unixMs int64, receivedAt time.Time) time.Time {
 	if unixMs <= 0 {
 		return receivedAt
 	}
-	return time.UnixMilli(unixMs)
+	if t := time.UnixMilli(unixMs); t.Before(receivedAt) {
+		return t
+	}
+	return receivedAt
 }
 
 // reviveNode proposes CmdMarkNodeAlive for a node that heartbeated while the

@@ -97,8 +97,8 @@ const (
 	CmdPruneRepairJobs MetadataCmdType = 17
 
 	// CmdMarkChunkRecovered — triggered by the reconciler when a node
-	// reports holding a lost chunk (after CmdAddChunkReplica records the
-	// copy). Moves a lost chunk that has a replica back to complete.
+	// reports holding a lost chunk. Lists the node's copy and moves the
+	// chunk back to complete.
 	CmdMarkChunkRecovered MetadataCmdType = 18
 )
 
@@ -210,10 +210,11 @@ type CommandMarkChunkLost struct {
 	ChunkID string `json:"chunk_id"`
 }
 
-// CommandMarkChunkRecovered moves a lost chunk back to complete once a
-// replica of it has been found again.
+// CommandMarkChunkRecovered lists NodeID's copy of a lost chunk and moves
+// the chunk back to complete, in one step.
 type CommandMarkChunkRecovered struct {
 	ChunkID string `json:"chunk_id"`
+	NodeID  string `json:"node_id"`
 }
 
 // Repair-job commands

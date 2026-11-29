@@ -37,6 +37,19 @@ const (
 	NodeStatusDraining NodeStatus = "draining"
 )
 
+// Serves reports whether replicas on a node in this status may serve reads
+// and count toward the replication factor: alive and suspect nodes.
+func (s NodeStatus) Serves() bool {
+	return s == NodeStatusAlive || s == NodeStatusSuspect
+}
+
+// IsSource reports whether replicas on a node in this status may be copied
+// from: serving nodes, and draining nodes, which keep their data until it is
+// re-replicated.
+func (s NodeStatus) IsSource() bool {
+	return s.Serves() || s == NodeStatusDraining
+}
+
 // RepairStatus represents the lifecycle state of a repair job.
 type RepairStatus string
 
