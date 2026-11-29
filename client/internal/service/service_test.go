@@ -726,7 +726,10 @@ func TestListFiles_PrefixFilter(t *testing.T) {
 		t.Fatalf("ListFiles failed: %v", err)
 	}
 	if len(files) != 2 {
-		t.Errorf("expected 2 files with prefix 'report', got %d", len(files))
+		t.Fatalf("expected 2 files with prefix 'report', got %d", len(files))
+	}
+	if files[0].FileName != "report-v2.pdf" || files[1].FileName != "report.pdf" {
+		t.Errorf("expected files sorted by name, got %q, %q", files[0].FileName, files[1].FileName)
 	}
 }
 

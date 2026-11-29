@@ -30,6 +30,7 @@ type MetadataFSM struct {
 	logger            *logging.CLogger
 	fiMutex           sync.RWMutex
 	fileIndex         map[string]*FileRecord // file_id → file metadata
+	nameIndex         map[string]string      // filename → file_id of non-deleted files; derived, not snapshotted
 	crMutex           sync.RWMutex
 	chunkRegistry     map[string]*ChunkRecord // chunk_id → chunk metadata + replica list
 	nrMutex           sync.RWMutex
@@ -62,6 +63,7 @@ func (fsms *MetadataFSMSnapshot) RestoreFSM(logger *logging.CLogger) *MetadataFS
 	newFSM := &MetadataFSM{
 		logger:            logger,
 		fileIndex:         make(map[string]*FileRecord, len(fsms.FileIndex)),
+		nameIndex:         make(map[string]string, len(fsms.FileIndex)),
 		chunkRegistry:     make(map[string]*ChunkRecord, len(fsms.ChunkRegistry)),
 		nodeRegistry:      make(map[string]*NodeEntry, len(fsms.NodeRegistry)),
 		repairJobRegistry: make(map[string]*RepairJob, len(fsms.RepairJobRegistry)),
@@ -72,6 +74,7 @@ func (fsms *MetadataFSMSnapshot) RestoreFSM(logger *logging.CLogger) *MetadataFS
 		c := v.Clone() // each entry gets its own allocation and slices
 		newFSM.fileIndex[k] = &c
 	}
+	newFSM.rebuildNameIndexLocked()
 	for k, v := range fsms.ChunkRegistry {
 		c := v.Clone()
 		newFSM.chunkRegistry[k] = &c
@@ -134,6 +137,9 @@ var (
 	ErrChunkNotFound        = errors.New("chunk does not exist")
 	ErrJobNotFound          = errors.New("job does not exist")
 	ErrMetadataNodeNotFound = errors.New("metadata node does not exist")
+	// ErrNameExists is returned by CmdCreateFile when a non-deleted file
+	// already owns the requested file name.
+	ErrNameExists = errors.New("name already exists")
 )
 
 // NewEmptyMetadataFsm creates a MetadataFSM with empty registries.
@@ -143,6 +149,7 @@ func NewEmptyMetadataFsm(logger *logging.CLogger) *MetadataFSM {
 	return &MetadataFSM{
 		logger:            logger,
 		fileIndex:         map[string]*FileRecord{},
+		nameIndex:         map[string]string{},
 		chunkRegistry:     map[string]*ChunkRecord{},
 		nodeRegistry:      map[string]*NodeEntry{},
 		repairJobRegistry: map[string]*RepairJob{},
@@ -376,6 +383,7 @@ func (mfsm *MetadataFSM) Restore(snapshot io.ReadCloser) error {
 	// Swap all registries under write locks.
 	mfsm.fiMutex.Lock()
 	mfsm.fileIndex = restored.fileIndex
+	mfsm.nameIndex = restored.nameIndex
 	mfsm.fiMutex.Unlock()
 
 	mfsm.crMutex.Lock()
@@ -417,6 +425,23 @@ func (mfsm *MetadataFSM) fileLocked(fileID string) (*FileRecord, error) {
 		return nil, ErrFileNotFound
 	}
 	return file, nil
+}
+
+// rebuildNameIndexLocked recomputes nameIndex from fileIndex. fiMutex must be
+// held (or the FSM not yet shared). If a restored snapshot somehow holds
+// several live files with one name, the lowest file ID wins so every
+// replica picks the same owner.
+func (mfsm *MetadataFSM) rebuildNameIndexLocked() {
+	idx := make(map[string]string, len(mfsm.fileIndex))
+	for id, f := range mfsm.fileIndex {
+		if f.Status == FileStatusDeleted {
+			continue
+		}
+		if cur, ok := idx[f.Filename]; !ok || id < cur {
+			idx[f.Filename] = id
+		}
+	}
+	mfsm.nameIndex = idx
 }
 
 // chunkLocked returns the live ChunkRecord for chunkID. crMutex must be held.
@@ -574,9 +599,10 @@ func (mfsm *MetadataFSM) handleCmdUpdateNodeSpace(req CommandUpdateNodeSpace) er
 // Both registries are locked for the whole operation (chunk registry
 // first, matching the lock order used by Snapshot), and the insert is a
 // two-pass operation on the ChunkRegistry:
-//  1. Validate that the file ID and none of the chunk IDs collide with
-//     existing records.
-//  2. Insert the file and all chunk records.
+//  1. Validate the request: the file ID and name are free, the chunk
+//     count matches the declared size, and the chunk IDs are unique
+//     and unregistered.
+//  2. Insert the file, its name-index entry and all chunk records.
 //
 // The file starts in FileStatusCreating; it transitions to
 // FileStatusComplete only after a subsequent CmdCommitFile.
@@ -591,9 +617,34 @@ func (mfsm *MetadataFSM) handleCmdCreateFile(req CommandCreateFile) error {
 		return errors.New("CmdCreateFile: fileID already exists in our systems, cannot override")
 	}
 
-	// Assumption: unique fileID ⇒ unique chunkIDs, so collisions should
-	// practically never happen; we guard against it anyway.
+	// File names are unique among non-deleted files.
+	if _, taken := mfsm.nameIndex[req.FileName]; taken {
+		return fmt.Errorf("CmdCreateFile: %w: %q", ErrNameExists, req.FileName)
+	}
+
+	// The chunk list must match the declared geometry: ceil(size/chunkSize)
+	// chunks, and exactly one chunk for an empty file.
+	if req.ChunkSize == 0 {
+		return errors.New("CmdCreateFile: chunk size must be positive")
+	}
+	expected := (req.FileSize + req.ChunkSize - 1) / req.ChunkSize
+	if expected == 0 {
+		expected = 1
+	}
+	if uint64(len(req.ChunkIDs)) != expected {
+		return fmt.Errorf("CmdCreateFile: file size %d with chunk size %d needs %d chunks, got %d",
+			req.FileSize, req.ChunkSize, expected, len(req.ChunkIDs))
+	}
+
+	// Chunk IDs must be unique within the request and against the registry.
+	// Assumption: unique fileID ⇒ unique chunkIDs, so registry collisions
+	// should practically never happen; we guard against it anyway.
+	seen := make(map[string]struct{}, len(req.ChunkIDs))
 	for _, cid := range req.ChunkIDs {
+		if _, dup := seen[cid]; dup {
+			return errors.New("CmdCreateFile: duplicate chunkID within request")
+		}
+		seen[cid] = struct{}{}
 		if _, ok := mfsm.chunkRegistry[cid]; ok {
 			return errors.New("CmdCreateFile: chunkID already exists in our systems, unsupported")
 		}
@@ -617,7 +668,9 @@ func (mfsm *MetadataFSM) handleCmdCreateFile(req CommandCreateFile) error {
 		ChunkIDs:  slices.Clone(req.ChunkIDs),
 		Status:    FileStatusCreating,
 		CreatedAt: req.CreatedAt,
+		UpdatedAt: req.CreatedAt,
 	}
+	mfsm.nameIndex[req.FileName] = req.FileID
 
 	return nil
 }
@@ -631,8 +684,9 @@ func (mfsm *MetadataFSM) handleCmdCreateFile(req CommandCreateFile) error {
 // CreateFile time (the file hasn't been uploaded yet), so CommitFile is
 // the authoritative source for the file-level checksum.
 //
-// If any validation fails the file status is left unchanged and an
-// error is returned.
+// Re-committing a complete file with the same checksum is a no-op, so a
+// client may safely retry. If any validation fails the file status is left
+// unchanged and an error is returned.
 func (mfsm *MetadataFSM) handleCmdCommitFile(req CommandCommitFile) error {
 	mfsm.crMutex.RLock()
 	defer mfsm.crMutex.RUnlock()
@@ -646,6 +700,15 @@ func (mfsm *MetadataFSM) handleCmdCommitFile(req CommandCommitFile) error {
 
 	if file.FileSize != req.FileSize {
 		return errors.New("cmdCommitFile: filesize mismatch")
+	}
+
+	// A retried commit of an already-complete file is a no-op as long as it
+	// carries the same checksum; any other non-creating state is an error.
+	if file.Status == FileStatusComplete && bytes.Equal(file.CheckSum, req.Checksum) {
+		return nil
+	}
+	if file.Status != FileStatusCreating {
+		return fmt.Errorf("cmdCommitFile: file is %s, not creating", file.Status)
 	}
 
 	// Validate that every chunk has been fully replicated and committed.
@@ -666,6 +729,7 @@ func (mfsm *MetadataFSM) handleCmdCommitFile(req CommandCommitFile) error {
 
 	file.CheckSum = slices.Clone(req.Checksum)
 	file.Status = FileStatusComplete
+	file.UpdatedAt = req.UpdatedAt
 	mfsm.logger.Debug("Commited file", "id", file.FileID)
 	return nil
 }
@@ -684,15 +748,23 @@ func (mfsm *MetadataFSM) handleCmdDeleteFile(req CommandDeleteFile) error {
 	}
 
 	file.Status = FileStatusDeleted
+	file.UpdatedAt = req.UpdatedAt
+	// Free the name immediately, but only if this file still owns it.
+	if mfsm.nameIndex[file.Filename] == file.FileID {
+		delete(mfsm.nameIndex, file.Filename)
+	}
 	return nil
 }
 
 // handleCmdCommitChunk finalises a chunk after replication is confirmed.
-// It records the verified checksum, sets the confirmed replica list,
-// and transitions the chunk to ChunkStatusComplete.
+// It records the verified checksum, size and replica list, and transitions
+// the chunk to ChunkStatusComplete.
 //
-// The handler guards against double-commits: a chunk that already has a
-// checksum or is already Complete is rejected.
+// Commits are idempotent: re-committing a complete chunk with the same
+// checksum (a client retry, or a second replica reporting in) unions the
+// new replicas into the existing list. A different checksum is rejected and
+// leaves the chunk untouched. Replica entries that resolve to no registered
+// node are dropped.
 func (mfsm *MetadataFSM) handleCmdCommitChunk(req CommandCommitChunk) error {
 	mfsm.crMutex.Lock()
 	defer mfsm.crMutex.Unlock()
@@ -703,53 +775,74 @@ func (mfsm *MetadataFSM) handleCmdCommitChunk(req CommandCommitChunk) error {
 	if err != nil {
 		return errors.Join(errors.New("cmdCommitChunk: "), err)
 	}
-	if len(chunk.Checksum) == 0 && chunk.Status != ChunkStatusComplete {
+	if chunk.FileID != req.FileID {
+		return fmt.Errorf("cmdCommitChunk: chunk %s belongs to file %q, not %q", req.ChunkID, chunk.FileID, req.FileID)
+	}
+
+	replicas := mfsm.normalizeReplicaNodeIDsLocked(req.NodeIDs)
+
+	switch chunk.Status {
+	case ChunkStatusAllocated:
 		chunk.Status = ChunkStatusComplete
 		chunk.Checksum = slices.Clone(req.Checksum)
-		chunk.Replicas = mfsm.normalizeReplicaNodeIDsLocked(req.NodeIDs)
+		chunk.Size = req.Size
+		chunk.CommittedAt = req.CommittedAt
+		chunk.Replicas = replicas
 		return nil
+	case ChunkStatusComplete:
+		if !bytes.Equal(chunk.Checksum, req.Checksum) {
+			return errors.New("cmdCommitChunk: chunk already committed with a different checksum")
+		}
+		// Copy-on-write union, keeping existing order then first appearance.
+		merged := slices.Clone(chunk.Replicas)
+		for _, id := range replicas {
+			if !slices.Contains(merged, id) {
+				merged = append(merged, id)
+			}
+		}
+		chunk.Replicas = merged
+		return nil
+	default:
+		return fmt.Errorf("cmdCommitChunk: chunk is %s, cannot commit", chunk.Status)
 	}
-	return errors.New("cmdCommitChunk: chunk validation failed")
 }
 
-// normalizeReplicaNodeIDsLocked converts each entry in rawIDs to a valid
-// node ID. nrMutex must be held (read lock is enough).
-// If an entry is already a node ID (found in nodeRegistry), it is kept as-is.
-// If an entry is an address (not found as a key), the nodeRegistry is scanned
-// for a node whose Address matches — the node's NodeID is used instead.
-// Entries that match neither a node ID nor an address are kept unchanged.
+// normalizeReplicaNodeIDsLocked converts each entry in rawIDs to a registered
+// node ID, preserving first-appearance order and removing duplicates.
+// nrMutex must be held (read lock is enough).
+// An entry that is already a node ID is kept as-is. Otherwise it is treated
+// as an address and resolved by scanning the registry in sorted node-ID
+// order (so ties between nodes sharing an address resolve identically on
+// every replica). Entries that resolve to no node are dropped.
 func (mfsm *MetadataFSM) normalizeReplicaNodeIDsLocked(rawIDs []string) []string {
 	normalized := make([]string, 0, len(rawIDs))
 	seen := make(map[string]struct{}, len(rawIDs))
 
+	var sortedIDs []string // built lazily, only if an address needs resolving
+	add := func(id string) {
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			normalized = append(normalized, id)
+		}
+	}
+
 	for _, entry := range rawIDs {
-		if _, already := seen[entry]; already {
-			continue
-		}
-
 		if _, err := mfsm.nodeLocked(entry); err == nil {
-			normalized = append(normalized, entry)
-			seen[entry] = struct{}{}
+			add(entry)
 			continue
 		}
-
-		resolved := ""
-		for _, node := range mfsm.nodeRegistry {
-			if node.Address == entry {
-				resolved = node.NodeID
+		if sortedIDs == nil {
+			sortedIDs = make([]string, 0, len(mfsm.nodeRegistry))
+			for id := range mfsm.nodeRegistry {
+				sortedIDs = append(sortedIDs, id)
+			}
+			sort.Strings(sortedIDs)
+		}
+		for _, id := range sortedIDs {
+			if mfsm.nodeRegistry[id].Address == entry {
+				add(id)
 				break
 			}
-		}
-
-		if resolved != "" {
-			if _, already := seen[resolved]; already {
-				continue
-			}
-			normalized = append(normalized, resolved)
-			seen[resolved] = struct{}{}
-		} else {
-			normalized = append(normalized, entry)
-			seen[entry] = struct{}{}
 		}
 	}
 
@@ -921,20 +1014,21 @@ func (mfsm *MetadataFSM) GetFile(fileID string) (*FileRecord, error) {
 	return &c, nil
 }
 
-// GetFileByName performs a linear scan of the FileIndex to find a file
-// by its human-readable filename and returns a clone. Returns
-// ErrFileNotFound if no match exists. If multiple files share the same
-// name only the first match (non-deterministic map order) is returned.
+// GetFileByName returns a clone of the non-deleted file that owns the given
+// name, using the name index. Returns ErrFileNotFound if there is none.
 func (mfsm *MetadataFSM) GetFileByName(filename string) (*FileRecord, error) {
 	mfsm.fiMutex.RLock()
 	defer mfsm.fiMutex.RUnlock()
-	for _, file := range mfsm.fileIndex {
-		if file.Filename == filename {
-			c := file.Clone()
-			return &c, nil
-		}
+	id, ok := mfsm.nameIndex[filename]
+	if !ok {
+		return nil, ErrFileNotFound
 	}
-	return nil, ErrFileNotFound
+	file, err := mfsm.fileLocked(id)
+	if err != nil {
+		return nil, err
+	}
+	c := file.Clone()
+	return &c, nil
 }
 
 // ListFiles returns clones of all files whose filename starts with the
@@ -954,6 +1048,39 @@ func (mfsm *MetadataFSM) ListFiles(prefix string) ([]*FileRecord, error) {
 		return result[i].Filename < result[j].Filename
 	})
 	return result, nil
+}
+
+// ListFilesPage returns one page of non-deleted files, sorted by name, whose
+// name starts with prefix, has name > after (an exclusive cursor) and whose
+// status equals status. limit <= 0 means no limit. The returned cursor is the
+// name of the last file in the page when more files remain, else "".
+// Names are unique among non-deleted files, so the name is a stable cursor.
+func (mfsm *MetadataFSM) ListFilesPage(prefix, after string, limit int, status FileStatus) ([]*FileRecord, string) {
+	mfsm.fiMutex.RLock()
+	defer mfsm.fiMutex.RUnlock()
+
+	names := make([]string, 0, len(mfsm.nameIndex))
+	for name := range mfsm.nameIndex {
+		if name > after && strings.HasPrefix(name, prefix) {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+
+	page := make([]*FileRecord, 0)
+	for _, name := range names {
+		file, ok := mfsm.fileIndex[mfsm.nameIndex[name]]
+		if !ok || file.Status != status {
+			continue
+		}
+		if limit > 0 && len(page) == limit {
+			// At least one more matching file exists beyond this page.
+			return page, page[len(page)-1].Filename
+		}
+		c := file.Clone()
+		page = append(page, &c)
+	}
+	return page, ""
 }
 
 // GetFileChunks returns clones of all ChunkRecords belonging to a file,

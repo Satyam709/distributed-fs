@@ -97,15 +97,15 @@ func setupBaseState(t *testing.T, m *fsm.MetadataFSM) {
 	})
 
 	applyFSMCommand(t, m, fsm.CmdCreateFile, fsm.CommandCreateFile{
-		FileID: "file-1", FileName: "f.bin", ChunkIDs: []string{"chunk-1", "chunk-2"}, FileSize: 2,
+		FileID: "file-1", FileName: "f.bin", ChunkIDs: []string{"chunk-1", "chunk-2"}, FileSize: 2, ChunkSize: 1,
 		CreatedAt: now,
 	})
 
 	applyFSMCommand(t, m, fsm.CmdCommitChunk, fsm.CommandCommitChunk{
-		ChunkID: "chunk-1", NodeIDs: []string{"node-a", "node-b"}, Checksum: []byte("sum-1"),
+		ChunkID: "chunk-1", FileID: "file-1", NodeIDs: []string{"node-a", "node-b"}, Checksum: []byte("sum-1"),
 	})
 	applyFSMCommand(t, m, fsm.CmdCommitChunk, fsm.CommandCommitChunk{
-		ChunkID: "chunk-2", NodeIDs: []string{"node-a", "node-b"}, Checksum: []byte("sum-2"),
+		ChunkID: "chunk-2", FileID: "file-1", NodeIDs: []string{"node-a", "node-b"}, Checksum: []byte("sum-2"),
 	})
 }
 
@@ -468,15 +468,15 @@ func TestRecoverStuckJobs_RequeuesAllAliveSourceJobs(t *testing.T) {
 	})
 
 	applyFSMCommand(t, m, fsm.CmdCreateFile, fsm.CommandCreateFile{
-		FileID: "file-1", FileName: "f.bin", ChunkIDs: []string{"chunk-1", "chunk-2"}, FileSize: 2,
+		FileID: "file-1", FileName: "f.bin", ChunkIDs: []string{"chunk-1", "chunk-2"}, FileSize: 2, ChunkSize: 1,
 		CreatedAt: now,
 	})
 
 	applyFSMCommand(t, m, fsm.CmdCommitChunk, fsm.CommandCommitChunk{
-		ChunkID: "chunk-1", NodeIDs: []string{"node-a", "node-b"}, Checksum: []byte("sum-1"),
+		ChunkID: "chunk-1", FileID: "file-1", NodeIDs: []string{"node-a", "node-b"}, Checksum: []byte("sum-1"),
 	})
 	applyFSMCommand(t, m, fsm.CmdCommitChunk, fsm.CommandCommitChunk{
-		ChunkID: "chunk-2", NodeIDs: []string{"node-a", "node-b"}, Checksum: []byte("sum-2"),
+		ChunkID: "chunk-2", FileID: "file-1", NodeIDs: []string{"node-a", "node-b"}, Checksum: []byte("sum-2"),
 	})
 
 	for _, jobID := range []string{"job-1", "job-2"} {
@@ -522,11 +522,11 @@ func TestRecoverStuckJobs_SkipsFullyReplicated(t *testing.T) {
 	})
 
 	applyFSMCommand(t, m, fsm.CmdCreateFile, fsm.CommandCreateFile{
-		FileID: "file-1", FileName: "f.bin", ChunkIDs: []string{"chunk-1"}, FileSize: 1,
+		FileID: "file-1", FileName: "f.bin", ChunkIDs: []string{"chunk-1"}, FileSize: 1, ChunkSize: 1,
 		CreatedAt: now,
 	})
 	applyFSMCommand(t, m, fsm.CmdCommitChunk, fsm.CommandCommitChunk{
-		ChunkID: "chunk-1", NodeIDs: []string{"node-a", "node-b"}, Checksum: []byte("sum-1"),
+		ChunkID: "chunk-1", FileID: "file-1", NodeIDs: []string{"node-a", "node-b"}, Checksum: []byte("sum-1"),
 	})
 
 	applyFSMCommand(t, m, fsm.CmdCreateRepairJob, fsm.CommandCreateRepairJob{
@@ -551,11 +551,11 @@ func TestRecoverStuckJobs_RespectsContextCancellation(t *testing.T) {
 		NodeID: "node-a", Address: "10.0.0.1:4000", FreeSpace: 1024, CreatedAt: now,
 	})
 	applyFSMCommand(t, m, fsm.CmdCreateFile, fsm.CommandCreateFile{
-		FileID: "file-1", FileName: "f.bin", ChunkIDs: []string{"chunk-1"}, FileSize: 1,
+		FileID: "file-1", FileName: "f.bin", ChunkIDs: []string{"chunk-1"}, FileSize: 1, ChunkSize: 1,
 		CreatedAt: now,
 	})
 	applyFSMCommand(t, m, fsm.CmdCommitChunk, fsm.CommandCommitChunk{
-		ChunkID: "chunk-1", NodeIDs: []string{"node-a"}, Checksum: []byte("sum"),
+		ChunkID: "chunk-1", FileID: "file-1", NodeIDs: []string{"node-a"}, Checksum: []byte("sum"),
 	})
 	applyFSMCommand(t, m, fsm.CmdCreateRepairJob, fsm.CommandCreateRepairJob{
 		JobID: "job-1", CreatedAt: now, ChunkID: "chunk-1",

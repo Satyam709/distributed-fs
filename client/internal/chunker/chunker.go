@@ -1,7 +1,6 @@
 package chunker
 
 import (
-	"math"
 	"os"
 
 	"github.com/google/uuid"
@@ -24,7 +23,9 @@ func GenerateDescriptors(filePath string, chunkSize int64) ([]ChunkDescriptor, e
 
 	totalSize := fileInfo.Size()
 	fileID := uuid.New().String() // Section 2: UUID once per file
-	numChunks := int(math.Ceil(float64(totalSize) / float64(chunkSize)))
+	// ceil(totalSize/chunkSize) chunks; an empty file still has one
+	// zero-length chunk, as the metadata service requires.
+	numChunks := int(max((totalSize+chunkSize-1)/chunkSize, 1))
 
 	var descriptors []ChunkDescriptor
 	for i := 0; i < numChunks; i++ {

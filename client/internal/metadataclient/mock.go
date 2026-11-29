@@ -3,6 +3,8 @@ package metadataclient
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 )
 
@@ -188,10 +190,12 @@ func (m *MockClient) ListFiles(_ context.Context, prefix string) ([]FileInfo, er
 
 	var result []FileInfo
 	for _, fi := range m.Files {
-		if prefix == "" || len(fi.FileName) >= len(prefix) && fi.FileName[:len(prefix)] == prefix {
+		if strings.HasPrefix(fi.FileName, prefix) {
 			result = append(result, *fi)
 		}
 	}
+	// Match the server, which returns files sorted by name.
+	slices.SortFunc(result, func(a, b FileInfo) int { return strings.Compare(a.FileName, b.FileName) })
 	return result, nil
 }
 

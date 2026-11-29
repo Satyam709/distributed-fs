@@ -30,9 +30,11 @@ func TestHandleCmdCommitChunk(t *testing.T) {
 		{
 			name: "successful first commit",
 			setup: func(m *MetadataFSM) {
+				seedNode(t, m, "n1", "n1:1")
+				seedNode(t, m, "n2", "n2:1")
 				seedFile(t, m, "f1", "a.bin", []string{"ck-1"})
 			},
-			req:     CommandCommitChunk{ChunkID: "ck-1", NodeIDs: []string{"n1", "n2"}, Checksum: checksum},
+			req:     CommandCommitChunk{ChunkID: "ck-1", FileID: "f1", NodeIDs: []string{"n1", "n2"}, Checksum: checksum},
 			wantErr: false,
 			assertPost: func(t *testing.T, m *MetadataFSM) {
 				c, _ := m.GetChunk("ck-1")
@@ -42,13 +44,14 @@ func TestHandleCmdCommitChunk(t *testing.T) {
 			},
 		},
 		{
-			name: "reject re-commit when chunk already complete with checksum",
+			name: "reject re-commit with a different checksum",
 			setup: func(m *MetadataFSM) {
+				seedNode(t, m, "n3", "n3:1")
 				seedFile(t, m, "f1", "a.bin", []string{"ck-1"})
 				m.chunkRegistry["ck-1"].Status = ChunkStatusComplete
 				m.chunkRegistry["ck-1"].Checksum = checksum
 			},
-			req:     CommandCommitChunk{ChunkID: "ck-1", NodeIDs: []string{"n3"}, Checksum: checksum},
+			req:     CommandCommitChunk{ChunkID: "ck-1", FileID: "f1", NodeIDs: []string{"n3"}, Checksum: []byte{0xBE, 0xEF}},
 			wantErr: true,
 			assertPost: func(t *testing.T, m *MetadataFSM) {
 				// replicas must remain unchanged
@@ -228,4 +231,112 @@ func TestHandleCmdMarkChunkLost(t *testing.T) {
 			tc.assertPost(t, m)
 		})
 	}
+}
+
+// Idempotent / validated CommitChunk
+
+// seedCommitFixture registers nodes a,b,c (addresses "<id>:1") and a file
+// "f1" with the single chunk "chunk-1".
+func seedCommitFixture(t *testing.T, m *MetadataFSM) {
+	t.Helper()
+	for _, id := range []string{"a", "b", "c"} {
+		seedNode(t, m, id, id+":1")
+	}
+	seedFile(t, m, "f1", "a.bin", []string{"chunk-1"})
+}
+
+func TestCommitChunk_IdempotentSameChecksum(t *testing.T) {
+	m := newTestFSM(t)
+	seedCommitFixture(t, m)
+	sum := []byte{1, 2, 3}
+
+	require.NoError(t, m.handleCmdCommitChunk(CommandCommitChunk{
+		ChunkID: "chunk-1", FileID: "f1", NodeIDs: []string{"a", "b"}, Checksum: sum,
+	}))
+	require.NoError(t, m.handleCmdCommitChunk(CommandCommitChunk{
+		ChunkID: "chunk-1", FileID: "f1", NodeIDs: []string{"b", "c"}, Checksum: sum,
+	}))
+
+	c, err := m.GetChunk("chunk-1")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a", "b", "c"}, c.Replicas)
+	assert.Equal(t, ChunkStatusComplete, c.Status)
+}
+
+func TestCommitChunk_RejectsDifferentChecksum(t *testing.T) {
+	m := newTestFSM(t)
+	seedCommitFixture(t, m)
+
+	require.NoError(t, m.handleCmdCommitChunk(CommandCommitChunk{
+		ChunkID: "chunk-1", FileID: "f1", NodeIDs: []string{"a", "b"}, Checksum: []byte{1},
+	}))
+	err := m.handleCmdCommitChunk(CommandCommitChunk{
+		ChunkID: "chunk-1", FileID: "f1", NodeIDs: []string{"c"}, Checksum: []byte{2},
+	})
+	require.Error(t, err)
+
+	c, _ := m.GetChunk("chunk-1")
+	assert.Equal(t, []string{"a", "b"}, c.Replicas)
+	assert.Equal(t, []byte{1}, c.Checksum)
+}
+
+func TestCommitChunk_RecordsSize(t *testing.T) {
+	m := newTestFSM(t)
+	seedCommitFixture(t, m)
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	require.NoError(t, m.handleCmdCommitChunk(CommandCommitChunk{
+		ChunkID: "chunk-1", FileID: "f1", NodeIDs: []string{"a"}, Checksum: []byte{1},
+		Size: 4096, CommittedAt: at,
+	}))
+
+	c, err := m.GetChunk("chunk-1")
+	require.NoError(t, err)
+	assert.Equal(t, int64(4096), c.Size)
+	assert.True(t, at.Equal(c.CommittedAt))
+
+	// A retried commit must not move CommittedAt.
+	require.NoError(t, m.handleCmdCommitChunk(CommandCommitChunk{
+		ChunkID: "chunk-1", FileID: "f1", NodeIDs: []string{"b"}, Checksum: []byte{1},
+		Size: 4096, CommittedAt: at.Add(time.Hour),
+	}))
+	c, _ = m.GetChunk("chunk-1")
+	assert.True(t, at.Equal(c.CommittedAt))
+}
+
+func TestCommitChunk_RejectsWrongFile(t *testing.T) {
+	m := newTestFSM(t)
+	seedCommitFixture(t, m)
+
+	err := m.handleCmdCommitChunk(CommandCommitChunk{
+		ChunkID: "chunk-1", FileID: "other-file", NodeIDs: []string{"a"}, Checksum: []byte{1},
+	})
+	require.Error(t, err)
+
+	c, _ := m.GetChunk("chunk-1")
+	assert.Equal(t, ChunkStatusAllocated, c.Status)
+}
+
+func TestCommitChunk_UnknownNodeDropped(t *testing.T) {
+	m := newTestFSM(t)
+	seedCommitFixture(t, m)
+
+	require.NoError(t, m.handleCmdCommitChunk(CommandCommitChunk{
+		ChunkID: "chunk-1", FileID: "f1", NodeIDs: []string{"10.9.9.9:1"}, Checksum: []byte{1},
+	}))
+
+	c, _ := m.GetChunk("chunk-1")
+	assert.Empty(t, c.Replicas)
+}
+
+func TestCommitChunk_ResolvesAddresses(t *testing.T) {
+	m := newTestFSM(t)
+	seedCommitFixture(t, m)
+
+	require.NoError(t, m.handleCmdCommitChunk(CommandCommitChunk{
+		ChunkID: "chunk-1", FileID: "f1", NodeIDs: []string{"b:1", "a", "a:1"}, Checksum: []byte{1},
+	}))
+
+	c, _ := m.GetChunk("chunk-1")
+	assert.Equal(t, []string{"b", "a"}, c.Replicas)
 }

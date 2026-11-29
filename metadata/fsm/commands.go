@@ -158,22 +158,27 @@ type CommandCreateFile struct {
 // CommandCommitFile transitions a file from "creating" to "complete"
 // after validating size, checksum, and chunk statuses.
 type CommandCommitFile struct {
-	FileID   string `json:"file_id"`
-	FileSize uint64 `json:"filesize"`
-	Checksum []byte `json:"checksum"`
+	FileID    string    `json:"file_id"`
+	FileSize  uint64    `json:"filesize"`
+	Checksum  []byte    `json:"checksum"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // CommandDeleteFile marks a file as deleted. Chunk eviction is async.
 type CommandDeleteFile struct {
-	FileID string `json:"file_id"`
+	FileID    string    `json:"file_id"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // CommandCommitChunk finalises a chunk with the confirmed replica list
 // and checksum after replication completes on the storage nodes.
 type CommandCommitChunk struct {
-	ChunkID  string   `json:"chunk_id"`
-	NodeIDs  []string `json:"node_ids"` // storage nodes that confirmed holding the chunk
-	Checksum []byte   `json:"checksum"`
+	ChunkID     string    `json:"chunk_id"`
+	FileID      string    `json:"file_id"`  // must match the chunk's owning file
+	NodeIDs     []string  `json:"node_ids"` // storage nodes (IDs or addresses) that confirmed holding the chunk
+	Checksum    []byte    `json:"checksum"`
+	Size        int64     `json:"size"` // bytes written
+	CommittedAt time.Time `json:"committed_at"`
 }
 
 // CommandEvictChunkFromNode removes a node from a chunk's replica list.

@@ -6,6 +6,7 @@ import (
 	"net"
 	"testing"
 
+	pb_meta "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	pb_storage "github.com/satyam709/distributed-fs/gen/proto/storage/v1"
 	"github.com/satyam709/distributed-fs/storage/store"
 	"github.com/stretchr/testify/assert"
@@ -26,6 +27,13 @@ const bufSize = 1 << 20 // 1 MiB
 // newTestServer spins up an in-process gRPC server backed by a real DiskStore
 // in a temp directory. Returns a connected client and the underlying store.
 func newTestServer(t *testing.T) (pb_storage.StorageServiceClient, store.Store) {
+	t.Helper()
+	return newTestServerWith(t, nil)
+}
+
+// newTestServerWith is newTestServer with an optional metadata committer and
+// replicator wired into the handler.
+func newTestServerWith(t *testing.T, meta MetadataCommitter, r ...Replicator) (pb_storage.StorageServiceClient, store.Store) {
 	t.Helper()
 
 	dir := t.TempDir()
@@ -48,7 +56,7 @@ func newTestServer(t *testing.T) (pb_storage.StorageServiceClient, store.Store) 
 
 	lis := bufconn.Listen(bufSize)
 	srv := grpc.NewServer()
-	ss, err := NewStorageServerHandler(ds, nil, nil, "test-node")
+	ss, err := NewStorageServerHandler(ds, nil, meta, "test-node", r...)
 	require.NoError(t, err)
 	pb_storage.RegisterStorageServiceServer(srv, ss)
 
@@ -539,42 +547,8 @@ func (f *fakeReplicator) ReplicatorToNodes(_ context.Context, chunkId string, ta
 // newTestServerWithReplicator builds an in-process server with an injected replicator.
 func newTestServerWithReplicator(t *testing.T, r Replicator) pb_storage.StorageServiceClient {
 	t.Helper()
-
-	dir := t.TempDir()
-	cs, err := store.NewChecksumIndexBoltDB[[]byte](store.ByteCodec{},
-		store.WithDbPath[[]byte](dir),
-	)
-	require.NoError(t, err)
-	require.NoError(t, cs.Open())
-	t.Cleanup(cs.CleanUp)
-
-	ds, err := store.NewDiskStore(
-		store.WithRootDir(dir),
-		store.WithTempDir(dir),
-		store.WithSplitLevel(2),
-		store.WithTotalSpace(64*1024*1024),
-		store.WithChecksumStore(cs),
-	)
-	require.NoError(t, err)
-
-	lis := bufconn.Listen(bufSize)
-	srv := grpc.NewServer()
-	ss, err := NewStorageServerHandler(ds, nil, nil, "test-node", r)
-	require.NoError(t, err)
-	pb_storage.RegisterStorageServiceServer(srv, ss)
-	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(srv.GracefulStop)
-
-	conn, err := grpc.NewClient(
-		"passthrough:///bufnet",
-		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-			return lis.DialContext(ctx)
-		}),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = conn.Close() })
-	return pb_storage.NewStorageServiceClient(conn)
+	client, _ := newTestServerWith(t, nil, r)
+	return client
 }
 
 // TestPutChunk_TriggersReplication verifies that PutChunk calls the Replicator
@@ -613,4 +587,38 @@ func TestPutChunk_NoFanoutWithoutReplicator(t *testing.T) {
 	resp, err := send(t, client, frames)
 	require.NoError(t, err)
 	assert.Equal(t, int32(200), resp.Response.Code)
+}
+
+// ---------------------------------------------------------------------------
+// Metadata commit tests
+// ---------------------------------------------------------------------------
+
+// fakeCommitter records every CommitChunk request it receives.
+type fakeCommitter struct {
+	reqs []*pb_meta.CommitChunkRequest
+}
+
+func (f *fakeCommitter) CommitChunk(_ context.Context, in *pb_meta.CommitChunkRequest, _ ...grpc.CallOption) (*pb_meta.CommitChunkResponse, error) {
+	f.reqs = append(f.reqs, in)
+	return &pb_meta.CommitChunkResponse{Success: true}, nil
+}
+
+// TestPutChunk_CommitsFileIDAndSize verifies that the metadata commit carries
+// the chunk's file ID (from the first frame) and the number of bytes written.
+func TestPutChunk_CommitsFileIDAndSize(t *testing.T) {
+	meta := &fakeCommitter{}
+	client, _ := newTestServerWith(t, meta)
+
+	payload := make([]byte, 2500)
+	frames := buildFrames(serverTestChunkId, payload, 1024)
+	frames[0].FileId = "file-42"
+	_, err := send(t, client, frames)
+	require.NoError(t, err)
+
+	require.Len(t, meta.reqs, 1)
+	got := meta.reqs[0]
+	assert.Equal(t, serverTestChunkId, got.ChunkId)
+	assert.Equal(t, "file-42", got.FileId)
+	assert.Equal(t, int64(len(payload)), got.Size)
+	assert.Equal(t, []string{"test-node"}, got.ConfirmedNodes)
 }

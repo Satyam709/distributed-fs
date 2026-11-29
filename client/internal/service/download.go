@@ -46,7 +46,7 @@ func NewDownloadService(
 }
 
 // Download performs the full download flow:
-//  1. GetFile from metadata → file info + chunk list with replica addresses
+//  1. StatFile (lookup by name) → file info + chunk list with replica addresses
 //  2. Pre-allocate output file to full size
 //  3. Parallel download with semaphore (N concurrent)
 //  4. Checksum verification per chunk

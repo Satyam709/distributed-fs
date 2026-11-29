@@ -54,14 +54,15 @@ func (s *UploadService) Upload(ctx context.Context, filePath string, fileName st
 	if err != nil {
 		return nil, fmt.Errorf("upload: failed to stat file: %w", err)
 	}
+	// Empty files are rejected: storage-node replication cannot yet carry a
+	// zero-length chunk.
+	if fileInfo.Size() == 0 {
+		return nil, fmt.Errorf("upload: file %s is empty", filePath)
+	}
 
 	descriptors, err := chunker.GenerateDescriptors(filePath, s.cfg.ChunkSize)
 	if err != nil {
 		return nil, fmt.Errorf("upload: failed to chunk file: %w", err)
-	}
-
-	if len(descriptors) == 0 {
-		return nil, fmt.Errorf("upload: file %s is empty", filePath)
 	}
 
 	fileID := descriptors[0].FileID

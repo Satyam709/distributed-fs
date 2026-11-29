@@ -142,6 +142,11 @@ func (cw *ChunkWriter) ComputedChecksum() []byte {
 	return cw.hasher.Sum(nil)
 }
 
+// Written returns the number of bytes written so far.
+func (cw *ChunkWriter) Written() int64 {
+	return cw.written
+}
+
 // Abort cleans up the partial temp file when the stream dies mid-transfer.
 func (cw *ChunkWriter) Abort() {
 	cw.logger.Info("Abort: removing partial temp file", slog.String("path", cw.filepath))

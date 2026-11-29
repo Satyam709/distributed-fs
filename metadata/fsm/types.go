@@ -68,6 +68,8 @@ type ChunkRecord struct {
 	Replicas   []string    `json:"replicas"` // node IDs holding this chunk
 	Status     ChunkStatus `json:"status"`
 	Version    int64       `json:"version"`
+	// CommittedAt is set by the first successful commit and never moved.
+	CommittedAt time.Time `json:"committed_at"`
 }
 
 // NodeEntry represents a storage node as known by the metadata service.

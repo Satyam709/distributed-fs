@@ -16,9 +16,12 @@ func (h *MetadataServiceHandler) CommitChunk(ctx context.Context, req *pb.Commit
 	}
 
 	cmd, err := newCommand(fsm.CmdCommitChunk, fsm.CommandCommitChunk{
-		ChunkID:  req.ChunkId,
-		NodeIDs:  req.ConfirmedNodes,
-		Checksum: req.Checksum,
+		ChunkID:     req.ChunkId,
+		FileID:      req.FileId,
+		NodeIDs:     req.ConfirmedNodes,
+		Checksum:    req.Checksum,
+		Size:        req.Size,
+		CommittedAt: time.Now(),
 	})
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "error creating commit-chunk command: %v", err)
@@ -39,8 +42,8 @@ func (h *MetadataServiceHandler) CommitChunk(ctx context.Context, req *pb.Commit
 }
 
 func (h *MetadataServiceHandler) GetChunkLocations(ctx context.Context, req *pb.GetChunkLocationsRequest) (*pb.GetChunkLocationsResponse, error) {
-	if !h.isLeader() {
-		return nil, h.leaderRedirect(ctx)
+	if err := h.verifyLeader(ctx); err != nil {
+		return nil, err
 	}
 
 	nodes, err := h.deps.FSM.GetChunkLocations(req.ChunkId)

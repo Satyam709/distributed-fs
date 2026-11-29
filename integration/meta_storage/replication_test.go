@@ -3,6 +3,7 @@
 package meta_storage
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -259,9 +260,11 @@ func TestRepairDoesNotLoop(t *testing.T) {
 		chunkID string
 		payload []byte
 	}
+	// Chunks 0 and 1 are full so the declared size implies three chunks.
+	const chunkSize = 64 * 1024
 	specs := []chunkSpec{
-		{"loop-chunk-0", []byte("loop test chunk zero.")},
-		{"loop-chunk-1", []byte("loop test chunk one.")},
+		{"loop-chunk-0", bytes.Repeat([]byte("0"), chunkSize)},
+		{"loop-chunk-1", bytes.Repeat([]byte("1"), chunkSize)},
 		{"loop-chunk-2", []byte("loop test chunk two.")},
 	}
 
@@ -277,7 +280,7 @@ func TestRepairDoesNotLoop(t *testing.T) {
 		FileId:    fileID,
 		FileName:  "no-loop.dat",
 		FileSize:  totalSize,
-		ChunkSize: 4 * 1024 * 1024,
+		ChunkSize: chunkSize,
 		ChunkIds:  chunkIDs,
 	})
 	require.NoError(t, err)

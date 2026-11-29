@@ -3,7 +3,6 @@ package metadataclient
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	pb_meta "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
@@ -105,49 +104,55 @@ func (g *GRPCClient) GetFile(ctx context.Context, fileID string) (*FileInfo, []C
 		return nil, nil, fmt.Errorf("metadataclient: GetFile RPC failed: %w", err)
 	}
 
-	fi := protoToFileInfo(resp.GetFile())
-	chunks := make([]ChunkInfo, 0, len(resp.GetChunks()))
-	for _, c := range resp.GetChunks() {
-		chunks = append(chunks, protoToChunkInfo(c))
-	}
+	fi, chunks := fileResponseToInfo(resp)
 	return fi, chunks, nil
 }
 
-// GetFileByName finds a file by its human-readable name. Implemented by
-// listing all files and filtering client-side (the current proto has no
-// server-side name index).
+// GetFileByName returns file metadata and chunk locations for the complete
+// file with the given name, using the server-side name index (StatFile).
 func (g *GRPCClient) GetFileByName(ctx context.Context, fileName string) (*FileInfo, []ChunkInfo, error) {
-	files, err := g.ListFiles(ctx, "")
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, f := range files {
-		if f.FileName == fileName {
-			return g.GetFile(ctx, f.FileID)
-		}
-	}
-	return nil, nil, fmt.Errorf("metadataclient: file %q not found", fileName)
-}
-
-// ListFiles returns all files whose names start with the given prefix.
-// Prefix filtering is performed client-side.
-func (g *GRPCClient) ListFiles(ctx context.Context, prefix string) ([]FileInfo, error) {
 	ctx, cancel := context.WithTimeout(ctx, g.rpcTimeout)
 	defer cancel()
 
-	resp, err := g.metaClient.ListFiles(ctx, &pb_meta.ListFilesRequest{})
+	resp, err := g.metaClient.StatFile(ctx, &pb_meta.StatFileRequest{FileName: fileName})
+	if err != nil {
+		return nil, nil, fmt.Errorf("metadataclient: StatFile RPC failed: %w", err)
+	}
+	fi, chunks := fileResponseToInfo(resp)
+	return fi, chunks, nil
+}
+
+// ListFiles returns all complete files whose names start with the given
+// prefix, sorted by name. It follows next_page_token until the server
+// reports the last page.
+func (g *GRPCClient) ListFiles(ctx context.Context, prefix string) ([]FileInfo, error) {
+	var files []FileInfo
+	token := ""
+	for {
+		resp, err := g.listFilesPage(ctx, prefix, token)
+		if err != nil {
+			return nil, err
+		}
+		for _, f := range resp.GetFiles() {
+			files = append(files, *protoToFileInfo(f))
+		}
+		token = resp.GetNextPageToken()
+		if token == "" {
+			return files, nil
+		}
+	}
+}
+
+// listFilesPage fetches one ListFiles page with its own RPC timeout.
+func (g *GRPCClient) listFilesPage(ctx context.Context, prefix, token string) (*pb_meta.ListFilesResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, g.rpcTimeout)
+	defer cancel()
+
+	resp, err := g.metaClient.ListFiles(ctx, &pb_meta.ListFilesRequest{Prefix: prefix, PageToken: token})
 	if err != nil {
 		return nil, fmt.Errorf("metadataclient: ListFiles RPC failed: %w", err)
 	}
-
-	files := make([]FileInfo, 0, len(resp.GetFiles()))
-	for _, f := range resp.GetFiles() {
-		if prefix != "" && !strings.HasPrefix(f.GetFileName(), prefix) {
-			continue
-		}
-		files = append(files, *protoToFileInfo(f))
-	}
-	return files, nil
+	return resp, nil
 }
 
 // DeleteFile marks a file as deleted in the metadata service.
@@ -194,6 +199,16 @@ func (g *GRPCClient) CommitFile(ctx context.Context, fileID string, fileSize int
 		return fmt.Errorf("metadataclient: CommitFile RPC failed: %w", err)
 	}
 	return nil
+}
+
+// fileResponseToInfo converts a GetFile/StatFile response into the file
+// record and its chunk list.
+func fileResponseToInfo(resp *pb_meta.GetFileResponse) (*FileInfo, []ChunkInfo) {
+	chunks := make([]ChunkInfo, 0, len(resp.GetChunks()))
+	for _, c := range resp.GetChunks() {
+		chunks = append(chunks, protoToChunkInfo(c))
+	}
+	return protoToFileInfo(resp.GetFile()), chunks
 }
 
 // protoToFileInfo converts a protobuf FileInfo message into the internal

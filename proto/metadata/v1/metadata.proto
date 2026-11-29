@@ -6,7 +6,12 @@ option go_package = "github.com/satyam709/gen/pb_meta";
 
 service MetadataService {
   rpc CreateFile(CreateFileRequest) returns (CreateFileResponse);
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
   rpc GetFile(GetFileRequest) returns (GetFileResponse);
+  // StatFile looks a file up by name; it shares GetFileResponse with GetFile.
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  // buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+  rpc StatFile(StatFileRequest) returns (GetFileResponse);
   rpc DeleteFile(DeleteFileRequest) returns (DeleteFileResponse);
   rpc ListFiles(ListFilesRequest) returns (ListFilesResponse);
   rpc CommitFile(CommitFileRequest) returns (CommitFileResponse);
@@ -54,6 +59,10 @@ message GetFileResponse {
   repeated ChunkInfo chunks = 2; // ordered, index = chunk_index
 }
 
+message StatFileRequest {
+  string file_name = 1;
+}
+
 message DeleteFileRequest {
   string file_id = 1;
 }
@@ -73,11 +82,14 @@ message CommitFileResponse {
 }
 
 message ListFilesRequest {
-  // string prefix = 1; // optional filter by file name prefix
+  string prefix = 1; // optional filter by file name prefix
+  int32 page_size = 2; // 0 = server default; clamped to the server maximum
+  string page_token = 3; // next_page_token from the previous response; empty for the first page
 }
 
 message ListFilesResponse {
   repeated FileInfo files = 1;
+  string next_page_token = 2; // empty when there are no further pages
 }
 
 message CommitChunkRequest {
@@ -85,6 +97,7 @@ message CommitChunkRequest {
   string file_id = 2;
   repeated string confirmed_nodes = 3; // nodes that successfully stored the chunk
   bytes checksum = 4; // checksum of the chunk for integrity verification
+  int64 size = 5; // number of bytes written to the chunk
 }
 
 message CommitChunkResponse {
@@ -178,7 +191,7 @@ message ChunkInfo {
   int32 chunk_index = 3;
   int64 size = 4;
   bytes checksum = 5;
-  repeated string replicas = 6; // node IDs that have this chunk
+  repeated string replicas = 6; // addresses of live replicas
   string status = 7; // e.g., allocated, complete, lost
 }
 

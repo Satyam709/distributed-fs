@@ -3,6 +3,7 @@
 package meta_storage
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -157,9 +158,11 @@ func TestUploadMultiChunkFile(t *testing.T) {
 
 	fileID := "multi-chunk-file"
 	chunkIDs := []string{"mc-chunk-0", "mc-chunk-1", "mc-chunk-2"}
+	// Chunks 0 and 1 are full so the declared size implies three chunks.
+	const chunkSize = 64 * 1024
 	payloads := [][]byte{
-		[]byte("Chunk zero — first part of the file."),
-		[]byte("Chunk one — middle section of the file."),
+		bytes.Repeat([]byte("0"), chunkSize),
+		bytes.Repeat([]byte("1"), chunkSize),
 		[]byte("Chunk two — the final part of the file."),
 	}
 
@@ -173,7 +176,7 @@ func TestUploadMultiChunkFile(t *testing.T) {
 		FileId:    fileID,
 		FileName:  "multi.dat",
 		FileSize:  totalSize,
-		ChunkSize: 4 * 1024 * 1024, // 4 MB
+		ChunkSize: chunkSize,
 		ChunkIds:  chunkIDs,
 	})
 	require.NoError(t, err)
@@ -325,9 +328,11 @@ func TestFullUploadDownloadRoundTrip(t *testing.T) {
 
 	fileID := "golden-roundtrip"
 	chunkIDs := []string{"golden-ck-0", "golden-ck-1", "golden-ck-2"}
+	// Chunks 0 and 1 are full so the declared size implies three chunks.
+	const chunkSize = 64 * 1024
 	payloads := [][]byte{
-		[]byte("Golden chunk zero data."),
-		[]byte("Golden chunk one data."),
+		bytes.Repeat([]byte("0"), chunkSize),
+		bytes.Repeat([]byte("1"), chunkSize),
 		[]byte("Golden chunk two data."),
 	}
 	var totalSize int64
@@ -339,7 +344,7 @@ func TestFullUploadDownloadRoundTrip(t *testing.T) {
 		FileId:    fileID,
 		FileName:  "golden.dat",
 		FileSize:  totalSize,
-		ChunkSize: 4 * 1024 * 1024,
+		ChunkSize: chunkSize,
 		ChunkIds:  chunkIDs,
 	})
 	require.NoError(t, err)

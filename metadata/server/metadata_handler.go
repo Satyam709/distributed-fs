@@ -19,6 +19,13 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+const (
+	// maxPageSize caps ListFiles page_size.
+	maxPageSize = 1000
+	// defaultPageSize is used when ListFiles page_size is unset.
+	defaultPageSize = 100
+)
+
 type HandlerDeps struct {
 	Raft              *raft.Raft
 	FSM               *fsm.MetadataFSM
@@ -68,4 +75,16 @@ func (h *MetadataServiceHandler) leaderRedirect(ctx context.Context) error {
 			"leaderRaftAddr", addr, "err", err)
 	}
 	return status.Error(codes.FailedPrecondition, "not leader")
+}
+
+// verifyLeader confirms with a quorum that this node is still the leader
+// before it serves a read from local state (linearizable reads). If
+// leadership cannot be confirmed it returns the same redirect error as
+// leaderRedirect so clients re-resolve the leader. Followers fail
+// VerifyLeader immediately, so no separate isLeader check is needed.
+func (h *MetadataServiceHandler) verifyLeader(ctx context.Context) error {
+	if err := h.deps.Raft.VerifyLeader().Error(); err != nil {
+		return h.leaderRedirect(ctx)
+	}
+	return nil
 }

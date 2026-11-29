@@ -32,10 +32,12 @@ func TestGetChunkLocations_ReturnsLiveNodes(t *testing.T) {
 		FileName:  "f.bin",
 		ChunkIDs:  []string{"chunk-1"},
 		FileSize:  1,
+		ChunkSize: 1,
 		CreatedAt: now,
 	})
 	applyFSMCommand(t, m, fsm.CmdCommitChunk, fsm.CommandCommitChunk{
 		ChunkID:  "chunk-1",
+		FileID:   "file-1",
 		NodeIDs:  []string{"node-a", "node-b", "node-c"},
 		Checksum: []byte("sum"),
 	})

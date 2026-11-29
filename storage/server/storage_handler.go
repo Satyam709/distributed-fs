@@ -80,6 +80,7 @@ func NewStorageServerHandler(s store.Store, logger *logging.CLogger, metaClient 
 func (s *StorageServerHandler) PutChunk(stream grpc.ClientStreamingServer[pb_storage.PutChunkRequest, pb_storage.PutChunkResponse]) error {
 	var writer *chunk.ChunkWriter
 	var registeredChunkId string
+	var fileId string        // owning file, taken from the first frame
 	var replicateTo []string // addresses extracted from the first frame
 
 	s.logger.Info("PutChunk: stream opened")
@@ -140,8 +141,10 @@ func (s *StorageServerHandler) PutChunk(stream grpc.ClientStreamingServer[pb_sto
 				defer cancel()
 				_, err := s.MetaClient.CommitChunk(ctx, &pb_meta.CommitChunkRequest{
 					ChunkId:        lastFrame.ChunkId,
+					FileId:         fileId,
 					ConfirmedNodes: confirmedNodes,
 					Checksum:       []byte(lastFrame.Checksum),
+					Size:           writer.Written(),
 				})
 				if err != nil {
 					s.logger.Error("PutChunk: failed to commit chunk to metadata", err,
@@ -188,6 +191,7 @@ func (s *StorageServerHandler) PutChunk(stream grpc.ClientStreamingServer[pb_sto
 				return status.Error(codes.Internal, "failed to initialise chunk writer")
 			}
 			registeredChunkId = frame.ChunkId
+			fileId = frame.FileId
 
 			// Capture replica targets from the first frame's replicate_to field.
 			for _, ni := range frame.ReplicateTo {

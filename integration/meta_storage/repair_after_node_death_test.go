@@ -290,7 +290,7 @@ func TestNoTooManyPingsSent(t *testing.T) {
 
 		createResp, err := rc.MetaC.CreateFile(ctx, &pb_meta.CreateFileRequest{
 			FileId:    fileID,
-			FileName:  "tmp.dat",
+			FileName:  fileID + ".dat", // names are unique among live files
 			FileSize:  int64(len(payload)),
 			ChunkSize: 4 * 1024 * 1024,
 			ChunkIds:  []string{chunkID},

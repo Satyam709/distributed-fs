@@ -21,10 +21,10 @@ func seedCommittedChunk(t *testing.T, m *MetadataFSM) {
 		})))
 	}
 	require.Nil(t, m.Apply(makeRaftLog(t, CmdCreateFile, CommandCreateFile{
-		FileID: "file-1", FileName: "f.bin", ChunkIDs: []string{"chunk-1"}, FileSize: 10, CreatedAt: now,
+		FileID: "file-1", FileName: "f.bin", ChunkIDs: []string{"chunk-1"}, FileSize: 10, ChunkSize: 10, CreatedAt: now,
 	})))
 	require.Nil(t, m.Apply(makeRaftLog(t, CmdCommitChunk, CommandCommitChunk{
-		ChunkID: "chunk-1", NodeIDs: []string{"a", "b", "c"}, Checksum: []byte{1, 2, 3},
+		ChunkID: "chunk-1", FileID: "file-1", NodeIDs: []string{"a", "b", "c"}, Checksum: []byte{1, 2, 3},
 	})))
 }
 

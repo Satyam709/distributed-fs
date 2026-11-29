@@ -102,17 +102,20 @@ func setupFSMWithNodesAndChunks(t *testing.T) *fsm.MetadataFSM {
 		FileName:  "f.bin",
 		ChunkIDs:  []string{"chunk-1", "chunk-2"},
 		FileSize:  2,
+		ChunkSize: 1,
 		CreatedAt: now,
 	})
 
 	// Commit chunks with replicas on all 3 nodes (RF=3).
 	applyFSMCommand(t, m, fsm.CmdCommitChunk, fsm.CommandCommitChunk{
 		ChunkID:  "chunk-1",
+		FileID:   "file-1",
 		NodeIDs:  []string{"node-a", "node-b", "node-c"},
 		Checksum: []byte("chk1"),
 	})
 	applyFSMCommand(t, m, fsm.CmdCommitChunk, fsm.CommandCommitChunk{
 		ChunkID:  "chunk-2",
+		FileID:   "file-1",
 		NodeIDs:  []string{"node-a", "node-b", "node-c"},
 		Checksum: []byte("chk2"),
 	})
