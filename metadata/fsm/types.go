@@ -1,6 +1,9 @@
 package fsm
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // FileStatus represents the lifecycle state of a file.
 type FileStatus string
@@ -102,4 +105,25 @@ type MetadataNodeEntry struct {
 	NodeID   string `json:"node_id"`
 	RaftAddr string `json:"raft_addr"`
 	GrpcAddr string `json:"grpc_addr"`
+}
+
+// Clone returns a deep copy of the record; the ChunkIDs and CheckSum
+// slices are not shared with the original.
+func (f FileRecord) Clone() FileRecord {
+	f.ChunkIDs = slices.Clone(f.ChunkIDs)
+	f.CheckSum = slices.Clone(f.CheckSum)
+	return f
+}
+
+// Clone returns a deep copy of the record; the Replicas and Checksum
+// slices are not shared with the original.
+func (c ChunkRecord) Clone() ChunkRecord {
+	c.Replicas = slices.Clone(c.Replicas)
+	c.Checksum = slices.Clone(c.Checksum)
+	return c
+}
+
+// Clone returns a copy of the entry. NodeEntry holds no reference types.
+func (n NodeEntry) Clone() NodeEntry {
+	return n
 }

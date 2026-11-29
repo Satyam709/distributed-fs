@@ -9,7 +9,8 @@ import (
 
 // MetadataCmdType identifies the kind of mutation being applied to the FSM.
 // Every value maps 1:1 to a concrete Command* struct and a handler in
-// MetadataFSM.Apply().
+// MetadataFSM.Apply(). Values are persisted in the Raft log, so they are
+// explicit: never renumber or reuse one, only append new ones.
 type MetadataCmdType int
 
 const (
@@ -17,71 +18,71 @@ const (
 
 	// CmdRegisterNode — triggered by storage-node startup.
 	// Adds or re-activates a NodeEntry in the NodeRegistry.
-	CmdRegisterNode MetadataCmdType = iota
+	CmdRegisterNode MetadataCmdType = 0
 
 	// CmdDeregisterNode — triggered by graceful storage-node shutdown.
 	// Marks the node as "draining".
-	CmdDeregisterNode
+	CmdDeregisterNode MetadataCmdType = 1
 
 	// CmdMarkNodeDead — triggered by NodeWatcher heartbeat timeout.
 	// Marks the node as "dead" and removes it from placement eligibility.
-	CmdMarkNodeDead
+	CmdMarkNodeDead MetadataCmdType = 2
 
 	// CmdMarkNodeAlive — triggered by node re-registration.
 	// Transitions the node back to "alive".
-	CmdMarkNodeAlive
+	CmdMarkNodeAlive MetadataCmdType = 3
 
 	// CmdUpdateNodeSpace — triggered periodically from heartbeat data.
 	// Updates FreeSpace and ChunkCount on the NodeEntry.
-	CmdUpdateNodeSpace
+	CmdUpdateNodeSpace MetadataCmdType = 4
 
 	// File commands
 
 	// CmdCreateFile — triggered by client upload start.
 	// Adds a FileRecord (status: creating) and stub ChunkRecords.
-	CmdCreateFile
+	CmdCreateFile MetadataCmdType = 5
 
 	// CmdCommitFile — triggered by client after all chunks are done.
 	// Marks the FileRecord as complete after validating every chunk.
-	CmdCommitFile
+	CmdCommitFile MetadataCmdType = 6
 
 	// CmdDeleteFile — triggered by client delete request.
 	// Marks the FileRecord as deleted; chunk eviction happens async.
-	CmdDeleteFile
+	CmdDeleteFile MetadataCmdType = 7
 
 	// CmdCommitChunk — triggered by storage node after replication.
 	// Records the confirmed replica list and checksum, marks complete.
-	CmdCommitChunk
+	CmdCommitChunk MetadataCmdType = 8
 
 	// CmdEvictChunkFromNode — triggered by reconciliation or node death.
 	// Removes a node from the chunk's replica list.
-	CmdEvictChunkFromNode
+	CmdEvictChunkFromNode MetadataCmdType = 9
 
 	// CmdMarkChunkLost — triggered when repair is exhausted.
 	// Marks the chunk as permanently lost (no live replicas).
-	CmdMarkChunkLost
+	CmdMarkChunkLost MetadataCmdType = 10
 
 	// Repair-job commands
 
 	// CmdCreateRepairJob — triggered by RepairScheduler.
 	// Adds a new RepairJob to the RepairJobRegistry.
-	CmdCreateRepairJob
+	CmdCreateRepairJob MetadataCmdType = 11
 
 	// CmdUpdateRepairJob — triggered by storage-node repair result.
 	// Updates RepairJob status (done/failed), attempt count, and error.
-	CmdUpdateRepairJob
+	CmdUpdateRepairJob MetadataCmdType = 12
 
 	// CmdAddChunkReplica — triggered by RepairScheduler after successful repair.
 	// Adds a single node to a chunk's replica list.
-	CmdAddChunkReplica
+	CmdAddChunkReplica MetadataCmdType = 13
 
 	// Metadata node commands
 
 	// CmdRegisterMetadataNode — registers or updates metadata node raft→grpc mapping.
-	CmdRegisterMetadataNode
+	CmdRegisterMetadataNode MetadataCmdType = 14
 
 	// CmdDeregisterMetadataNode — removes a metadata node from the address registry.
-	CmdDeregisterMetadataNode
+	CmdDeregisterMetadataNode MetadataCmdType = 15
 )
 
 // MetadataCommand is the generic envelope serialised into every Raft log

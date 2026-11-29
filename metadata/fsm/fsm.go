@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"slices"
@@ -14,7 +15,6 @@ import (
 
 	"github.com/hashicorp/raft"
 	"github.com/satyam709/distributed-fs/internal/logging"
-	"github.com/satyam709/distributed-fs/internal/utils"
 )
 
 // MetadataFSM is the core finite-state machine that holds all metadata
@@ -42,7 +42,12 @@ type MetadataFSM struct {
 
 var _ raft.FSMSnapshot = &MetadataFSMSnapshot{}
 
+// SnapshotVersion is the current on-disk snapshot format. Snapshots written
+// before versioning existed carry no version field and are treated as 1.
+const SnapshotVersion = 2
+
 type MetadataFSMSnapshot struct {
+	Version           int                          `json:"version"`
 	FileIndex         map[string]FileRecord        `json:"file_index"`
 	ChunkRegistry     map[string]ChunkRecord       `json:"chunk_registry"`
 	NodeRegistry      map[string]NodeEntry         `json:"node_registry"`
@@ -50,8 +55,8 @@ type MetadataFSMSnapshot struct {
 	MDNodeRegistry    map[string]MetadataNodeEntry `json:"md_node_registry"`
 }
 
-// RestoreFSM constructs a new MetadataFSM from the snapshot's deep-copied,
-// value-typed registries. Pointer maps are rebuilt so that the returned FSM
+// RestoreFSM constructs a new MetadataFSM from the snapshot's value-typed
+// registries, cloning every entry. Pointer maps are rebuilt so that the returned FSM
 // is ready for use by Apply() and the read methods.
 func (fsms *MetadataFSMSnapshot) RestoreFSM(logger *logging.CLogger) *MetadataFSM {
 	newFSM := &MetadataFSM{
@@ -64,16 +69,16 @@ func (fsms *MetadataFSMSnapshot) RestoreFSM(logger *logging.CLogger) *MetadataFS
 	}
 
 	for k, v := range fsms.FileIndex {
-		copy := v // copy the value so each entry gets its own allocation
-		newFSM.fileIndex[k] = &copy
+		c := v.Clone() // each entry gets its own allocation and slices
+		newFSM.fileIndex[k] = &c
 	}
 	for k, v := range fsms.ChunkRegistry {
-		copy := v
-		newFSM.chunkRegistry[k] = &copy
+		c := v.Clone()
+		newFSM.chunkRegistry[k] = &c
 	}
 	for k, v := range fsms.NodeRegistry {
-		copy := v
-		newFSM.nodeRegistry[k] = &copy
+		c := v.Clone()
+		newFSM.nodeRegistry[k] = &c
 	}
 	for k, v := range fsms.RepairJobRegistry {
 		copy := v
@@ -287,9 +292,10 @@ func (mfsm *MetadataFSM) Apply(rlog *raft.Log) interface{} {
 
 // Snapshot is called by Raft when it wants to compact the log.
 // It must serialise the entire current FSM state into an FSMSnapshot.
-// The implementation should take a read lock, deep-copy all four
-// registries, release the lock, and then serialise the copies so that
-// Apply is not blocked during the (potentially slow) serialisation.
+// The implementation takes read locks, clones all registries into value
+// maps (no slice is shared with live state), releases the locks, and then
+// serialises the copies so that Apply is not blocked during the
+// (potentially slow) serialisation.
 func (mfsm *MetadataFSM) Snapshot() (raft.FSMSnapshot, error) {
 	mfsm.crMutex.RLock()
 	mfsm.fiMutex.RLock()
@@ -297,25 +303,35 @@ func (mfsm *MetadataFSM) Snapshot() (raft.FSMSnapshot, error) {
 	mfsm.nrMutex.RLock()
 	mfsm.mnMutex.RLock()
 
-	fiCopy := utils.DeepCopy(mfsm.fileIndex)
-	crCopy := utils.DeepCopy(mfsm.chunkRegistry)
-	nrCopy := utils.DeepCopy(mfsm.nodeRegistry)
-	jrCopy := utils.DeepCopy(mfsm.repairJobRegistry)
-	mnCopy := utils.DeepCopy(mfsm.mdNodeRegistry)
+	snap := &MetadataFSMSnapshot{
+		Version:           SnapshotVersion,
+		FileIndex:         make(map[string]FileRecord, len(mfsm.fileIndex)),
+		ChunkRegistry:     make(map[string]ChunkRecord, len(mfsm.chunkRegistry)),
+		NodeRegistry:      make(map[string]NodeEntry, len(mfsm.nodeRegistry)),
+		RepairJobRegistry: make(map[string]RepairJob, len(mfsm.repairJobRegistry)),
+		MDNodeRegistry:    make(map[string]MetadataNodeEntry, len(mfsm.mdNodeRegistry)),
+	}
+	for k, v := range mfsm.fileIndex {
+		snap.FileIndex[k] = v.Clone()
+	}
+	for k, v := range mfsm.chunkRegistry {
+		snap.ChunkRegistry[k] = v.Clone()
+	}
+	for k, v := range mfsm.nodeRegistry {
+		snap.NodeRegistry[k] = v.Clone()
+	}
+	for k, v := range mfsm.repairJobRegistry {
+		snap.RepairJobRegistry[k] = *v // flat struct, a value copy is a full copy
+	}
+	for k, v := range mfsm.mdNodeRegistry {
+		snap.MDNodeRegistry[k] = *v
+	}
 
 	mfsm.crMutex.RUnlock()
 	mfsm.fiMutex.RUnlock()
 	mfsm.jrMutex.RUnlock()
 	mfsm.nrMutex.RUnlock()
 	mfsm.mnMutex.RUnlock()
-
-	snap := &MetadataFSMSnapshot{
-		FileIndex:         fiCopy,
-		ChunkRegistry:     crCopy,
-		NodeRegistry:      nrCopy,
-		RepairJobRegistry: jrCopy,
-		MDNodeRegistry:    mnCopy,
-	}
 
 	return snap, nil
 }
@@ -338,6 +354,13 @@ func (mfsm *MetadataFSM) Restore(snapshot io.ReadCloser) error {
 	snap := &MetadataFSMSnapshot{}
 	if err = json.Unmarshal(data, snap); err != nil {
 		return err
+	}
+	// Snapshots written before versioning carry no version field.
+	if snap.Version == 0 {
+		snap.Version = 1
+	}
+	if snap.Version > SnapshotVersion {
+		return fmt.Errorf("Restore: snapshot version %d is newer than supported version %d", snap.Version, SnapshotVersion)
 	}
 
 	// Rebuild pointer-typed registries from the snapshot.
@@ -373,11 +396,48 @@ func (mfsm *MetadataFSM) Restore(snapshot io.ReadCloser) error {
 // Handlers are the sole mutators of FSM state and are only called from
 // Apply(). They must be deterministic — no time.Now(), no randomness.
 
+// Locked accessors
+//
+// These return live pointers into the registries. The matching registry
+// lock MUST be held by the caller (write lock if the pointer is mutated)
+// and the pointer must not escape the critical section. Public getters
+// return clones instead.
+
+// fileLocked returns the live FileRecord for fileID. fiMutex must be held.
+func (mfsm *MetadataFSM) fileLocked(fileID string) (*FileRecord, error) {
+	file, ok := mfsm.fileIndex[fileID]
+	if !ok {
+		return nil, ErrFileNotFound
+	}
+	return file, nil
+}
+
+// chunkLocked returns the live ChunkRecord for chunkID. crMutex must be held.
+func (mfsm *MetadataFSM) chunkLocked(chunkID string) (*ChunkRecord, error) {
+	chunk, ok := mfsm.chunkRegistry[chunkID]
+	if !ok {
+		return nil, ErrChunkNotFound
+	}
+	return chunk, nil
+}
+
+// nodeLocked returns the live NodeEntry for nodeID. nrMutex must be held.
+func (mfsm *MetadataFSM) nodeLocked(nodeID string) (*NodeEntry, error) {
+	node, ok := mfsm.nodeRegistry[nodeID]
+	if !ok {
+		return nil, ErrNodeNotFound
+	}
+	return node, nil
+}
+
 // handleCmdRegisterNode adds a new storage node to the NodeRegistry or
 // re-activates an existing one. If the node already exists its address,
 // capacity, and status are updated (useful when a node restarts).
 func (mfsm *MetadataFSM) handleCmdRegisterNode(req CommandRegisterNode) error {
-	node, err := mfsm.GetNode(req.NodeID)
+	mfsm.nrMutex.Lock()
+	defer mfsm.nrMutex.Unlock()
+
+	node, err := mfsm.nodeLocked(req.NodeID)
 	if err == nil {
 		// Node already known — update it in place.
 		mfsm.logger.Debug("CmdRegisterNode: node already exists... updating it")
@@ -387,21 +447,22 @@ func (mfsm *MetadataFSM) handleCmdRegisterNode(req CommandRegisterNode) error {
 		node.FreeSpace = req.FreeSpace
 		node.ChunkCount = req.ChunkCount
 		node.UpdatedAt = req.CreatedAt
-	} else {
-		// First time we see this node — create a fresh entry.
-		mfsm.logger.Debug("cmdRegisterNode: registering new node ", slog.String("id", req.NodeID))
-		node = &NodeEntry{
-			Address:      req.Address,
-			NodeID:       req.NodeID,
-			FreeSpace:    req.FreeSpace,
-			RegisteredAt: req.CreatedAt,
-			UpdatedAt:    req.CreatedAt,
-			LastSeen:     req.CreatedAt, // prevent watcher from marking as dead before first heartbeat
-			Status:       NodeStatusAlive,
-			ChunkCount:   req.ChunkCount,
-		}
+		return nil
 	}
-	return upsert(&mfsm.nrMutex, mfsm.nodeRegistry, node.NodeID, node)
+
+	// First time we see this node — create a fresh entry.
+	mfsm.logger.Debug("cmdRegisterNode: registering new node ", slog.String("id", req.NodeID))
+	mfsm.nodeRegistry[req.NodeID] = &NodeEntry{
+		Address:      req.Address,
+		NodeID:       req.NodeID,
+		FreeSpace:    req.FreeSpace,
+		RegisteredAt: req.CreatedAt,
+		UpdatedAt:    req.CreatedAt,
+		LastSeen:     req.CreatedAt, // prevent watcher from marking as dead before first heartbeat
+		Status:       NodeStatusAlive,
+		ChunkCount:   req.ChunkCount,
+	}
+	return nil
 }
 
 // handleCmdDeregisterNode marks a storage node as "draining".
@@ -409,12 +470,12 @@ func (mfsm *MetadataFSM) handleCmdRegisterNode(req CommandRegisterNode) error {
 // The NodeWatcher / RepairScheduler will subsequently handle
 // migrating chunks off this node.
 func (mfsm *MetadataFSM) handleCmdDeregisterNode(req CommandDeregisterNode) error {
-	node, err := mfsm.GetNode(req.NodeID)
+	mfsm.nrMutex.Lock()
+	defer mfsm.nrMutex.Unlock()
+	node, err := mfsm.nodeLocked(req.NodeID)
 	if err != nil {
 		return errors.Join(errors.New("cmdDeregisterNode failed: "), err)
 	}
-	mfsm.nrMutex.Lock()
-	defer mfsm.nrMutex.Unlock()
 	node.Status = NodeStatusDraining
 	if node.UpdatedAt.Before(req.UpdatedAt) {
 		node.UpdatedAt = req.UpdatedAt
@@ -427,12 +488,12 @@ func (mfsm *MetadataFSM) handleCmdDeregisterNode(req CommandDeregisterNode) erro
 // Once dead the node is excluded from placement eligibility and
 // its chunks become candidates for re-replication.
 func (mfsm *MetadataFSM) handleCmdMarkNodeDead(req CommandMarkNodeDead) error {
-	node, err := mfsm.GetNode(req.NodeID)
+	mfsm.nrMutex.Lock()
+	defer mfsm.nrMutex.Unlock()
+	node, err := mfsm.nodeLocked(req.NodeID)
 	if err != nil {
 		return errors.Join(errors.New("cmdMarkNodeDead failed: "), err)
 	}
-	mfsm.nrMutex.Lock()
-	defer mfsm.nrMutex.Unlock()
 	node.Status = NodeStatusDead
 	if node.UpdatedAt.Before(req.UpdatedAt) {
 		node.UpdatedAt = req.UpdatedAt
@@ -443,12 +504,12 @@ func (mfsm *MetadataFSM) handleCmdMarkNodeDead(req CommandMarkNodeDead) error {
 // handleCmdMarkNodeAlive transitions a node back to "alive".
 // Used during node re-registration after temporary failure.
 func (mfsm *MetadataFSM) handleCmdMarkNodeAlive(req CommandMarkNodeAlive) error {
-	node, err := mfsm.GetNode(req.NodeID)
+	mfsm.nrMutex.Lock()
+	defer mfsm.nrMutex.Unlock()
+	node, err := mfsm.nodeLocked(req.NodeID)
 	if err != nil {
 		return errors.Join(errors.New("cmdMarkNodeAlive failed: "), err)
 	}
-	mfsm.nrMutex.Lock()
-	defer mfsm.nrMutex.Unlock()
 	node.Status = NodeStatusAlive
 	if node.UpdatedAt.Before(req.UpdatedAt) {
 		node.UpdatedAt = req.UpdatedAt
@@ -461,12 +522,12 @@ func (mfsm *MetadataFSM) handleCmdMarkNodeAlive(req CommandMarkNodeAlive) error 
 // heartbeat data (not every heartbeat — roughly every Nth to avoid
 // log spam).
 func (mfsm *MetadataFSM) handleCmdUpdateNodeSpace(req CommandUpdateNodeSpace) error {
-	node, err := mfsm.GetNode(req.NodeID)
+	mfsm.nrMutex.Lock()
+	defer mfsm.nrMutex.Unlock()
+	node, err := mfsm.nodeLocked(req.NodeID)
 	if err != nil {
 		return errors.Join(errors.New("cmdUpdateNodeSpace failed: "), err)
 	}
-	mfsm.nrMutex.Lock()
-	defer mfsm.nrMutex.Unlock()
 	node.FreeSpace = req.FreeSpace
 	node.ChunkCount = req.ChunkCount
 	if node.UpdatedAt.Before(req.UpdatedAt) {
@@ -480,60 +541,53 @@ func (mfsm *MetadataFSM) handleCmdUpdateNodeSpace(req CommandUpdateNodeSpace) er
 // handleCmdCreateFile records a new file in the FileIndex and creates
 // stub ChunkRecords (status: allocated) in the ChunkRegistry.
 //
-// The method performs a two-pass insert on the ChunkRegistry:
-//  1. Validate that none of the chunk IDs collide with existing records.
-//  2. Insert all chunk records atomically under a single lock hold.
+// Both registries are locked for the whole operation (chunk registry
+// first, matching the lock order used by Snapshot), and the insert is a
+// two-pass operation on the ChunkRegistry:
+//  1. Validate that the file ID and none of the chunk IDs collide with
+//     existing records.
+//  2. Insert the file and all chunk records.
 //
 // The file starts in FileStatusCreating; it transitions to
 // FileStatusComplete only after a subsequent CmdCommitFile.
 func (mfsm *MetadataFSM) handleCmdCreateFile(req CommandCreateFile) error {
+	mfsm.crMutex.Lock()
+	defer mfsm.crMutex.Unlock()
+	mfsm.fiMutex.Lock()
+	defer mfsm.fiMutex.Unlock()
+
 	// Reject duplicate file IDs.
-	_, err := mfsm.GetFile(req.FileID)
-	if err == nil {
+	if _, err := mfsm.fileLocked(req.FileID); err == nil {
 		return errors.New("CmdCreateFile: fileID already exists in our systems, cannot override")
-	}
-
-	file := &FileRecord{
-		FileID:    req.FileID,
-		Filename:  req.FileName,
-		FileSize:  req.FileSize,
-		ChunkSize: req.ChunkSize,
-		ChunkIDs:  req.ChunkIDs,
-		Status:    FileStatusCreating,
-		CreatedAt: req.CreatedAt,
-	}
-
-	// Build chunk stubs for every chunk belonging to this file.
-	chunkRecords := make([]*ChunkRecord, 0, len(req.ChunkIDs))
-	for i, cid := range req.ChunkIDs {
-		chunkRecords = append(chunkRecords, &ChunkRecord{
-			ChunkID:    cid,
-			FileID:     req.FileID,
-			ChunkIndex: i,
-			Status:     ChunkStatusAllocated,
-		})
 	}
 
 	// Assumption: unique fileID ⇒ unique chunkIDs, so collisions should
 	// practically never happen; we guard against it anyway.
-
-	mfsm.crMutex.Lock()
-	// Pass 1 — verify no collisions.
-	for _, val := range chunkRecords {
-		if _, ok := mfsm.chunkRegistry[val.ChunkID]; ok {
-			mfsm.crMutex.Unlock()
+	for _, cid := range req.ChunkIDs {
+		if _, ok := mfsm.chunkRegistry[cid]; ok {
 			return errors.New("CmdCreateFile: chunkID already exists in our systems, unsupported")
 		}
 	}
-	// Pass 2 — insert all chunks.
-	for _, val := range chunkRecords {
-		mfsm.chunkRegistry[val.ChunkID] = val
-	}
-	mfsm.crMutex.Unlock()
 
-	mfsm.fiMutex.Lock()
-	defer mfsm.fiMutex.Unlock()
-	mfsm.fileIndex[req.FileID] = file
+	// Insert stubs for every chunk belonging to this file.
+	for i, cid := range req.ChunkIDs {
+		mfsm.chunkRegistry[cid] = &ChunkRecord{
+			ChunkID:    cid,
+			FileID:     req.FileID,
+			ChunkIndex: i,
+			Status:     ChunkStatusAllocated,
+		}
+	}
+
+	mfsm.fileIndex[req.FileID] = &FileRecord{
+		FileID:    req.FileID,
+		Filename:  req.FileName,
+		FileSize:  req.FileSize,
+		ChunkSize: req.ChunkSize,
+		ChunkIDs:  slices.Clone(req.ChunkIDs),
+		Status:    FileStatusCreating,
+		CreatedAt: req.CreatedAt,
+	}
 
 	return nil
 }
@@ -550,7 +604,12 @@ func (mfsm *MetadataFSM) handleCmdCreateFile(req CommandCreateFile) error {
 // If any validation fails the file status is left unchanged and an
 // error is returned.
 func (mfsm *MetadataFSM) handleCmdCommitFile(req CommandCommitFile) error {
-	file, err := mfsm.GetFile(req.FileID)
+	mfsm.crMutex.RLock()
+	defer mfsm.crMutex.RUnlock()
+	mfsm.fiMutex.Lock()
+	defer mfsm.fiMutex.Unlock()
+
+	file, err := mfsm.fileLocked(req.FileID)
 	if err != nil {
 		return errors.Join(errors.New("cmdCommitFile: "), err)
 	}
@@ -560,28 +619,22 @@ func (mfsm *MetadataFSM) handleCmdCommitFile(req CommandCommitFile) error {
 	}
 
 	// Validate that every chunk has been fully replicated and committed.
-	mfsm.crMutex.Lock()
 	for _, cid := range file.ChunkIDs {
-		ck, ok := mfsm.chunkRegistry[cid]
-		if !ok {
-			mfsm.crMutex.Unlock()
+		ck, err := mfsm.chunkLocked(cid)
+		if err != nil {
 			err := errors.New("cmdCommitFile: chunk validation failed : chunk not found")
 			mfsm.logger.Error("cmdCommitFile failed", err, "chunk_id", cid)
 			return err
 		}
 
 		if ck.Status != ChunkStatusComplete {
-			mfsm.crMutex.Unlock()
 			err := errors.New("cmdCommitFile: chunk validation failed : chunk not commited")
 			mfsm.logger.Error("cmdCommitFile failed", err, "chunk_id", cid)
 			return err
 		}
 	}
-	mfsm.crMutex.Unlock()
 
-	mfsm.fiMutex.Lock()
-	defer mfsm.fiMutex.Unlock()
-	file.CheckSum = req.Checksum
+	file.CheckSum = slices.Clone(req.Checksum)
 	file.Status = FileStatusComplete
 	mfsm.logger.Debug("Commited file", "id", file.FileID)
 	return nil
@@ -592,13 +645,13 @@ func (mfsm *MetadataFSM) handleCmdCommitFile(req CommandCommitFile) error {
 // RepairScheduler / eviction queue — this handler only updates the
 // canonical metadata state.
 func (mfsm *MetadataFSM) handleCmdDeleteFile(req CommandDeleteFile) error {
-	file, err := mfsm.GetFile(req.FileID)
+	mfsm.fiMutex.Lock()
+	defer mfsm.fiMutex.Unlock()
+
+	file, err := mfsm.fileLocked(req.FileID)
 	if err != nil {
 		return errors.Join(errors.New("cmdDeleteFile: "), err)
 	}
-
-	mfsm.fiMutex.Lock()
-	defer mfsm.fiMutex.Unlock()
 
 	file.Status = FileStatusDeleted
 	return nil
@@ -611,27 +664,31 @@ func (mfsm *MetadataFSM) handleCmdDeleteFile(req CommandDeleteFile) error {
 // The handler guards against double-commits: a chunk that already has a
 // checksum or is already Complete is rejected.
 func (mfsm *MetadataFSM) handleCmdCommitChunk(req CommandCommitChunk) error {
-	chunk, err := mfsm.GetChunk(req.ChunkID)
+	mfsm.crMutex.Lock()
+	defer mfsm.crMutex.Unlock()
+	mfsm.nrMutex.RLock()
+	defer mfsm.nrMutex.RUnlock()
+
+	chunk, err := mfsm.chunkLocked(req.ChunkID)
 	if err != nil {
 		return errors.Join(errors.New("cmdCommitChunk: "), err)
 	}
 	if len(chunk.Checksum) == 0 && chunk.Status != ChunkStatusComplete {
-		mfsm.crMutex.Lock()
 		chunk.Status = ChunkStatusComplete
-		chunk.Checksum = req.Checksum
-		chunk.Replicas = mfsm.normalizeReplicaNodeIDs(req.NodeIDs)
-		mfsm.crMutex.Unlock()
+		chunk.Checksum = slices.Clone(req.Checksum)
+		chunk.Replicas = mfsm.normalizeReplicaNodeIDsLocked(req.NodeIDs)
 		return nil
 	}
 	return errors.New("cmdCommitChunk: chunk validation failed")
 }
 
-// normalizeReplicaNodeIDs converts each entry in rawIDs to a valid node ID.
+// normalizeReplicaNodeIDsLocked converts each entry in rawIDs to a valid
+// node ID. nrMutex must be held (read lock is enough).
 // If an entry is already a node ID (found in nodeRegistry), it is kept as-is.
 // If an entry is an address (not found as a key), the nodeRegistry is scanned
 // for a node whose Address matches — the node's NodeID is used instead.
-// Entries that match neither a node ID nor an address are dropped.
-func (mfsm *MetadataFSM) normalizeReplicaNodeIDs(rawIDs []string) []string {
+// Entries that match neither a node ID nor an address are kept unchanged.
+func (mfsm *MetadataFSM) normalizeReplicaNodeIDsLocked(rawIDs []string) []string {
 	normalized := make([]string, 0, len(rawIDs))
 	seen := make(map[string]struct{}, len(rawIDs))
 
@@ -640,21 +697,19 @@ func (mfsm *MetadataFSM) normalizeReplicaNodeIDs(rawIDs []string) []string {
 			continue
 		}
 
-		if _, err := mfsm.GetNode(entry); err == nil {
+		if _, err := mfsm.nodeLocked(entry); err == nil {
 			normalized = append(normalized, entry)
 			seen[entry] = struct{}{}
 			continue
 		}
 
 		resolved := ""
-		mfsm.nrMutex.RLock()
 		for _, node := range mfsm.nodeRegistry {
 			if node.Address == entry {
 				resolved = node.NodeID
 				break
 			}
 		}
-		mfsm.nrMutex.RUnlock()
 
 		if resolved != "" {
 			if _, already := seen[resolved]; already {
@@ -673,30 +728,25 @@ func (mfsm *MetadataFSM) normalizeReplicaNodeIDs(rawIDs []string) []string {
 
 // handleCmdEvictChunkFromNode removes a single node from a chunk's
 // replica list. This is used during reconciliation (stale replica),
-// corruption reporting, or node death clean-up.
+// corruption reporting, or node death clean-up. The replica slice is
+// replaced, never edited in place (copy-on-write).
 func (mfsm *MetadataFSM) handleCmdEvictChunkFromNode(req CommandEvictChunkFromNode) error {
-	chunk, err := mfsm.GetChunk(req.ChunkID)
-	if err != nil {
-		return errors.Join(errors.New("cmdEvictChunk: "), err)
-	}
 	mfsm.crMutex.Lock()
 	defer mfsm.crMutex.Unlock()
 
-	// Locate the node in the replica list.
-	getIndex := func() int {
-		for i, val := range chunk.Replicas {
-			if val == req.NodeID {
-				return i
-			}
-		}
-		return -1
+	chunk, err := mfsm.chunkLocked(req.ChunkID)
+	if err != nil {
+		return errors.Join(errors.New("cmdEvictChunk: "), err)
 	}
 
-	idx := getIndex()
+	idx := slices.Index(chunk.Replicas, req.NodeID)
 	if idx == -1 {
 		return errors.New("cmdEvictChunk: chunk not present on node")
 	}
-	chunk.Replicas = append(chunk.Replicas[:idx], chunk.Replicas[idx+1:]...)
+	replicas := make([]string, 0, len(chunk.Replicas)-1)
+	replicas = append(replicas, chunk.Replicas[:idx]...)
+	replicas = append(replicas, chunk.Replicas[idx+1:]...)
+	chunk.Replicas = replicas
 	return nil
 }
 
@@ -704,13 +754,14 @@ func (mfsm *MetadataFSM) handleCmdEvictChunkFromNode(req CommandEvictChunkFromNo
 // This is the terminal state when repair has been exhausted and no
 // live replicas remain.
 func (mfsm *MetadataFSM) handleCmdMarkChunkLost(req CommandMarkChunkLost) error {
-	chunk, err := mfsm.GetChunk(req.ChunkID)
+	mfsm.crMutex.Lock()
+	defer mfsm.crMutex.Unlock()
+
+	chunk, err := mfsm.chunkLocked(req.ChunkID)
 	if err != nil {
 		return errors.Join(errors.New("cmdMarkChunkLost: "), err)
 	}
-	mfsm.crMutex.Lock()
 	chunk.Status = ChunkStatusLost
-	mfsm.crMutex.Unlock()
 	return nil
 }
 
@@ -723,14 +774,14 @@ func (mfsm *MetadataFSM) handleCmdMarkChunkLost(req CommandMarkChunkLost) error 
 // they will be populated by the RepairScheduler in a follow-up
 // CmdUpdateRepairJob once placement has been decided.
 func (mfsm *MetadataFSM) handleCmdCreateRepairJob(req CommandCreateRepairJob) error {
-	mfsm.jrMutex.RLock()
-	_, exists := mfsm.repairJobRegistry[req.JobID]
-	mfsm.jrMutex.RUnlock()
-	if exists {
+	mfsm.jrMutex.Lock()
+	defer mfsm.jrMutex.Unlock()
+
+	if _, exists := mfsm.repairJobRegistry[req.JobID]; exists {
 		return errors.New("cmdCreateRepairJob: job already exists")
 	}
 
-	newJob := &RepairJob{
+	mfsm.repairJobRegistry[req.JobID] = &RepairJob{
 		JobID:        req.JobID,
 		ChunkID:      req.ChunkID,
 		DeleteSource: req.DeleteSource,
@@ -741,7 +792,7 @@ func (mfsm *MetadataFSM) handleCmdCreateRepairJob(req CommandCreateRepairJob) er
 		CreatedAt:    req.CreatedAt,
 		UpdatedAt:    req.CreatedAt,
 	}
-	return upsert(&mfsm.jrMutex, mfsm.repairJobRegistry, req.JobID, newJob)
+	return nil
 }
 
 // handleCmdUpdateRepairJob mutates an existing repair job's status,
@@ -767,19 +818,21 @@ func (mfsm *MetadataFSM) handleCmdUpdateRepairJob(req CommandUpdateRepairJob) er
 // handleCmdAddChunkReplica adds a single node to a chunk's replica list.
 // This is used after a successful repair to register the new replica.
 // The operation is idempotent — if the node is already present, it's a no-op.
+// The replica slice is replaced, never appended in place (copy-on-write).
 func (mfsm *MetadataFSM) handleCmdAddChunkReplica(req CommandAddChunkReplica) error {
-	chunk, err := mfsm.GetChunk(req.ChunkID)
+	mfsm.crMutex.Lock()
+	defer mfsm.crMutex.Unlock()
+
+	chunk, err := mfsm.chunkLocked(req.ChunkID)
 	if err != nil {
 		return errors.Join(errors.New("cmdAddChunkReplica: "), err)
 	}
-	mfsm.crMutex.Lock()
-	defer mfsm.crMutex.Unlock()
-	for _, nid := range chunk.Replicas {
-		if nid == req.NodeID {
-			return nil // already present, idempotent
-		}
+	if slices.Contains(chunk.Replicas, req.NodeID) {
+		return nil // already present, idempotent
 	}
-	chunk.Replicas = append(chunk.Replicas, req.NodeID)
+	replicas := make([]string, 0, len(chunk.Replicas)+1)
+	replicas = append(replicas, chunk.Replicas...)
+	chunk.Replicas = append(replicas, req.NodeID)
 	return nil
 }
 
@@ -824,43 +877,47 @@ func upsert[T any](mu sync.Locker, registry map[string]T, key string, entry T) e
 
 // File reads
 
-// GetFile performs a read-locked lookup of a FileRecord by file ID.
+// GetFile performs a read-locked lookup of a FileRecord by file ID and
+// returns a clone, so callers cannot mutate FSM state.
 // Returns ErrFileNotFound if the file is not in the index.
 func (mfsm *MetadataFSM) GetFile(fileID string) (*FileRecord, error) {
 	mfsm.fiMutex.RLock()
 	defer mfsm.fiMutex.RUnlock()
-	file, ok := mfsm.fileIndex[fileID]
-	if !ok {
-		return nil, ErrFileNotFound
+	file, err := mfsm.fileLocked(fileID)
+	if err != nil {
+		return nil, err
 	}
-	return file, nil
+	c := file.Clone()
+	return &c, nil
 }
 
 // GetFileByName performs a linear scan of the FileIndex to find a file
-// by its human-readable filename. Returns ErrFileNotFound if no match
-// exists. If multiple files share the same name only the first match
-// (non-deterministic map order) is returned.
+// by its human-readable filename and returns a clone. Returns
+// ErrFileNotFound if no match exists. If multiple files share the same
+// name only the first match (non-deterministic map order) is returned.
 func (mfsm *MetadataFSM) GetFileByName(filename string) (*FileRecord, error) {
 	mfsm.fiMutex.RLock()
 	defer mfsm.fiMutex.RUnlock()
 	for _, file := range mfsm.fileIndex {
 		if file.Filename == filename {
-			return file, nil
+			c := file.Clone()
+			return &c, nil
 		}
 	}
 	return nil, ErrFileNotFound
 }
 
-// ListFiles returns all files whose filename starts with the given prefix.
-// An empty prefix matches every file. Results are sorted by filename for
-// deterministic output.
+// ListFiles returns clones of all files whose filename starts with the
+// given prefix. An empty prefix matches every file. Results are sorted by
+// filename for deterministic output.
 func (mfsm *MetadataFSM) ListFiles(prefix string) ([]*FileRecord, error) {
 	mfsm.fiMutex.RLock()
 	defer mfsm.fiMutex.RUnlock()
 	result := make([]*FileRecord, 0)
 	for _, file := range mfsm.fileIndex {
 		if strings.HasPrefix(file.Filename, prefix) {
-			result = append(result, file)
+			c := file.Clone()
+			result = append(result, &c)
 		}
 	}
 	sort.Slice(result, func(i, j int) bool {
@@ -869,40 +926,46 @@ func (mfsm *MetadataFSM) ListFiles(prefix string) ([]*FileRecord, error) {
 	return result, nil
 }
 
-// GetFileChunks returns all ChunkRecords belonging to a file, ordered
-// by ChunkIndex. Returns ErrFileNotFound if the file does not exist.
+// GetFileChunks returns clones of all ChunkRecords belonging to a file,
+// ordered by ChunkIndex. Returns ErrFileNotFound if the file does not exist.
 func (mfsm *MetadataFSM) GetFileChunks(fileID string) ([]*ChunkRecord, error) {
-	file, err := mfsm.GetFile(fileID)
+	// Lock order matches Snapshot: chunk registry before file index.
+	mfsm.crMutex.RLock()
+	defer mfsm.crMutex.RUnlock()
+	mfsm.fiMutex.RLock()
+	defer mfsm.fiMutex.RUnlock()
+
+	file, err := mfsm.fileLocked(fileID)
 	if err != nil {
 		return nil, err
 	}
 
-	mfsm.crMutex.RLock()
-	defer mfsm.crMutex.RUnlock()
-
 	chunks := make([]*ChunkRecord, 0, len(file.ChunkIDs))
 	for _, cid := range file.ChunkIDs {
-		ck, ok := mfsm.chunkRegistry[cid]
-		if !ok {
-			return nil, ErrChunkNotFound
+		ck, err := mfsm.chunkLocked(cid)
+		if err != nil {
+			return nil, err
 		}
-		chunks = append(chunks, ck)
+		c := ck.Clone()
+		chunks = append(chunks, &c)
 	}
 	return chunks, nil
 }
 
 // Chunk reads
 
-// GetChunk performs a read-locked lookup of a ChunkRecord by chunk ID.
+// GetChunk performs a read-locked lookup of a ChunkRecord by chunk ID and
+// returns a clone, so callers cannot mutate FSM state.
 // Returns ErrChunkNotFound if the chunk is not in the registry.
 func (mfsm *MetadataFSM) GetChunk(chunkID string) (*ChunkRecord, error) {
 	mfsm.crMutex.RLock()
 	defer mfsm.crMutex.RUnlock()
-	chunk, ok := mfsm.chunkRegistry[chunkID]
-	if !ok {
-		return nil, ErrChunkNotFound
+	chunk, err := mfsm.chunkLocked(chunkID)
+	if err != nil {
+		return nil, err
 	}
-	return chunk, nil
+	c := chunk.Clone()
+	return &c, nil
 }
 
 // GetChunkLocations returns the NodeEntry for each live replica of a
@@ -948,16 +1011,18 @@ func (mfsm *MetadataFSM) GetChunksByNode(nodeID string) ([]string, error) {
 
 // Node reads
 
-// GetNode performs a read-locked lookup of a NodeEntry by node ID.
+// GetNode performs a read-locked lookup of a NodeEntry by node ID and
+// returns a clone, so callers cannot mutate FSM state.
 // Returns ErrNodeNotFound if the node is not in the registry.
 func (mfsm *MetadataFSM) GetNode(nodeID string) (*NodeEntry, error) {
 	mfsm.nrMutex.RLock()
 	defer mfsm.nrMutex.RUnlock()
-	node, ok := mfsm.nodeRegistry[nodeID]
-	if !ok {
-		return nil, ErrNodeNotFound
+	node, err := mfsm.nodeLocked(nodeID)
+	if err != nil {
+		return nil, err
 	}
-	return node, nil
+	c := node.Clone()
+	return &c, nil
 }
 
 // GetLiveNodes returns a copy of every NodeEntry with status "alive".
@@ -1065,11 +1130,11 @@ func (mfsm *MetadataFSM) HasActiveRepairForChunkTarget(chunkID, targetNodeID str
 func (mfsm *MetadataFSM) UpdateLastSeen(nodeID string, ts time.Time) error {
 	mfsm.nrMutex.Lock()
 	defer mfsm.nrMutex.Unlock()
-	node, ok := mfsm.nodeRegistry[nodeID]
-	if !ok {
-		return ErrNodeNotFound
+	node, err := mfsm.nodeLocked(nodeID)
+	if err != nil {
+		return err
 	}
-	node.LastSeen = ts
+	node.LastSeen = ts // live entry, not a clone
 	return nil
 }
 
