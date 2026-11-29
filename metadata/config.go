@@ -23,6 +23,12 @@ const (
 	DefaultWatcherInterval   = 5 * time.Second
 	DefaultReconcileDelay    = 30 * time.Second
 
+	DefaultRepairTickInterval   = 5 * time.Second
+	DefaultRepairJobTimeout     = 2 * time.Minute
+	DefaultMaxRepairAttempts    = 8
+	DefaultRepairRescanInterval = 60 * time.Second
+	DefaultDoneJobRetention     = time.Hour
+
 	DefaultHeartbeatTimeout = 1 * time.Second
 	DefaultElectionTimeout  = 5 * time.Second
 	DefaultSnapshotInterval = 30 * time.Second
@@ -52,6 +58,12 @@ const (
 	EnvMetadataSnapshotInterval  string = "METADATA_SNAPSHOT_INTERVAL"
 	EnvMetadataSnapshotThreshold string = "METADATA_SNAPSHOT_THRESHOLD"
 	EnvMetadataSnapshotRetain    string = "METADATA_SNAPSHOT_RETAIN"
+
+	EnvMetadataRepairTickInterval   string = "METADATA_REPAIR_TICK_INTERVAL"
+	EnvMetadataRepairJobTimeout     string = "METADATA_REPAIR_JOB_TIMEOUT"
+	EnvMetadataMaxRepairAttempts    string = "METADATA_MAX_REPAIR_ATTEMPTS"
+	EnvMetadataRepairRescanInterval string = "METADATA_REPAIR_RESCAN_INTERVAL"
+	EnvMetadataDoneJobRetention     string = "METADATA_DONE_JOB_RETENTION"
 )
 
 type NodeConfig struct {
@@ -77,6 +89,15 @@ type NodeConfig struct {
 
 	SnapshotThreshold uint64 `json:"snapshot_threshold"`
 	SnapshotRetain    int    `json:"snapshot_retain"`
+
+	// Repair scheduler: tick period, how long a dispatched job may stay
+	// silent, failures before a job is abandoned, full-rescan period, and
+	// how long done/abandoned jobs are kept.
+	RepairTickInterval   time.Duration `json:"repair_tick_interval"`
+	RepairJobTimeout     time.Duration `json:"repair_job_timeout"`
+	MaxRepairAttempts    int           `json:"max_repair_attempts"`
+	RepairRescanInterval time.Duration `json:"repair_rescan_interval"`
+	DoneJobRetention     time.Duration `json:"done_job_retention"`
 }
 
 func DefaultNodeConfig() NodeConfig {
@@ -95,6 +116,12 @@ func DefaultNodeConfig() NodeConfig {
 		SnapshotInterval:  DefaultSnapshotInterval,
 		SnapshotThreshold: DefaultSnapshotThreshold,
 		SnapshotRetain:    DefaultSnapshotRetain,
+
+		RepairTickInterval:   DefaultRepairTickInterval,
+		RepairJobTimeout:     DefaultRepairJobTimeout,
+		MaxRepairAttempts:    DefaultMaxRepairAttempts,
+		RepairRescanInterval: DefaultRepairRescanInterval,
+		DoneJobRetention:     DefaultDoneJobRetention,
 	}
 }
 
@@ -117,6 +144,22 @@ func (c *NodeConfig) Validate() error {
 	if !(c.WatcherInterval < c.SuspectTimeout && c.SuspectTimeout < c.DeadTimeout) {
 		return fmt.Errorf("config: require WatcherInterval (%s) < SuspectTimeout (%s) < DeadTimeout (%s)",
 			c.WatcherInterval, c.SuspectTimeout, c.DeadTimeout)
+	}
+	for _, f := range []struct {
+		name string
+		d    time.Duration
+	}{
+		{"RepairTickInterval", c.RepairTickInterval},
+		{"RepairJobTimeout", c.RepairJobTimeout},
+		{"RepairRescanInterval", c.RepairRescanInterval},
+		{"DoneJobRetention", c.DoneJobRetention},
+	} {
+		if f.d <= 0 {
+			return fmt.Errorf("config: %s must be positive, got %s", f.name, f.d)
+		}
+	}
+	if c.MaxRepairAttempts <= 0 {
+		return fmt.Errorf("config: MaxRepairAttempts must be positive, got %d", c.MaxRepairAttempts)
 	}
 	if err := os.MkdirAll(c.RaftDir, 0755); err != nil {
 		return fmt.Errorf("failed to create raft dir %s: %w", c.RaftDir, err)
@@ -178,6 +221,12 @@ func (c *NodeConfig) ApplyJSON(path string) error {
 		SnapshotInterval  json.RawMessage   `json:"snapshot_interval"`
 		SnapshotThreshold *uint64           `json:"snapshot_threshold"`
 		SnapshotRetain    *int              `json:"snapshot_retain"`
+
+		RepairTickInterval   json.RawMessage `json:"repair_tick_interval"`
+		RepairJobTimeout     json.RawMessage `json:"repair_job_timeout"`
+		MaxRepairAttempts    *int            `json:"max_repair_attempts"`
+		RepairRescanInterval json.RawMessage `json:"repair_rescan_interval"`
+		DoneJobRetention     json.RawMessage `json:"done_job_retention"`
 	}
 
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -217,6 +266,9 @@ func (c *NodeConfig) ApplyJSON(path string) error {
 	if raw.SnapshotRetain != nil {
 		c.SnapshotRetain = *raw.SnapshotRetain
 	}
+	if raw.MaxRepairAttempts != nil {
+		c.MaxRepairAttempts = *raw.MaxRepairAttempts
+	}
 
 	if err := applyDurationJSON(raw.SuspectTimeout, &c.SuspectTimeout); err != nil {
 		return fmt.Errorf("config: suspect_timeout: %w", err)
@@ -238,6 +290,18 @@ func (c *NodeConfig) ApplyJSON(path string) error {
 	}
 	if err := applyDurationJSON(raw.SnapshotInterval, &c.SnapshotInterval); err != nil {
 		return fmt.Errorf("config: snapshot_interval: %w", err)
+	}
+	if err := applyDurationJSON(raw.RepairTickInterval, &c.RepairTickInterval); err != nil {
+		return fmt.Errorf("config: repair_tick_interval: %w", err)
+	}
+	if err := applyDurationJSON(raw.RepairJobTimeout, &c.RepairJobTimeout); err != nil {
+		return fmt.Errorf("config: repair_job_timeout: %w", err)
+	}
+	if err := applyDurationJSON(raw.RepairRescanInterval, &c.RepairRescanInterval); err != nil {
+		return fmt.Errorf("config: repair_rescan_interval: %w", err)
+	}
+	if err := applyDurationJSON(raw.DoneJobRetention, &c.DoneJobRetention); err != nil {
+		return fmt.Errorf("config: done_job_retention: %w", err)
 	}
 
 	return nil
@@ -313,6 +377,25 @@ func (c *NodeConfig) ApplyEnv() error {
 			return fmt.Errorf("invalid env var %s: %w", EnvMetadataSnapshotRetain, err)
 		}
 		c.SnapshotRetain = parsed
+	}
+	if err := applyDurationEnv(EnvMetadataRepairTickInterval, &c.RepairTickInterval); err != nil {
+		return err
+	}
+	if err := applyDurationEnv(EnvMetadataRepairJobTimeout, &c.RepairJobTimeout); err != nil {
+		return err
+	}
+	if v := os.Getenv(EnvMetadataMaxRepairAttempts); v != "" {
+		parsed, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid env var %s: %w", EnvMetadataMaxRepairAttempts, err)
+		}
+		c.MaxRepairAttempts = parsed
+	}
+	if err := applyDurationEnv(EnvMetadataRepairRescanInterval, &c.RepairRescanInterval); err != nil {
+		return err
+	}
+	if err := applyDurationEnv(EnvMetadataDoneJobRetention, &c.DoneJobRetention); err != nil {
+		return err
 	}
 	return nil
 }
@@ -420,6 +503,21 @@ func (c *NodeConfig) Default() {
 	}
 	if c.SnapshotRetain <= 0 {
 		c.SnapshotRetain = DefaultSnapshotRetain
+	}
+	if c.RepairTickInterval <= 0 {
+		c.RepairTickInterval = DefaultRepairTickInterval
+	}
+	if c.RepairJobTimeout <= 0 {
+		c.RepairJobTimeout = DefaultRepairJobTimeout
+	}
+	if c.MaxRepairAttempts <= 0 {
+		c.MaxRepairAttempts = DefaultMaxRepairAttempts
+	}
+	if c.RepairRescanInterval <= 0 {
+		c.RepairRescanInterval = DefaultRepairRescanInterval
+	}
+	if c.DoneJobRetention <= 0 {
+		c.DoneJobRetention = DefaultDoneJobRetention
 	}
 }
 

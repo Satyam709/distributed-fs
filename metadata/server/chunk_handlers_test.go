@@ -71,8 +71,7 @@ func TestNewMetadataServiceHandler_WithReconciler(t *testing.T) {
 	rec, err := reconcile.NewReconciler(m, nil, nil, nil, 0, 3)
 	require.NoError(t, err)
 
-	// Use a real RepairScheduler with a no-op proposer so the type matches.
-	rs := scheduler.NewRepairScheduler(nil, m, nil, nil, 3)
+	rs := scheduler.NewRepairScheduler(nil, m, nil, nil, scheduler.SchedulerConfig{ReplicationFactor: 3})
 	nw := watcher.NewNodeWatcher(m, nil, nil, watcher.WatcherConfig{})
 
 	deps := &HandlerDeps{

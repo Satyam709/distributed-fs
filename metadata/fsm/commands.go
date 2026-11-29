@@ -68,8 +68,9 @@ const (
 	// Adds a new RepairJob to the RepairJobRegistry.
 	CmdCreateRepairJob MetadataCmdType = 11
 
-	// CmdUpdateRepairJob — triggered by storage-node repair result.
-	// Updates RepairJob status (done/failed), attempt count, and error.
+	// CmdUpdateRepairJob — triggered by RepairScheduler (dispatch, result
+	// report, timeout, retry, abandon). Moves a RepairJob to a new status;
+	// becoming failed increments its attempt count.
 	CmdUpdateRepairJob MetadataCmdType = 12
 
 	// CmdAddChunkReplica — triggered by RepairScheduler after successful repair.
@@ -87,6 +88,10 @@ const (
 	// CmdMarkNodeSuspect — triggered by NodeWatcher when a node misses
 	// heartbeats for SuspectTimeout. Only transitions alive → suspect.
 	CmdMarkNodeSuspect MetadataCmdType = 16
+
+	// CmdPruneRepairJobs — triggered by RepairScheduler housekeeping.
+	// Deletes done and abandoned repair jobs last updated before a cutoff.
+	CmdPruneRepairJobs MetadataCmdType = 17
 )
 
 // MetadataCommand is the generic envelope serialised into every Raft log
@@ -210,15 +215,28 @@ type CommandCreateRepairJob struct {
 	TargetNode   string    `json:"target_node"`
 }
 
-// CommandUpdateRepairJob mutates an existing repair job's status,
-// attempt counter, and optional error message.
+// CommandUpdateRepairJob moves an existing repair job to Status. The
+// attempt counter is owned by the FSM: it is incremented whenever the job
+// becomes failed. NextAttemptAt, DispatchedAt and Error replace the job's
+// values; SourceNode and TargetNode replace them only when non-empty.
 type CommandUpdateRepairJob struct {
-	JobID      string       `json:"job_id"`
-	Status     RepairStatus `json:"status"`
-	SourceNode string       `json:"source_node"`
-	UpdatedAt  time.Time    `json:"updated_at"`
-	Attempts   uint64       `json:"attempts"`
-	Error      string       `json:"error"` // empty on success
+	JobID string `json:"job_id"`
+	// FromStatus, when set, makes the update conditional: it is rejected
+	// with ErrRepairJobConflict unless the job is currently in FromStatus.
+	FromStatus    RepairStatus `json:"from_status"`
+	Status        RepairStatus `json:"status"`
+	SourceNode    string       `json:"source_node"`
+	TargetNode    string       `json:"target_node"`
+	NextAttemptAt time.Time    `json:"next_attempt_at"`
+	DispatchedAt  time.Time    `json:"dispatched_at"`
+	UpdatedAt     time.Time    `json:"updated_at"`
+	Error         string       `json:"error"` // empty on success
+}
+
+// CommandPruneRepairJobs deletes done and abandoned repair jobs whose
+// UpdatedAt is before Before.
+type CommandPruneRepairJobs struct {
+	Before time.Time `json:"before"`
 }
 
 // CommandAddChunkReplica adds a single node to a chunk's replica list.

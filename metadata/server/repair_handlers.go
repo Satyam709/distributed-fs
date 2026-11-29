@@ -2,30 +2,25 @@ package server
 
 import (
 	"context"
+	"errors"
 
 	pb "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	"github.com/satyam709/distributed-fs/metadata/fsm"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
+// ReportRepairResult records a storage node's repair outcome. The scheduler
+// proposes every resulting state change itself.
 func (h *MetadataServiceHandler) ReportRepairResult(ctx context.Context, req *pb.ReportRepairResultRequest) (*pb.ReportRepairResultResponse, error) {
 	if !h.isLeader() {
 		return nil, h.leaderRedirect(ctx)
 	}
-	if req.JobSucceed {
-		err := h.deps.FSM.UpdateRepairJobStatus(h.deps.Raft, req.JobId, fsm.RepairStatusDone)
-		if err != nil {
-			return &pb.ReportRepairResultResponse{Success: false}, err
+	if err := h.deps.Scheduler.OnJobComplete(req.JobId, req.JobSucceed, req.Error); err != nil {
+		if errors.Is(err, fsm.ErrJobNotFound) {
+			return nil, status.Errorf(codes.NotFound, "repair job not found: %s", req.JobId)
 		}
-	} else {
-		err := h.deps.FSM.UpdateRepairJobStatus(h.deps.Raft, req.JobId, fsm.RepairStatusFailed)
-		if err != nil {
-			return &pb.ReportRepairResultResponse{Success: false}, err
-		}
-	}
-
-	err := h.deps.Scheduler.OnJobComplete(req.NodeId, req.JobId, req.JobSucceed, req.Error)
-	if err != nil {
-		return &pb.ReportRepairResultResponse{Success: false}, err
+		return nil, status.Errorf(codes.Internal, "recording repair result: %v", err)
 	}
 	return &pb.ReportRepairResultResponse{Success: true}, nil
 }

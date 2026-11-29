@@ -95,6 +95,14 @@ func NextRaftAddr() string {
 	return nextRaftAddr()
 }
 
+// Repair scheduler timings for single-metadata test clusters: ticks and
+// rescans are fast so repairs converge well within test deadlines.
+const (
+	testRepairTickInterval   = 500 * time.Millisecond
+	testRepairJobTimeout     = 30 * time.Second
+	testRepairRescanInterval = 5 * time.Second
+)
+
 // ---------------------------------------------------------------------------
 // TestCluster — 1 metadata + N storage
 // ---------------------------------------------------------------------------
@@ -135,6 +143,12 @@ func StartTestCluster(t TB, numStorage int) *TestCluster {
 		SnapshotInterval:  30 * time.Second,
 		SnapshotThreshold: 8192,
 		SnapshotRetain:    1,
+
+		RepairTickInterval:   testRepairTickInterval,
+		RepairJobTimeout:     testRepairJobTimeout,
+		MaxRepairAttempts:    metadata.DefaultMaxRepairAttempts,
+		RepairRescanInterval: testRepairRescanInterval,
+		DoneJobRetention:     metadata.DefaultDoneJobRetention,
 	}
 
 	app, err := metadata.NewMetadataApp(metaCfg)
@@ -260,6 +274,12 @@ func StartMultiMetadataCluster(t TB, numNodes int) *MultiMetaCluster {
 			SnapshotInterval:  120 * time.Second,
 			SnapshotThreshold: 8192,
 			SnapshotRetain:    1,
+
+			RepairTickInterval:   metadata.DefaultRepairTickInterval,
+			RepairJobTimeout:     metadata.DefaultRepairJobTimeout,
+			MaxRepairAttempts:    metadata.DefaultMaxRepairAttempts,
+			RepairRescanInterval: metadata.DefaultRepairRescanInterval,
+			DoneJobRetention:     metadata.DefaultDoneJobRetention,
 		}
 
 		app, err := metadata.NewMetadataApp(metaCfg)
@@ -523,6 +543,12 @@ func BuildMetaConfig(nodeID, raftAddr, raftDir string, bootstrap bool, replicati
 		SnapshotInterval:  120 * time.Second,
 		SnapshotThreshold: 8192,
 		SnapshotRetain:    1,
+
+		RepairTickInterval:   testRepairTickInterval,
+		RepairJobTimeout:     testRepairJobTimeout,
+		MaxRepairAttempts:    metadata.DefaultMaxRepairAttempts,
+		RepairRescanInterval: testRepairRescanInterval,
+		DoneJobRetention:     metadata.DefaultDoneJobRetention,
 	}
 }
 

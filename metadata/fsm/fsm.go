@@ -168,6 +168,9 @@ var (
 	ErrCommitConflict = errors.New("already committed with different contents")
 	// ErrChunkNotCommittable: the chunk's status (e.g. lost) forbids a commit.
 	ErrChunkNotCommittable = errors.New("chunk cannot be committed in its current state")
+	// ErrRepairJobConflict: a conditional CmdUpdateRepairJob found the job
+	// in a status other than its FromStatus.
+	ErrRepairJobConflict = errors.New("repair job is not in the expected status")
 )
 
 // NewEmptyMetadataFsm creates a MetadataFSM with empty registries.
@@ -304,6 +307,13 @@ func (mfsm *MetadataFSM) Apply(rlog *raft.Log) interface{} {
 			return err
 		}
 		return mfsm.handleCmdUpdateRepairJob(req)
+
+	case CmdPruneRepairJobs:
+		var req CommandPruneRepairJobs
+		if err := json.Unmarshal(cmd.Payload, &req); err != nil {
+			return err
+		}
+		return mfsm.handleCmdPruneRepairJobs(req)
 
 	case CmdAddChunkReplica:
 		var req CommandAddChunkReplica
@@ -920,12 +930,8 @@ func (mfsm *MetadataFSM) handleCmdMarkChunkLost(req CommandMarkChunkLost) error 
 
 // Repair-job command handlers
 
-// handleCmdCreateRepairJob creates a new repair job in the
+// handleCmdCreateRepairJob creates a new pending repair job in the
 // RepairJobRegistry. Duplicate job IDs are rejected.
-//
-// NOTE: source/target node IDs and chunk ID are currently left empty;
-// they will be populated by the RepairScheduler in a follow-up
-// CmdUpdateRepairJob once placement has been decided.
 func (mfsm *MetadataFSM) handleCmdCreateRepairJob(req CommandCreateRepairJob) error {
 	mfsm.jrMutex.Lock()
 	defer mfsm.jrMutex.Unlock()
@@ -948,9 +954,11 @@ func (mfsm *MetadataFSM) handleCmdCreateRepairJob(req CommandCreateRepairJob) er
 	return nil
 }
 
-// handleCmdUpdateRepairJob mutates an existing repair job's status,
-// attempt counter, and optional error message. Used by the gRPC handler
-// when a storage node reports repair completion or failure.
+// handleCmdUpdateRepairJob moves a repair job to a new status. A set
+// FromStatus turns the update into a compare-and-set, so two decisions
+// about one job (a dispatch racing a timeout, a late result report) cannot
+// both apply. The attempt counter is derived from the prior state: it is
+// incremented whenever the job becomes failed.
 func (mfsm *MetadataFSM) handleCmdUpdateRepairJob(req CommandUpdateRepairJob) error {
 	mfsm.jrMutex.Lock()
 	defer mfsm.jrMutex.Unlock()
@@ -958,12 +966,37 @@ func (mfsm *MetadataFSM) handleCmdUpdateRepairJob(req CommandUpdateRepairJob) er
 	if !ok {
 		return errors.Join(errors.New("cmdUpdateRepairJob: "), ErrJobNotFound)
 	}
+	if req.FromStatus != "" && job.Status != req.FromStatus {
+		return fmt.Errorf("cmdUpdateRepairJob: %w: job %s is %s, not %s",
+			ErrRepairJobConflict, req.JobID, job.Status, req.FromStatus)
+	}
+	if req.Status == RepairStatusFailed && job.Status != RepairStatusFailed {
+		job.Attempts++
+	}
 	job.Status = req.Status
 	job.UpdatedAt = req.UpdatedAt
 	job.Error = req.Error
-	job.Attempts = req.Attempts
+	job.NextAttemptAt = req.NextAttemptAt
+	job.DispatchedAt = req.DispatchedAt
 	if req.SourceNode != "" {
 		job.SourceNodeID = req.SourceNode
+	}
+	if req.TargetNode != "" {
+		job.TargetNodeID = req.TargetNode
+	}
+	return nil
+}
+
+// handleCmdPruneRepairJobs deletes terminal (done or abandoned) repair jobs
+// last updated before req.Before.
+func (mfsm *MetadataFSM) handleCmdPruneRepairJobs(req CommandPruneRepairJobs) error {
+	mfsm.jrMutex.Lock()
+	defer mfsm.jrMutex.Unlock()
+	for id, job := range mfsm.repairJobRegistry {
+		terminal := job.Status == RepairStatusDone || job.Status == RepairStatusLost
+		if terminal && job.UpdatedAt.Before(req.Before) {
+			delete(mfsm.repairJobRegistry, id)
+		}
 	}
 	return nil
 }
@@ -1181,19 +1214,30 @@ func (mfsm *MetadataFSM) GetChunkLocations(chunkID string) ([]NodeEntry, error) 
 	return nodes, nil
 }
 
-// GetChunksByNode scans the ChunkRegistry and returns the IDs of all
+// GetChunksByNode scans the ChunkRegistry and returns the sorted IDs of all
 // chunks that have the given node in their replica list.
 func (mfsm *MetadataFSM) GetChunksByNode(nodeID string) ([]string, error) {
+	return mfsm.filterChunkIDs(func(c *ChunkRecord) bool { return slices.Contains(c.Replicas, nodeID) }), nil
+}
+
+// ListChunkIDs returns the sorted IDs of all chunks with the given status.
+func (mfsm *MetadataFSM) ListChunkIDs(status ChunkStatus) []string {
+	return mfsm.filterChunkIDs(func(c *ChunkRecord) bool { return c.Status == status })
+}
+
+// filterChunkIDs returns the sorted IDs of the chunks matching keep.
+func (mfsm *MetadataFSM) filterChunkIDs(keep func(*ChunkRecord) bool) []string {
 	mfsm.crMutex.RLock()
 	defer mfsm.crMutex.RUnlock()
 
 	var chunkIDs []string
-	for _, chunk := range mfsm.chunkRegistry {
-		if slices.Contains(chunk.Replicas, nodeID) {
-			chunkIDs = append(chunkIDs, chunk.ChunkID)
+	for id, chunk := range mfsm.chunkRegistry {
+		if keep(chunk) {
+			chunkIDs = append(chunkIDs, id)
 		}
 	}
-	return chunkIDs, nil
+	slices.Sort(chunkIDs)
+	return chunkIDs
 }
 
 // Node reads
@@ -1262,52 +1306,52 @@ func (mfsm *MetadataFSM) GetRepairJob(jobID string) (RepairJob, error) {
 	return *job, nil
 }
 
-// GetJobsByStatus returns all repair jobs matching the given status.
-// Used for crash recovery (e.g. finding all InProgress jobs after
-// leader failover).
+// GetJobsByStatus returns value copies of all repair jobs with the given
+// status, oldest first (see filterJobs).
 func (mfsm *MetadataFSM) GetJobsByStatus(status RepairStatus) ([]RepairJob, error) {
-	mfsm.jrMutex.RLock()
-	defer mfsm.jrMutex.RUnlock()
-
-	var jobs []RepairJob
-	for _, job := range mfsm.repairJobRegistry {
-		if job.Status == status {
-			jobs = append(jobs, *job)
-		}
-	}
-	return jobs, nil
+	return mfsm.filterJobs(func(j *RepairJob) bool { return j.Status == status }), nil
 }
 
 // GetPendingJobsForNode returns value copies of all pending repair jobs
-// where the given node is the source. Used by the heartbeat handler to
-// piggyback repair instructions onto heartbeat responses.
+// whose source is the given node, oldest first. The scheduler dispatches
+// them on the node's heartbeat.
 func (mfsm *MetadataFSM) GetPendingJobsForNode(nodeID string) ([]RepairJob, error) {
+	return mfsm.filterJobs(func(j *RepairJob) bool {
+		return j.Status == RepairStatusPending && j.SourceNodeID == nodeID
+	}), nil
+}
+
+// ActiveRepairJobs returns value copies of the chunk's active (pending or
+// in-progress) repair jobs, oldest first.
+func (mfsm *MetadataFSM) ActiveRepairJobs(chunkID string) []RepairJob {
+	return mfsm.filterJobs(func(j *RepairJob) bool { return j.ChunkID == chunkID && j.IsActive() })
+}
+
+// ActiveRepairCount returns the number of the chunk's pending or
+// in-progress repair jobs.
+func (mfsm *MetadataFSM) ActiveRepairCount(chunkID string) int {
+	return len(mfsm.ActiveRepairJobs(chunkID))
+}
+
+// filterJobs returns value copies of the repair jobs matching keep, ordered
+// by CreatedAt then JobID so callers see a stable order.
+func (mfsm *MetadataFSM) filterJobs(keep func(*RepairJob) bool) []RepairJob {
 	mfsm.jrMutex.RLock()
 	defer mfsm.jrMutex.RUnlock()
 
 	var jobs []RepairJob
 	for _, job := range mfsm.repairJobRegistry {
-		if job.Status == RepairStatusPending && job.SourceNodeID == nodeID {
+		if keep(job) {
 			jobs = append(jobs, *job)
 		}
 	}
-	return jobs, nil
-}
-
-// HasActiveRepairForChunkTarget returns true if any pending or in-progress
-// repair job already exists for the given chunk→target combination.
-// Used to prevent duplicate repair jobs from being scheduled.
-func (mfsm *MetadataFSM) HasActiveRepairForChunkTarget(chunkID, targetNodeID string) bool {
-	mfsm.jrMutex.RLock()
-	defer mfsm.jrMutex.RUnlock()
-
-	for _, job := range mfsm.repairJobRegistry {
-		if job.ChunkID == chunkID && job.TargetNodeID == targetNodeID &&
-			(job.Status == RepairStatusPending || job.Status == RepairStatusInProgress) {
-			return true
+	slices.SortFunc(jobs, func(a, b RepairJob) int {
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
 		}
-	}
-	return false
+		return strings.Compare(a.JobID, b.JobID)
+	})
+	return jobs
 }
 
 // GetAllNodes returns a value-copy of every NodeEntry in the registry,
@@ -1322,17 +1366,6 @@ func (mfsm *MetadataFSM) GetAllNodes() []NodeEntry {
 		nodes = append(nodes, *node)
 	}
 	return nodes
-}
-
-// Proposes the new status through raft
-func (mfsm *MetadataFSM) UpdateRepairJobStatus(raft *raft.Raft, jobid string, status RepairStatus) error {
-	updateJob := CommandUpdateRepairJob{JobID: jobid, Status: status, UpdatedAt: time.Now()}
-	payload, err := json.Marshal(updateJob)
-	if err != nil {
-		return err
-	}
-	cmd := MetadataCommand{Type: CmdUpdateRepairJob, Payload: payload}
-	return Propose(raft, cmd)
 }
 
 func ProposeUpdateNodeSpace(raft *raft.Raft, nodeID string, space uint64, cc uint64) error {

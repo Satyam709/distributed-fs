@@ -103,6 +103,58 @@ func TestApplyEnv_ReadsGRPCAdvertise(t *testing.T) {
 	assert.Equal(t, "meta-1:4001", cfg.GRPCAdvertise)
 }
 
+func TestRepairDefaults(t *testing.T) {
+	cfg := DefaultNodeConfig()
+	assert.Equal(t, 5*time.Second, cfg.RepairTickInterval)
+	assert.Equal(t, 2*time.Minute, cfg.RepairJobTimeout)
+	assert.Equal(t, 8, cfg.MaxRepairAttempts)
+	assert.Equal(t, 60*time.Second, cfg.RepairRescanInterval)
+	assert.Equal(t, time.Hour, cfg.DoneJobRetention)
+}
+
+func TestApplyJSON_ReadsRepairSettings(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	require.NoError(t, os.WriteFile(configPath, []byte(`{
+		"repair_tick_interval": "1s",
+		"repair_job_timeout": "30s",
+		"max_repair_attempts": 3,
+		"repair_rescan_interval": "10s",
+		"done_job_retention": "5m"
+	}`), 0644))
+
+	cfg := DefaultNodeConfig()
+	require.NoError(t, cfg.ApplyJSON(configPath))
+
+	assert.Equal(t, time.Second, cfg.RepairTickInterval)
+	assert.Equal(t, 30*time.Second, cfg.RepairJobTimeout)
+	assert.Equal(t, 3, cfg.MaxRepairAttempts)
+	assert.Equal(t, 10*time.Second, cfg.RepairRescanInterval)
+	assert.Equal(t, 5*time.Minute, cfg.DoneJobRetention)
+}
+
+func TestApplyEnv_ReadsRepairSettings(t *testing.T) {
+	t.Setenv(EnvMetadataRepairTickInterval, "2s")
+	t.Setenv(EnvMetadataRepairJobTimeout, "45s")
+	t.Setenv(EnvMetadataMaxRepairAttempts, "4")
+	t.Setenv(EnvMetadataRepairRescanInterval, "20s")
+	t.Setenv(EnvMetadataDoneJobRetention, "2h")
+
+	cfg := DefaultNodeConfig()
+	require.NoError(t, cfg.ApplyEnv())
+
+	assert.Equal(t, 2*time.Second, cfg.RepairTickInterval)
+	assert.Equal(t, 45*time.Second, cfg.RepairJobTimeout)
+	assert.Equal(t, 4, cfg.MaxRepairAttempts)
+	assert.Equal(t, 20*time.Second, cfg.RepairRescanInterval)
+	assert.Equal(t, 2*time.Hour, cfg.DoneJobRetention)
+}
+
+func TestApplyEnv_RejectsBadMaxRepairAttempts(t *testing.T) {
+	t.Setenv(EnvMetadataMaxRepairAttempts, "many")
+	cfg := DefaultNodeConfig()
+	assert.Error(t, cfg.ApplyEnv())
+}
+
 func TestRaftAdvertiseAddr(t *testing.T) {
 	cfg := NodeConfig{RaftAddr: "0.0.0.0:5001"}
 	assert.Equal(t, "0.0.0.0:5001", cfg.RaftAdvertiseAddr())

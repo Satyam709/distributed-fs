@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,652 +16,565 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// Test helpers
+// Test harness
 // ---------------------------------------------------------------------------
 
-// testProposer records every proposed command and applies it to a real FSM
-// so subsequent reads return consistent state.
-type testProposer struct {
-	fsm      *fsm.MetadataFSM
+var t0 = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+// fakeClock is a manually advanced clock.
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = t
+}
+
+// recordingProposer records every proposed command and applies it to a real
+// FSM, so the scheduler observes the effects of its own proposals.
+type recordingProposer struct {
+	fsm *fsm.MetadataFSM
+
+	mu       sync.Mutex
+	leader   bool
 	proposed []fsm.MetadataCommand
 }
 
-func (tp *testProposer) propose(cmd fsm.MetadataCommand) error {
-	tp.proposed = append(tp.proposed, cmd)
+func (p *recordingProposer) IsLeader() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.leader
+}
+
+func (p *recordingProposer) Propose(cmd fsm.MetadataCommand) error {
+	p.mu.Lock()
+	p.proposed = append(p.proposed, cmd)
+	p.mu.Unlock()
+	return applyCommand(p.fsm, cmd)
+}
+
+// ofType returns the proposed commands of the given type, in order.
+func (p *recordingProposer) ofType(typ fsm.MetadataCmdType) []fsm.MetadataCommand {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []fsm.MetadataCommand
+	for _, c := range p.proposed {
+		if c.Type == typ {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (p *recordingProposer) count() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.proposed)
+}
+
+func (p *recordingProposer) reset() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.proposed = nil
+}
+
+func applyCommand(m *fsm.MetadataFSM, cmd fsm.MetadataCommand) error {
 	raw, err := json.Marshal(cmd)
 	if err != nil {
 		return err
 	}
-	if result := tp.fsm.Apply(&raft.Log{Data: raw}); result != nil {
-		if e, ok := result.(error); ok {
+	if out := m.Apply(&raft.Log{Data: raw}); out != nil {
+		if e, ok := out.(error); ok {
 			return e
 		}
 	}
 	return nil
 }
 
-// placementStub returns pre-configured nodes.
-type placementStub struct {
-	nodes        []fsm.NodeEntry
-	reverseNodes []fsm.NodeEntry
-	reverseCount int
+type harness struct {
+	t     *testing.T
+	fsm   *fsm.MetadataFSM
+	clock *fakeClock
+	prop  *recordingProposer
+	rs    *RepairScheduler
 }
 
-func (p *placementStub) SelectNodes(_ []fsm.NodeEntry, _ string, _ int, count int, _ ...fsm.NodeEntry) ([]fsm.NodeEntry, error) {
-	if count > len(p.nodes) {
-		return p.nodes, nil
+func testConfig(clock *fakeClock) SchedulerConfig {
+	return SchedulerConfig{
+		ReplicationFactor: 3,
+		MaxAttempts:       8,
+		TickInterval:      5 * time.Second,
+		JobTimeout:        2 * time.Minute,
+		RescanInterval:    60 * time.Second,
+		DoneRetention:     time.Hour,
+		Now:               clock.Now,
 	}
-	return p.nodes[:count], nil
-}
-func (p *placementStub) SelectNodeReverse(_ []fsm.NodeEntry, _ string, _ int, count int, _ ...fsm.NodeEntry) ([]fsm.NodeEntry, error) {
-	p.reverseCount = count
-	if count > len(p.reverseNodes) {
-		return p.reverseNodes, nil
-	}
-	return p.reverseNodes[:count], nil
-}
-func (p *placementStub) SelectPrimary(nodes []fsm.NodeEntry) fsm.NodeEntry {
-	if len(nodes) == 0 {
-		return fsm.NodeEntry{}
-	}
-	return nodes[0]
 }
 
-func applyFSMCommand(t *testing.T, m *fsm.MetadataFSM, typ fsm.MetadataCmdType, payload any) {
+// newHarness builds a leader scheduler over a fresh FSM with alive nodes
+// a, b, c and d (d has the most free space, a the least).
+func newHarness(t *testing.T) *harness {
 	t.Helper()
+	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
+	clock := &fakeClock{now: t0}
+	prop := &recordingProposer{fsm: m, leader: true}
+	h := &harness{
+		t:     t,
+		fsm:   m,
+		clock: clock,
+		prop:  prop,
+		rs: NewRepairScheduler(prop, m,
+			placement.LeastLoadedStrategy{}, placement.MostFreeSpaceStrategy{}, testConfig(clock)),
+	}
+	for i, id := range []string{"a", "b", "c", "d"} {
+		h.apply(fsm.CmdRegisterNode, fsm.CommandRegisterNode{
+			NodeID: id, Address: id + ":4000", FreeSpace: uint64(1000 * (i + 1)), CreatedAt: t0,
+		})
+	}
+	return h
+}
 
+func (h *harness) apply(typ fsm.MetadataCmdType, payload any) {
+	h.t.Helper()
 	raw, err := json.Marshal(payload)
-	require.NoError(t, err)
+	require.NoError(h.t, err)
+	require.NoError(h.t, applyCommand(h.fsm, fsm.MetadataCommand{Type: typ, Payload: raw}))
+}
 
-	cmdRaw, err := json.Marshal(fsm.MetadataCommand{Type: typ, Payload: raw})
-	require.NoError(t, err)
+// completeChunk creates a one-chunk file whose chunk is committed on replicas.
+func (h *harness) completeChunk(chunkID string, replicas ...string) {
+	h.t.Helper()
+	h.apply(fsm.CmdCreateFile, fsm.CommandCreateFile{
+		FileID: "file-" + chunkID, FileName: chunkID + ".bin", ChunkIDs: []string{chunkID},
+		FileSize: 1, ChunkSize: 1, CreatedAt: t0,
+	})
+	h.apply(fsm.CmdCommitChunk, fsm.CommandCommitChunk{
+		ChunkID: chunkID, FileID: "file-" + chunkID, NodeIDs: replicas,
+		Checksum: []byte("sum"), Size: 1, CommittedAt: t0,
+	})
+}
 
-	if out := m.Apply(&raft.Log{Data: cmdRaw}); out != nil {
-		require.NoError(t, out.(error))
+func (h *harness) killNode(id string) {
+	h.t.Helper()
+	h.apply(fsm.CmdMarkNodeDead, fsm.CommandMarkNodeDead{NodeID: id, UpdatedAt: t0})
+}
+
+func (h *harness) createJob(jobID, chunkID, source, target string) {
+	h.t.Helper()
+	h.apply(fsm.CmdCreateRepairJob, fsm.CommandCreateRepairJob{
+		JobID: jobID, ChunkID: chunkID, SourceNode: source, TargetNode: target, CreatedAt: t0,
+	})
+}
+
+func (h *harness) setJob(jobID string, upd fsm.CommandUpdateRepairJob) {
+	h.t.Helper()
+	upd.JobID = jobID
+	h.apply(fsm.CmdUpdateRepairJob, upd)
+}
+
+// failJobTimes drives a job through n dispatch → failure cycles.
+func (h *harness) failJobTimes(jobID string, n int) {
+	h.t.Helper()
+	for range n {
+		h.setJob(jobID, fsm.CommandUpdateRepairJob{Status: fsm.RepairStatusInProgress, DispatchedAt: t0, UpdatedAt: t0})
+		h.setJob(jobID, fsm.CommandUpdateRepairJob{Status: fsm.RepairStatusFailed, NextAttemptAt: t0, UpdatedAt: t0})
 	}
 }
 
-// setupBaseState registers nodes, creates a file, and commits chunks to
-// give the scheduler something to work with.
-func setupBaseState(t *testing.T, m *fsm.MetadataFSM) {
+func (h *harness) job(jobID string) fsm.RepairJob {
+	h.t.Helper()
+	j, err := h.fsm.GetRepairJob(jobID)
+	require.NoError(h.t, err)
+	return j
+}
+
+func (h *harness) activeTargets(chunkID string) []string {
+	var out []string
+	for _, j := range h.fsm.ActiveRepairJobs(chunkID) {
+		out = append(out, j.TargetNodeID)
+	}
+	return out
+}
+
+func decode[T any](t *testing.T, cmd fsm.MetadataCommand) T {
 	t.Helper()
-	now := time.Now()
-
-	applyFSMCommand(t, m, fsm.CmdRegisterNode, fsm.CommandRegisterNode{
-		NodeID: "node-a", Address: "10.0.0.1:4000", FreeSpace: 1024, ChunkCount: 5, CreatedAt: now,
-	})
-	applyFSMCommand(t, m, fsm.CmdRegisterNode, fsm.CommandRegisterNode{
-		NodeID: "node-b", Address: "10.0.0.2:4000", FreeSpace: 2048, ChunkCount: 2, CreatedAt: now,
-	})
-	applyFSMCommand(t, m, fsm.CmdRegisterNode, fsm.CommandRegisterNode{
-		NodeID: "node-c", Address: "10.0.0.3:4000", FreeSpace: 512, ChunkCount: 10, CreatedAt: now,
-	})
-
-	applyFSMCommand(t, m, fsm.CmdCreateFile, fsm.CommandCreateFile{
-		FileID: "file-1", FileName: "f.bin", ChunkIDs: []string{"chunk-1", "chunk-2"}, FileSize: 2, ChunkSize: 1,
-		CreatedAt: now,
-	})
-
-	applyFSMCommand(t, m, fsm.CmdCommitChunk, fsm.CommandCommitChunk{
-		ChunkID: "chunk-1", FileID: "file-1", NodeIDs: []string{"node-a", "node-b"}, Checksum: []byte("sum-1"),
-	})
-	applyFSMCommand(t, m, fsm.CmdCommitChunk, fsm.CommandCommitChunk{
-		ChunkID: "chunk-2", FileID: "file-1", NodeIDs: []string{"node-a", "node-b"}, Checksum: []byte("sum-2"),
-	})
-}
-
-func newTestScheduler(t *testing.T, m *fsm.MetadataFSM, ps *placementStub, rf int) (*RepairScheduler, *testProposer) {
-	t.Helper()
-	tp := &testProposer{fsm: m}
-	rs := newTestableScheduler(m, placement.LeastLoadedStrategy{}, ps, rf, tp.propose)
-	return rs, tp
+	var v T
+	require.NoError(t, json.Unmarshal(cmd.Payload, &v))
+	return v
 }
 
 // ---------------------------------------------------------------------------
-// Tests: scheduleRepairJobs
+// Scheduling
 // ---------------------------------------------------------------------------
 
-func TestScheduleRepairJobs_OverReplicatedUsesPositiveReverseCount(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	ps := &placementStub{}
-	rs, _ := newTestScheduler(t, m, ps, 3)
+func TestSchedule_DeficitAccountsForActiveJobs(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a")
+	h.createJob("existing", "c1", "a", "b")
 
-	rs.scheduleRepairJobs("chunk-1", nil, -2)
+	h.rs.ScheduleRepairForChunk("c1")
 
-	assert.Equal(t, 2, ps.reverseCount)
+	created := h.prop.ofType(fsm.CmdCreateRepairJob)
+	require.Len(t, created, 1)
+	job := decode[fsm.CommandCreateRepairJob](t, created[0])
+	assert.Equal(t, "a", job.SourceNode)
+	assert.NotContains(t, []string{"a", "b"}, job.TargetNode)
+	assert.Equal(t, t0, job.CreatedAt)
 }
 
-func TestScheduleRepairJobs_UnderReplicated_CreatesJobs(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	setupBaseState(t, m)
+func TestSchedule_FullyReplicatedIsNoop(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b", "c")
 
-	target := fsm.NodeEntry{NodeID: "node-c", FreeSpace: 512}
-	ps := &placementStub{nodes: []fsm.NodeEntry{target}}
-	rs, tp := newTestScheduler(t, m, ps, 3)
+	h.rs.ScheduleRepairForChunk("c1")
+	h.rs.ScheduleRepairForChunk("missing")
 
-	liveReplicas := []fsm.NodeEntry{
-		{NodeID: "node-a", ChunkCount: 5},
-		{NodeID: "node-b", ChunkCount: 2},
-	}
-	rs.scheduleRepairJobs("chunk-1", liveReplicas, 1)
-
-	// Should have proposed exactly one CmdCreateRepairJob
-	require.Len(t, tp.proposed, 1)
-	assert.Equal(t, fsm.CmdCreateRepairJob, tp.proposed[0].Type)
-
-	// The job should be in the jobs channel
-	require.Len(t, rs.jobs, 1)
-
-	// Verify the job was created with the least-loaded source (node-b has ChunkCount=2)
-	var cmd fsm.CommandCreateRepairJob
-	require.NoError(t, json.Unmarshal(tp.proposed[0].Payload, &cmd))
-	assert.Equal(t, "node-b", cmd.SourceNode, "should pick least-loaded node as source")
-	assert.Equal(t, "node-c", cmd.TargetNode)
-	assert.Equal(t, "chunk-1", cmd.ChunkID)
-	assert.False(t, cmd.DeleteSource)
+	assert.Zero(t, h.prop.count())
 }
 
-func TestScheduleRepairJobs_NoLiveReplicas_Skips(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	ps := &placementStub{}
-	rs, tp := newTestScheduler(t, m, ps, 3)
-
-	rs.scheduleRepairJobs("chunk-1", nil, 1)
-
-	assert.Empty(t, tp.proposed, "should not propose anything without live replicas")
-	assert.Len(t, rs.jobs, 0)
-}
-
-func TestScheduleRepairJobs_NonBlockingSend(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	setupBaseState(t, m)
-
-	// Create many target nodes
-	var targets []fsm.NodeEntry
-	for i := 0; i < repairQueueCapacity+10; i++ {
-		targets = append(targets, fsm.NodeEntry{NodeID: "target-node"})
-	}
-	ps := &placementStub{nodes: targets}
-	rs, _ := newTestScheduler(t, m, ps, repairQueueCapacity+10+2)
-
-	liveReplicas := []fsm.NodeEntry{{NodeID: "node-a", ChunkCount: 1}}
-
-	// This should NOT deadlock even though we're sending more than buffer size
-	done := make(chan struct{})
-	go func() {
-		rs.scheduleRepairJobs("chunk-1", liveReplicas, repairQueueCapacity+10)
-		close(done)
-	}()
-
-	select {
-	case <-done:
-		// success - didn't block
-	case <-time.After(2 * time.Second):
-		t.Fatal("scheduleRepairJobs blocked — channel deadlock not fixed")
-	}
-}
-
-// ---------------------------------------------------------------------------
-// Tests: ScheduleRepairForChunk
-// ---------------------------------------------------------------------------
-
-func TestScheduleRepairForChunk_UnderReplicated_CreatesJobs(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	setupBaseState(t, m)
-
-	// RF=3, chunks only have 2 replicas (node-a, node-b) => deficit=1
-	target := fsm.NodeEntry{NodeID: "node-c", FreeSpace: 512}
-	ps := &placementStub{nodes: []fsm.NodeEntry{target}}
-	rs, tp := newTestScheduler(t, m, ps, 3)
-
-	rs.ScheduleRepairForChunk("chunk-1")
-
-	require.Len(t, tp.proposed, 1)
-	assert.Equal(t, fsm.CmdCreateRepairJob, tp.proposed[0].Type)
-	assert.Len(t, rs.jobs, 1)
-}
-
-func TestScheduleRepairForChunk_FullyReplicated_NoOp(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	setupBaseState(t, m)
-
-	// RF=2, chunks have exactly 2 replicas
-	ps := &placementStub{}
-	rs, tp := newTestScheduler(t, m, ps, 2)
-
-	rs.ScheduleRepairForChunk("chunk-1")
-
-	assert.Empty(t, tp.proposed)
-	assert.Len(t, rs.jobs, 0)
-}
-
-func TestScheduleRepairForChunk_ChunkNotFound(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	ps := &placementStub{}
-	rs, tp := newTestScheduler(t, m, ps, 3)
-
-	rs.ScheduleRepairForChunk("ghost-chunk")
-
-	assert.Empty(t, tp.proposed)
-	assert.Len(t, rs.jobs, 0)
-}
-
-// ---------------------------------------------------------------------------
-// Tests: TriggerRepair
-// ---------------------------------------------------------------------------
-
-func TestTriggerRepair_UnderReplicated(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	setupBaseState(t, m)
-
-	// Mark node-a as dead so chunk-1 and chunk-2 only have 1 replica each
-	applyFSMCommand(t, m, fsm.CmdMarkNodeDead, fsm.CommandMarkNodeDead{
-		NodeID: "node-a", UpdatedAt: time.Now(),
+func TestSchedule_IgnoresIncompleteChunks(t *testing.T) {
+	h := newHarness(t)
+	h.apply(fsm.CmdCreateFile, fsm.CommandCreateFile{
+		FileID: "f", FileName: "f.bin", ChunkIDs: []string{"c1"}, FileSize: 1, ChunkSize: 1, CreatedAt: t0,
 	})
 
-	target := fsm.NodeEntry{NodeID: "node-c", FreeSpace: 512}
-	ps := &placementStub{nodes: []fsm.NodeEntry{target}}
-	rs, tp := newTestScheduler(t, m, ps, 2) // RF=2, need 1 more per chunk
+	h.rs.ScheduleRepairForChunk("c1")
 
-	rs.TriggerRepair("node-a")
-
-	// Should create repair jobs for both chunks
-	var createCommands int
-	for _, cmd := range tp.proposed {
-		if cmd.Type == fsm.CmdCreateRepairJob {
-			createCommands++
-		}
-	}
-	assert.Equal(t, 2, createCommands, "should create one repair job per under-replicated chunk")
+	assert.Zero(t, h.prop.count(), "an allocated chunk has no replicas yet and must not be marked lost")
 }
 
-func TestTriggerRepair_FullyReplicated(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	setupBaseState(t, m)
+func TestSchedule_NoLiveReplicasMarksChunkLost(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a")
+	h.killNode("a")
 
-	// RF=2, chunks have 2 replicas (node-a, node-b) — fully replicated
-	ps := &placementStub{}
-	rs, tp := newTestScheduler(t, m, ps, 2)
+	h.rs.ScheduleRepairForChunk("c1")
 
-	// node-c is not holding any chunks so trigger shouldn't do anything meaningful
-	rs.TriggerRepair("node-c")
-
-	assert.Empty(t, tp.proposed, "should not create jobs when chunks are fully replicated")
-}
-
-// ---------------------------------------------------------------------------
-// Tests: executeJob
-// ---------------------------------------------------------------------------
-
-func TestExecuteJob_AddsToPendingAndMarksInProgress(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	now := time.Now()
-
-	applyFSMCommand(t, m, fsm.CmdCreateRepairJob, fsm.CommandCreateRepairJob{
-		JobID: "job-1", CreatedAt: now, ChunkID: "chunk-1",
-		SourceNode: "node-a", TargetNode: "node-b",
-	})
-
-	rs, tp := newTestScheduler(t, m, &placementStub{}, 3)
-	rs.executeJob("job-1")
-
-	// Check pending jobs
-	pending := rs.GetPendingJobsForNode("node-a")
-	assert.Contains(t, pending, "job-1")
-
-	// Check that CmdUpdateRepairJob was proposed
-	require.Len(t, tp.proposed, 1)
-	assert.Equal(t, fsm.CmdUpdateRepairJob, tp.proposed[0].Type)
-
-	// Verify job is now in-progress in FSM
-	job, err := m.GetRepairJob("job-1")
+	assert.Len(t, h.prop.ofType(fsm.CmdMarkChunkLost), 1)
+	assert.Empty(t, h.prop.ofType(fsm.CmdCreateRepairJob))
+	ck, err := h.fsm.GetChunk("c1")
 	require.NoError(t, err)
+	assert.Equal(t, fsm.ChunkStatusLost, ck.Status)
+}
+
+func TestTriggerRepair_EvictsDeadNodeAndSchedules(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b", "c")
+	h.killNode("c")
+
+	h.rs.TriggerRepair("c")
+
+	require.Len(t, h.prop.ofType(fsm.CmdEvictChunkFromNode), 1)
+	ck, err := h.fsm.GetChunk("c1")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a", "b"}, ck.Replicas)
+	assert.Equal(t, []string{"d"}, h.activeTargets("c1"))
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+func TestDispatch_MarksInProgressOnce(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a")
+	h.createJob("j1", "c1", "a", "b")
+
+	first := h.rs.DispatchForNode("a")
+	require.Len(t, first, 1)
+	assert.Equal(t, "j1", first[0].JobID)
+	assert.Equal(t, fsm.RepairStatusInProgress, first[0].Status)
+
+	job := h.job("j1")
 	assert.Equal(t, fsm.RepairStatusInProgress, job.Status)
+	assert.Equal(t, t0, job.DispatchedAt)
+
+	assert.Empty(t, h.rs.DispatchForNode("a"))
+	assert.Empty(t, h.rs.DispatchForNode("b"), "jobs are dispatched to their source only")
 }
 
-func TestDupsJobsRejection(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-
-	setupBaseState(t, m)
-	targetNode := "node-c"
-	ps := &placementStub{[]fsm.NodeEntry{{
-		NodeID:    targetNode,
-		FreeSpace: 1024,
-	}}, nil, 0}
-	rs, _ := newTestScheduler(t, m, ps, 3)
-	rs.ScheduleRepairForChunk("chunk-1")
-	jobs, _ := m.GetJobsByStatus(fsm.RepairStatusPending)
-	require.Len(t, jobs, 1, "job should be present")
-	// executeJob
-	rs.executeJob(<-rs.jobs)
-
-	// try re-adding the same job
-	rs.ScheduleRepairForChunk("chunk-1")
-	rs.ScheduleRepairForChunk("chunk-1")
-	rs.ScheduleRepairForChunk("chunk-1")
-
-	select {
-	case j := <-rs.jobs:
-		assert.Empty(t, j, "found the dup job %v", j)
-	default:
+func TestDispatch_BoundedPerHeartbeat(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a")
+	for i := range maxDispatchPerHeartbeat + 3 {
+		h.createJob("j"+string(rune('A'+i)), "c1", "a", "b")
 	}
+
+	assert.Len(t, h.rs.DispatchForNode("a"), maxDispatchPerHeartbeat)
+	assert.Len(t, h.rs.DispatchForNode("a"), 3)
 }
 
 // ---------------------------------------------------------------------------
-// Tests: OnJobComplete
+// Tick: timeouts, retries, abandons, rescan, prune
 // ---------------------------------------------------------------------------
 
-func TestOnJobComplete_Success_AddsReplica(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	setupBaseState(t, m)
-	now := time.Now()
+func TestTick_TimesOutInProgress(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b")
+	h.createJob("j1", "c1", "a", "c")
+	h.rs.DispatchForNode("a")
 
-	applyFSMCommand(t, m, fsm.CmdCreateRepairJob, fsm.CommandCreateRepairJob{
-		JobID: "job-1", CreatedAt: now, ChunkID: "chunk-1",
-		SourceNode: "node-a", TargetNode: "node-c",
+	now := t0.Add(2*time.Minute + time.Second)
+	h.clock.Set(now)
+	h.rs.Tick()
+
+	job := h.job("j1")
+	assert.Equal(t, fsm.RepairStatusFailed, job.Status)
+	assert.Equal(t, uint64(1), job.Attempts)
+	assert.Equal(t, now.Add(2*time.Second), job.NextAttemptAt)
+}
+
+func TestTick_DoesNotTimeOutRecentDispatch(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b")
+	h.createJob("j1", "c1", "a", "c")
+	h.rs.DispatchForNode("a")
+
+	h.clock.Set(t0.Add(time.Minute))
+	h.rs.Tick()
+
+	assert.Equal(t, fsm.RepairStatusInProgress, h.job("j1").Status)
+}
+
+func TestTick_RetriesFailedAfterBackoff(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b")
+	h.createJob("j1", "c1", "a", "c")
+	h.failJobTimes("j1", 1)
+	h.killNode("a") // the old source is gone; b must take over
+	h.killNode("c") // and so is the old target
+
+	h.clock.Set(t0.Add(time.Second))
+	h.rs.Tick()
+
+	job := h.job("j1")
+	assert.Equal(t, fsm.RepairStatusPending, job.Status)
+	assert.Equal(t, "b", job.SourceNodeID)
+	assert.Equal(t, "d", job.TargetNodeID)
+	assert.Equal(t, uint64(1), job.Attempts)
+}
+
+func TestTick_WaitsForBackoff(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b")
+	h.createJob("j1", "c1", "a", "c")
+	h.setJob("j1", fsm.CommandUpdateRepairJob{Status: fsm.RepairStatusInProgress, UpdatedAt: t0})
+	h.setJob("j1", fsm.CommandUpdateRepairJob{
+		Status: fsm.RepairStatusFailed, NextAttemptAt: t0.Add(time.Minute), UpdatedAt: t0,
 	})
 
-	rs, tp := newTestScheduler(t, m, &placementStub{}, 3)
-	// Simulate executeJob adding to pending map
-	rs.mutex.Lock()
-	rs.pendingJobs["node-a"] = []string{"job-1"}
-	rs.mutex.Unlock()
+	h.rs.Tick()
 
-	err := rs.OnJobComplete("node-a", "job-1", true, "")
+	assert.Equal(t, fsm.RepairStatusFailed, h.job("j1").Status)
+}
+
+func TestTick_ClosesFailedJobWhenNoLongerNeeded(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b", "c")
+	h.createJob("j1", "c1", "a", "d")
+	h.failJobTimes("j1", 1)
+
+	h.clock.Set(t0.Add(time.Second))
+	h.rs.Tick()
+
+	assert.Equal(t, fsm.RepairStatusDone, h.job("j1").Status)
+	assert.Empty(t, h.prop.ofType(fsm.CmdCreateRepairJob))
+}
+
+func TestTick_AbandonsAfterMaxAttempts(t *testing.T) {
+	t.Run("live replicas remain", func(t *testing.T) {
+		h := newHarness(t)
+		h.completeChunk("c1", "a", "b")
+		h.createJob("j1", "c1", "a", "c")
+		h.failJobTimes("j1", 8)
+		require.Equal(t, uint64(8), h.job("j1").Attempts)
+
+		h.rs.Tick()
+
+		assert.Equal(t, fsm.RepairStatusLost, h.job("j1").Status)
+		assert.Empty(t, h.prop.ofType(fsm.CmdMarkChunkLost))
+	})
+
+	t.Run("no live replicas", func(t *testing.T) {
+		h := newHarness(t)
+		h.completeChunk("c1", "a")
+		h.createJob("j1", "c1", "a", "c")
+		h.failJobTimes("j1", 8)
+		h.killNode("a")
+
+		h.rs.Tick()
+
+		assert.Equal(t, fsm.RepairStatusLost, h.job("j1").Status)
+		assert.Len(t, h.prop.ofType(fsm.CmdMarkChunkLost), 1)
+		ck, err := h.fsm.GetChunk("c1")
+		require.NoError(t, err)
+		assert.Equal(t, fsm.ChunkStatusLost, ck.Status)
+	})
+}
+
+func TestTick_RescanFindsUnderReplicated(t *testing.T) {
+	h := newHarness(t)
+	h.apply(fsm.CmdRegisterNode, fsm.CommandRegisterNode{NodeID: "e", Address: "e:4000", FreeSpace: 500, CreatedAt: t0})
+	h.completeChunk("c1", "a", "b", "c")
+
+	h.rs.Tick() // first rescan: nothing to do
+	require.Empty(t, h.prop.ofType(fsm.CmdCreateRepairJob))
+
+	// Two holders die without anyone calling TriggerRepair.
+	h.killNode("b")
+	h.killNode("c")
+
+	h.clock.Set(t0.Add(time.Second))
+	h.rs.Tick()
+	require.Empty(t, h.prop.ofType(fsm.CmdCreateRepairJob), "rescan is not due yet")
+
+	h.clock.Set(t0.Add(60 * time.Second))
+	h.rs.Tick()
+	assert.Len(t, h.prop.ofType(fsm.CmdCreateRepairJob), 2)
+	assert.Len(t, h.activeTargets("c1"), 2)
+}
+
+func TestTick_NoopWhenNotLeader(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a")
+	h.createJob("j1", "c1", "a", "b")
+	h.rs.DispatchForNode("a")
+	h.prop.reset()
+	h.prop.leader = false
+
+	h.clock.Set(t0.Add(time.Hour))
+	h.rs.Tick()
+
+	assert.Zero(t, h.prop.count())
+}
+
+func TestTick_PrunesOldDoneJobs(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b", "c")
+	h.createJob("old", "c1", "a", "d")
+	h.setJob("old", fsm.CommandUpdateRepairJob{Status: fsm.RepairStatusDone, UpdatedAt: t0.Add(-time.Hour - time.Second)})
+	h.createJob("recent", "c1", "a", "d")
+	h.setJob("recent", fsm.CommandUpdateRepairJob{Status: fsm.RepairStatusDone, UpdatedAt: t0.Add(-time.Minute)})
+
+	h.rs.Tick()
+
+	prunes := h.prop.ofType(fsm.CmdPruneRepairJobs)
+	require.Len(t, prunes, 1)
+	assert.Equal(t, t0.Add(-time.Hour), decode[fsm.CommandPruneRepairJobs](t, prunes[0]).Before)
+	_, err := h.fsm.GetRepairJob("old")
+	assert.ErrorIs(t, err, fsm.ErrJobNotFound)
+	assert.Equal(t, fsm.RepairStatusDone, h.job("recent").Status)
+}
+
+func TestTick_NoPruneProposalWhenNothingToPrune(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b", "c")
+
+	h.rs.Tick()
+
+	assert.Empty(t, h.prop.ofType(fsm.CmdPruneRepairJobs))
+}
+
+// ---------------------------------------------------------------------------
+// Job completion
+// ---------------------------------------------------------------------------
+
+func TestOnJobComplete_SuccessAddsReplica(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b")
+	h.createJob("j1", "c1", "a", "c")
+	h.rs.DispatchForNode("a")
+	h.prop.reset()
+
+	require.NoError(t, h.rs.OnJobComplete("j1", true, ""))
+
+	updates := h.prop.ofType(fsm.CmdUpdateRepairJob)
+	require.Len(t, updates, 1)
+	assert.Equal(t, fsm.RepairStatusDone, decode[fsm.CommandUpdateRepairJob](t, updates[0]).Status)
+	adds := h.prop.ofType(fsm.CmdAddChunkReplica)
+	require.Len(t, adds, 1)
+	assert.Equal(t, fsm.CommandAddChunkReplica{ChunkID: "c1", NodeID: "c"}, decode[fsm.CommandAddChunkReplica](t, adds[0]))
+
+	ck, err := h.fsm.GetChunk("c1")
 	require.NoError(t, err)
-
-	// Should have proposed CmdAddChunkReplica
-	require.Len(t, tp.proposed, 1)
-	assert.Equal(t, fsm.CmdAddChunkReplica, tp.proposed[0].Type)
-
-	var addCmd fsm.CommandAddChunkReplica
-	require.NoError(t, json.Unmarshal(tp.proposed[0].Payload, &addCmd))
-	assert.Equal(t, "chunk-1", addCmd.ChunkID)
-	assert.Equal(t, "node-c", addCmd.NodeID)
-
-	// Verify chunk now has node-c in replicas
-	locations, err := m.GetChunkLocations("chunk-1")
-	require.NoError(t, err)
-	nodeIDs := make([]string, len(locations))
-	for i, n := range locations {
-		nodeIDs[i] = n.NodeID
-	}
-	assert.Contains(t, nodeIDs, "node-c")
-
-	// Should have removed from pending
-	assert.Empty(t, rs.GetPendingJobsForNode("node-a"))
+	assert.Equal(t, []string{"a", "b", "c"}, ck.Replicas)
 }
 
-func TestOnJobComplete_Success_DeleteSource_EvictsReplica(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	setupBaseState(t, m)
-	now := time.Now()
+func TestOnJobComplete_FailureSchedulesBackoff(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b")
+	h.createJob("j1", "c1", "a", "c")
+	h.rs.DispatchForNode("a")
 
-	// Over-replicated scenario: delete source node-a from chunk-1
-	applyFSMCommand(t, m, fsm.CmdCreateRepairJob, fsm.CommandCreateRepairJob{
-		JobID: "job-del", CreatedAt: now, ChunkID: "chunk-1",
-		DeleteSource: true, SourceNode: "node-a",
-	})
+	now := t0.Add(10 * time.Second)
+	h.clock.Set(now)
+	require.NoError(t, h.rs.OnJobComplete("j1", false, "disk full"))
 
-	rs, tp := newTestScheduler(t, m, &placementStub{}, 3)
-	rs.mutex.Lock()
-	rs.pendingJobs["node-a"] = []string{"job-del"}
-	rs.mutex.Unlock()
-
-	err := rs.OnJobComplete("node-a", "job-del", true, "")
-	require.NoError(t, err)
-
-	// Should have proposed CmdEvictChunkFromNode
-	require.Len(t, tp.proposed, 1)
-	assert.Equal(t, fsm.CmdEvictChunkFromNode, tp.proposed[0].Type)
-
-	var evictCmd fsm.CommandEvictChunkFromNode
-	require.NoError(t, json.Unmarshal(tp.proposed[0].Payload, &evictCmd))
-	assert.Equal(t, "chunk-1", evictCmd.ChunkID)
-	assert.Equal(t, "node-a", evictCmd.NodeID)
-
-	// Verify node-a is no longer in chunk-1's replicas
-	locations, err := m.GetChunkLocations("chunk-1")
-	require.NoError(t, err)
-	for _, loc := range locations {
-		assert.NotEqual(t, "node-a", loc.NodeID)
-	}
+	job := h.job("j1")
+	assert.Equal(t, fsm.RepairStatusFailed, job.Status)
+	assert.Equal(t, uint64(1), job.Attempts)
+	assert.Equal(t, now.Add(2*time.Second), job.NextAttemptAt)
+	assert.Equal(t, "disk full", job.Error)
 }
 
-func TestOnJobComplete_Failure_NoRescheduleWhenMet(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	setupBaseState(t, m) // chunks have 2 replicas
+func TestOnJobComplete_StaleReportsAreIgnored(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b")
+	h.createJob("j1", "c1", "a", "c")
+	h.rs.DispatchForNode("a")
+	require.NoError(t, h.rs.OnJobComplete("j1", true, ""))
+	h.prop.reset()
 
-	now := time.Now()
-	applyFSMCommand(t, m, fsm.CmdCreateRepairJob, fsm.CommandCreateRepairJob{
-		JobID: "job-ok", CreatedAt: now, ChunkID: "chunk-1",
-		SourceNode: "node-a", TargetNode: "node-c",
-	})
-	applyFSMCommand(t, m, fsm.CmdUpdateRepairJob, fsm.CommandUpdateRepairJob{
-		JobID: "job-ok", Status: fsm.RepairStatusFailed, UpdatedAt: now,
-	})
+	require.NoError(t, h.rs.OnJobComplete("j1", true, ""), "duplicate success")
+	require.NoError(t, h.rs.OnJobComplete("j1", false, "late failure"))
 
-	ps := &placementStub{}
-	rs, tp := newTestScheduler(t, m, ps, 2) // RF=2, chunk has 2 replicas
+	assert.Zero(t, h.prop.count())
+	assert.Equal(t, fsm.RepairStatusDone, h.job("j1").Status)
+}
 
-	err := rs.OnJobComplete("node-a", "job-ok", false, "err")
-	require.NoError(t, err)
-
-	// No new jobs should be created
-	for _, cmd := range tp.proposed {
-		assert.NotEqual(t, fsm.CmdCreateRepairJob, cmd.Type, "should not reschedule when replication met")
-	}
+func TestOnJobComplete_UnknownJob(t *testing.T) {
+	h := newHarness(t)
+	assert.ErrorIs(t, h.rs.OnJobComplete("ghost", true, ""), fsm.ErrJobNotFound)
 }
 
 // ---------------------------------------------------------------------------
-// Tests: RecoverStuckJobs
+// Lifecycle and helpers
 // ---------------------------------------------------------------------------
 
-func TestRecoverStuckJobs_RequeuesAllAliveSourceJobs(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	now := time.Now()
-
-	applyFSMCommand(t, m, fsm.CmdRegisterNode, fsm.CommandRegisterNode{
-		NodeID: "node-a", Address: "10.0.0.1:4000", FreeSpace: 1024, CreatedAt: now,
-	})
-	applyFSMCommand(t, m, fsm.CmdRegisterNode, fsm.CommandRegisterNode{
-		NodeID: "node-b", Address: "10.0.0.2:4000", FreeSpace: 1024, CreatedAt: now,
-	})
-
-	applyFSMCommand(t, m, fsm.CmdCreateFile, fsm.CommandCreateFile{
-		FileID: "file-1", FileName: "f.bin", ChunkIDs: []string{"chunk-1", "chunk-2"}, FileSize: 2, ChunkSize: 1,
-		CreatedAt: now,
-	})
-
-	applyFSMCommand(t, m, fsm.CmdCommitChunk, fsm.CommandCommitChunk{
-		ChunkID: "chunk-1", FileID: "file-1", NodeIDs: []string{"node-a", "node-b"}, Checksum: []byte("sum-1"),
-	})
-	applyFSMCommand(t, m, fsm.CmdCommitChunk, fsm.CommandCommitChunk{
-		ChunkID: "chunk-2", FileID: "file-1", NodeIDs: []string{"node-a", "node-b"}, Checksum: []byte("sum-2"),
-	})
-
-	for _, jobID := range []string{"job-1", "job-2"} {
-		chunkID := "chunk-1"
-		if jobID == "job-2" {
-			chunkID = "chunk-2"
-		}
-
-		applyFSMCommand(t, m, fsm.CmdCreateRepairJob, fsm.CommandCreateRepairJob{
-			JobID:      jobID,
-			CreatedAt:  now,
-			ChunkID:    chunkID,
-			SourceNode: "node-a",
-			TargetNode: "node-c",
-		})
-		applyFSMCommand(t, m, fsm.CmdUpdateRepairJob, fsm.CommandUpdateRepairJob{
-			JobID: jobID, Status: fsm.RepairStatusInProgress, UpdatedAt: now, Attempts: 1,
-		})
-	}
-
-	rs, _ := newTestScheduler(t, m, &placementStub{}, 3)
-	rs.RecoverStuckJobs(context.Background())
-
-	requeued := map[string]bool{}
-	for len(rs.jobs) > 0 {
-		requeued[<-rs.jobs] = true
-	}
-
-	assert.Len(t, requeued, 2)
-	assert.True(t, requeued["job-1"])
-	assert.True(t, requeued["job-2"])
-}
-
-func TestRecoverStuckJobs_SkipsFullyReplicated(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	now := time.Now()
-
-	applyFSMCommand(t, m, fsm.CmdRegisterNode, fsm.CommandRegisterNode{
-		NodeID: "node-a", Address: "10.0.0.1:4000", FreeSpace: 1024, CreatedAt: now,
-	})
-	applyFSMCommand(t, m, fsm.CmdRegisterNode, fsm.CommandRegisterNode{
-		NodeID: "node-b", Address: "10.0.0.2:4000", FreeSpace: 1024, CreatedAt: now,
-	})
-
-	applyFSMCommand(t, m, fsm.CmdCreateFile, fsm.CommandCreateFile{
-		FileID: "file-1", FileName: "f.bin", ChunkIDs: []string{"chunk-1"}, FileSize: 1, ChunkSize: 1,
-		CreatedAt: now,
-	})
-	applyFSMCommand(t, m, fsm.CmdCommitChunk, fsm.CommandCommitChunk{
-		ChunkID: "chunk-1", FileID: "file-1", NodeIDs: []string{"node-a", "node-b"}, Checksum: []byte("sum-1"),
-	})
-
-	applyFSMCommand(t, m, fsm.CmdCreateRepairJob, fsm.CommandCreateRepairJob{
-		JobID: "stuck-job", CreatedAt: now, ChunkID: "chunk-1",
-		SourceNode: "node-a", TargetNode: "node-c",
-	})
-	applyFSMCommand(t, m, fsm.CmdUpdateRepairJob, fsm.CommandUpdateRepairJob{
-		JobID: "stuck-job", Status: fsm.RepairStatusInProgress, UpdatedAt: now,
-	})
-
-	rs, _ := newTestScheduler(t, m, &placementStub{}, 2) // RF=2, chunk has 2 replicas
-	rs.RecoverStuckJobs(context.Background())
-
-	assert.Len(t, rs.jobs, 0, "should skip fully-replicated chunks (deficit <= 0)")
-}
-
-func TestRecoverStuckJobs_RespectsContextCancellation(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	now := time.Now()
-
-	applyFSMCommand(t, m, fsm.CmdRegisterNode, fsm.CommandRegisterNode{
-		NodeID: "node-a", Address: "10.0.0.1:4000", FreeSpace: 1024, CreatedAt: now,
-	})
-	applyFSMCommand(t, m, fsm.CmdCreateFile, fsm.CommandCreateFile{
-		FileID: "file-1", FileName: "f.bin", ChunkIDs: []string{"chunk-1"}, FileSize: 1, ChunkSize: 1,
-		CreatedAt: now,
-	})
-	applyFSMCommand(t, m, fsm.CmdCommitChunk, fsm.CommandCommitChunk{
-		ChunkID: "chunk-1", FileID: "file-1", NodeIDs: []string{"node-a"}, Checksum: []byte("sum"),
-	})
-	applyFSMCommand(t, m, fsm.CmdCreateRepairJob, fsm.CommandCreateRepairJob{
-		JobID: "job-1", CreatedAt: now, ChunkID: "chunk-1",
-		SourceNode: "node-a", TargetNode: "node-b",
-	})
-	applyFSMCommand(t, m, fsm.CmdUpdateRepairJob, fsm.CommandUpdateRepairJob{
-		JobID: "job-1", Status: fsm.RepairStatusInProgress, UpdatedAt: now,
-	})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // cancel immediately
-
-	rs, _ := newTestScheduler(t, m, &placementStub{}, 3)
-	rs.RecoverStuckJobs(ctx)
-
-	assert.Len(t, rs.jobs, 0, "should not enqueue when context is cancelled")
-}
-
-// ---------------------------------------------------------------------------
-// Tests: Stop (graceful shutdown)
-// ---------------------------------------------------------------------------
-
-func TestStop_GracefulShutdown(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	ps := &placementStub{}
-	rs, _ := newTestScheduler(t, m, ps, 3)
+func TestStartStop_TicksUntilStopped(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a")
+	cfg := testConfig(h.clock)
+	cfg.TickInterval = time.Millisecond
+	rs := NewRepairScheduler(h.prop, h.fsm, placement.LeastLoadedStrategy{}, placement.MostFreeSpaceStrategy{}, cfg)
 
 	rs.Start(context.Background())
+	require.Eventually(t, func() bool {
+		return len(h.prop.ofType(fsm.CmdCreateRepairJob)) == 2
+	}, 2*time.Second, time.Millisecond, "the tick loop rescans and repairs the chunk")
+	rs.Stop()
 
-	done := make(chan struct{})
-	go func() {
-		rs.Stop()
-		close(done)
-	}()
+	n := h.prop.count()
+	time.Sleep(10 * time.Millisecond)
+	assert.Equal(t, n, h.prop.count(), "no proposals after Stop")
+	rs.Stop() // idempotent
+}
 
-	select {
-	case <-done:
-		// success
-	case <-time.After(3 * time.Second):
-		t.Fatal("Stop() did not return in time — workers not draining")
+func TestRetryDelay(t *testing.T) {
+	cases := map[uint64]time.Duration{
+		0: time.Second, 1: 2 * time.Second, 2: 4 * time.Second, 5: 32 * time.Second,
+		6: 60 * time.Second, 8: 60 * time.Second, 64: 60 * time.Second,
 	}
-}
-
-// ---------------------------------------------------------------------------
-// Tests: GetPendingJobsForNode
-// ---------------------------------------------------------------------------
-
-func TestGetPendingJobsForNode_ReturnsCopy(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	rs, _ := newTestScheduler(t, m, &placementStub{}, 3)
-
-	rs.mutex.Lock()
-	rs.pendingJobs["node-a"] = []string{"j1", "j2"}
-	rs.mutex.Unlock()
-
-	result := rs.GetPendingJobsForNode("node-a")
-	require.Len(t, result, 2)
-
-	// Mutating the returned slice should NOT affect internal state
-	result[0] = "mutated"
-	internal := rs.GetPendingJobsForNode("node-a")
-	assert.Equal(t, "j1", internal[0], "should return a copy, not internal slice")
-}
-
-func TestGetPendingJobsForNode_UnknownNodeReturnsNil(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	rs, _ := newTestScheduler(t, m, &placementStub{}, 3)
-
-	assert.Nil(t, rs.GetPendingJobsForNode("unknown"))
-}
-
-// ---------------------------------------------------------------------------
-// Tests: LeastLoadedStrategy as source strategy
-// ---------------------------------------------------------------------------
-
-func TestSourceStrategy_SelectPrimary_PicksLeastLoaded(t *testing.T) {
-	nodes := []fsm.NodeEntry{
-		{NodeID: "heavy", ChunkCount: 100},
-		{NodeID: "light", ChunkCount: 1},
-		{NodeID: "medium", ChunkCount: 50},
+	for attempts, want := range cases {
+		assert.Equal(t, want, retryDelay(attempts), "attempts=%d", attempts)
 	}
-	strategy := placement.LeastLoadedStrategy{}
-	primary := strategy.SelectPrimary(nodes)
-
-	assert.Equal(t, "light", primary.NodeID)
-}
-
-// ---------------------------------------------------------------------------
-// Tests: helper functions
-// ---------------------------------------------------------------------------
-
-func TestAppendUnique(t *testing.T) {
-	vals := []string{"a", "b"}
-	vals = appendUnique(vals, "c")
-	assert.Equal(t, []string{"a", "b", "c"}, vals)
-
-	vals = appendUnique(vals, "b")
-	assert.Equal(t, []string{"a", "b", "c"}, vals, "should not duplicate")
-}
-
-func TestRemoveJob(t *testing.T) {
-	vals := []string{"a", "b", "c"}
-	vals = removeJob(vals, "b")
-	assert.Equal(t, []string{"a", "c"}, vals)
-
-	vals = removeJob(vals, "missing")
-	assert.Equal(t, []string{"a", "c"}, vals, "removing non-existent should be no-op")
 }

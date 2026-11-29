@@ -41,6 +41,9 @@ const (
 	RepairStatusInProgress RepairStatus = "in-progress"
 	RepairStatusDone       RepairStatus = "done"
 	RepairStatusFailed     RepairStatus = "failed"
+	// RepairStatusLost is terminal: the job was given up after exhausting
+	// its attempts or losing every source replica.
+	RepairStatusLost RepairStatus = "abandoned"
 )
 
 // FileRecord represents a file tracked by the metadata service.
@@ -85,7 +88,8 @@ type NodeEntry struct {
 	UpdatedAt    time.Time  `json:"updated_at"`
 }
 
-// RepairJob represents one unit of chunk-repair work.
+// RepairJob represents one unit of chunk-repair work: copy ChunkID from
+// SourceNodeID to TargetNodeID.
 type RepairJob struct {
 	JobID        string       `json:"job_id"`
 	ChunkID      string       `json:"chunk_id"`
@@ -94,9 +98,21 @@ type RepairJob struct {
 	SourceNodeID string       `json:"source_node_id"`
 	TargetNodeID string       `json:"target_node_id"`
 	Status       RepairStatus `json:"status"`
-	Attempts     uint64       `json:"attempts"`
-	CreatedAt    time.Time    `json:"created_at"`
-	UpdatedAt    time.Time    `json:"updated_at"`
+	// Attempts counts failures; the FSM increments it whenever the job
+	// becomes failed.
+	Attempts  uint64    `json:"attempts"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	// NextAttemptAt is when a failed job may be retried.
+	NextAttemptAt time.Time `json:"next_attempt_at"`
+	// DispatchedAt is when the job was last handed to its source node.
+	DispatchedAt time.Time `json:"dispatched_at"`
+}
+
+// IsActive reports whether the job is pending or in progress, i.e. still
+// expected to produce a replica without further scheduling.
+func (j RepairJob) IsActive() bool {
+	return j.Status == RepairStatusPending || j.Status == RepairStatusInProgress
 }
 
 // MetadataNodeEntry stores the raft→grpc address mapping for a metadata

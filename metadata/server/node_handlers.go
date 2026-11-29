@@ -10,8 +10,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-type repairInstructionLookup interface {
-	GetRepairJob(jobID string) (fsm.RepairJob, error)
+type nodeLookup interface {
 	GetNode(nodeID string) (*fsm.NodeEntry, error)
 }
 
@@ -103,11 +102,9 @@ func (h *MetadataServiceHandler) Heartbeat(ctx context.Context, req *pb.Heartbea
 			h.deps.Logger.Warn("failed to update the free-space", "err", err.Error())
 		}
 	}
-	// 3. Check RepairScheduler pending jobs for this node
-	pjobs := h.deps.Scheduler.GetPendingJobsForNode(req.NodeId)
-
-	// 4. Return pending repair instructions
-	ins := buildRepairInstructions(h.deps.FSM, pjobs, h.deps.Logger)
+	// 3. Dispatch this node's pending repair jobs on the response.
+	jobs := h.deps.Scheduler.DispatchForNode(req.NodeId)
+	ins := buildRepairInstructions(h.deps.FSM, jobs, h.deps.Logger)
 	return &pb.HeartbeatResponse{RepairJobs: ins}, nil
 }
 
@@ -128,47 +125,36 @@ func (h *MetadataServiceHandler) reviveNode(nodeID string) {
 	}
 }
 
-func buildRepairInstructions(m repairInstructionLookup, jobIDs []string, logger interface {
+// buildRepairInstructions converts dispatched repair jobs into heartbeat
+// instructions, resolving source and target node addresses. An address
+// that cannot be resolved is left empty; the job then fails on the storage
+// node and is retried by the scheduler.
+func buildRepairInstructions(m nodeLookup, jobs []fsm.RepairJob, logger interface {
 	Warn(msg string, keyvals ...interface{})
 }) []*pb.RepairInstruction {
-	ins := make([]*pb.RepairInstruction, 0, len(jobIDs))
-	for _, jobID := range jobIDs {
-		val, err := m.GetRepairJob(jobID)
+	addrOf := func(jobID, role, nodeID string) string {
+		if nodeID == "" {
+			return ""
+		}
+		node, err := m.GetNode(nodeID)
 		if err != nil {
-			logger.Warn("repair job lookup failed", "jobID", jobID, "err", err.Error())
-			continue
+			logger.Warn("repair node lookup failed", "jobID", jobID, "role", role, "nodeID", nodeID, "err", err.Error())
+			return ""
 		}
-
-		sourceAddr := ""
-		if val.SourceNodeID != "" {
-			sourceNode, err := m.GetNode(val.SourceNodeID)
-			if err != nil {
-				logger.Warn("repair source lookup failed", "jobID", jobID, "sourceNodeID", val.SourceNodeID, "err", err.Error())
-			} else {
-				sourceAddr = sourceNode.Address
-			}
-		}
-
-		targetAddr := ""
-		if val.TargetNodeID != "" {
-			targetNode, err := m.GetNode(val.TargetNodeID)
-			if err != nil {
-				logger.Warn("repair target lookup failed", "jobID", jobID, "targetNodeID", val.TargetNodeID, "err", err.Error())
-			} else {
-				targetAddr = targetNode.Address
-			}
-		}
-
-		ins = append(ins, &pb.RepairInstruction{
-			JobId:        val.JobID,
-			ChunkId:      val.ChunkID,
-			SourceNodeId: val.SourceNodeID,
-			SourceAddr:   sourceAddr,
-			TargetNodeId: val.TargetNodeID,
-			TargetAddr:   targetAddr,
-			DeleteSource: val.DeleteSource,
-		})
+		return node.Address
 	}
 
+	ins := make([]*pb.RepairInstruction, 0, len(jobs))
+	for _, job := range jobs {
+		ins = append(ins, &pb.RepairInstruction{
+			JobId:        job.JobID,
+			ChunkId:      job.ChunkID,
+			SourceNodeId: job.SourceNodeID,
+			SourceAddr:   addrOf(job.JobID, "source", job.SourceNodeID),
+			TargetNodeId: job.TargetNodeID,
+			TargetAddr:   addrOf(job.JobID, "target", job.TargetNodeID),
+			DeleteSource: job.DeleteSource,
+		})
+	}
 	return ins
 }

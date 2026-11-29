@@ -44,3 +44,20 @@ func TestValidate_WatcherTimeoutOrdering(t *testing.T) {
 		})
 	}
 }
+
+func TestValidate_RepairSettingsMustBePositive(t *testing.T) {
+	cases := map[string]func(*NodeConfig){
+		"RepairTickInterval":   func(c *NodeConfig) { c.RepairTickInterval = 0 },
+		"RepairJobTimeout":     func(c *NodeConfig) { c.RepairJobTimeout = -time.Second },
+		"MaxRepairAttempts":    func(c *NodeConfig) { c.MaxRepairAttempts = 0 },
+		"RepairRescanInterval": func(c *NodeConfig) { c.RepairRescanInterval = 0 },
+		"DoneJobRetention":     func(c *NodeConfig) { c.DoneJobRetention = -time.Hour },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			c := validConfig(t)
+			mutate(&c)
+			assert.ErrorContains(t, c.Validate(), name)
+		})
+	}
+}

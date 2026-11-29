@@ -150,11 +150,18 @@ func (a *MetadataApp) initWorkers() {
 	rf := a.Config.ReplicationCount()
 
 	a.Scheduler = scheduler.NewRepairScheduler(
-		a.raft,
+		proposer,
 		a.FSM,
 		a.sourcePlacement,
 		a.targetPlacement,
-		rf,
+		scheduler.SchedulerConfig{
+			ReplicationFactor: rf,
+			MaxAttempts:       a.Config.MaxRepairAttempts,
+			TickInterval:      a.Config.RepairTickInterval,
+			JobTimeout:        a.Config.RepairJobTimeout,
+			RescanInterval:    a.Config.RepairRescanInterval,
+			DoneRetention:     a.Config.DoneJobRetention,
+		},
 	)
 
 	a.watcher = watcher.NewNodeWatcher(
@@ -373,8 +380,8 @@ func (a *MetadataApp) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-// raftProposer wraps a *raft.Raft to satisfy the watcher.Proposer and
-// reconcile.CommandProposer interfaces.
+// raftProposer wraps a *raft.Raft to satisfy the watcher.Proposer (shared by
+// the repair scheduler) and reconcile.CommandProposer interfaces.
 type raftProposer struct {
 	raft *raft.Raft
 }

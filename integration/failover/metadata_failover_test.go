@@ -755,6 +755,12 @@ func TestRedirectTrailer_UsesAdvertisedAddrs(t *testing.T) {
 			SnapshotInterval:  120 * time.Second,
 			SnapshotThreshold: 8192,
 			SnapshotRetain:    1,
+
+			RepairTickInterval:   metadata.DefaultRepairTickInterval,
+			RepairJobTimeout:     metadata.DefaultRepairJobTimeout,
+			MaxRepairAttempts:    metadata.DefaultMaxRepairAttempts,
+			RepairRescanInterval: metadata.DefaultRepairRescanInterval,
+			DoneJobRetention:     metadata.DefaultDoneJobRetention,
 		})
 		if err != nil {
 			t.Fatalf("NewMetadataApp %d: %v", i, err)

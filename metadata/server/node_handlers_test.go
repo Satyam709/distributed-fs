@@ -23,16 +23,15 @@ func TestBuildRepairInstructions_IncludesSourceAndTargetAddresses(t *testing.T) 
 		NodeID: "node-dst", Address: "10.0.0.2:4000", FreeSpace: 1024, CreatedAt: now,
 	})
 
-	applyFSMCommand(t, m, fsm.CmdCreateRepairJob, fsm.CommandCreateRepairJob{
+	job := fsm.RepairJob{
 		JobID:        "job-1",
-		CreatedAt:    now,
 		ChunkID:      "chunk-1",
 		DeleteSource: true,
-		SourceNode:   "node-src",
-		TargetNode:   "node-dst",
-	})
+		SourceNodeID: "node-src",
+		TargetNodeID: "node-dst",
+	}
 
-	ins := buildRepairInstructions(m, []string{"job-1"}, logging.NewCLogger())
+	ins := buildRepairInstructions(m, []fsm.RepairJob{job}, logging.NewCLogger())
 	require.Len(t, ins, 1)
 	assert.Equal(t, "job-1", ins[0].GetJobId())
 	assert.Equal(t, "chunk-1", ins[0].GetChunkId())
@@ -43,11 +42,13 @@ func TestBuildRepairInstructions_IncludesSourceAndTargetAddresses(t *testing.T) 
 	assert.True(t, ins[0].GetDeleteSource())
 }
 
-func TestBuildRepairInstructions_SkipsMissingJobs(t *testing.T) {
+func TestBuildRepairInstructions_UnknownNodeLeavesAddressEmpty(t *testing.T) {
 	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
 
-	ins := buildRepairInstructions(m, []string{"missing-job"}, logging.NewCLogger())
-	assert.Empty(t, ins)
+	ins := buildRepairInstructions(m, []fsm.RepairJob{{JobID: "job-1", SourceNodeID: "ghost"}}, logging.NewCLogger())
+	require.Len(t, ins, 1)
+	assert.Empty(t, ins[0].GetSourceAddr())
+	assert.Empty(t, ins[0].GetTargetAddr())
 }
 
 func applyFSMCommand(t *testing.T, m *fsm.MetadataFSM, typ fsm.MetadataCmdType, payload any) {
