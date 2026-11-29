@@ -79,3 +79,33 @@ func TestLoadFromJSON_AppliesDefaults(t *testing.T) {
 	assert.Equal(t, DefaultDeadTimeout, cfg.DeadTimeout)
 	assert.Equal(t, DefaultHeartbeatTimeout, cfg.HeartbeatTimeout)
 }
+
+func TestApplyJSON_ReadsAdvertise(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	require.NoError(t, os.WriteFile(configPath, []byte(`{
+		"raft_addr": "0.0.0.0:5001",
+		"raft_advertise": "meta-1:5001",
+		"grpc_addr": "0.0.0.0:4001",
+		"grpc_advertise": "meta-1:4001"
+	}`), 0644))
+
+	cfg := DefaultNodeConfig()
+	require.NoError(t, cfg.ApplyJSON(configPath))
+
+	assert.Equal(t, "meta-1:5001", cfg.RaftAdvertise)
+	assert.Equal(t, "meta-1:4001", cfg.GRPCAdvertise)
+}
+
+func TestApplyEnv_ReadsGRPCAdvertise(t *testing.T) {
+	t.Setenv(EnvMetadataGRPCAdvertise, "meta-1:4001")
+	cfg := DefaultNodeConfig()
+	require.NoError(t, cfg.ApplyEnv())
+	assert.Equal(t, "meta-1:4001", cfg.GRPCAdvertise)
+}
+
+func TestRaftAdvertiseAddr(t *testing.T) {
+	cfg := NodeConfig{RaftAddr: "0.0.0.0:5001"}
+	assert.Equal(t, "0.0.0.0:5001", cfg.RaftAdvertiseAddr())
+	cfg.RaftAdvertise = "meta-1:5001"
+	assert.Equal(t, "meta-1:5001", cfg.RaftAdvertiseAddr())
+}

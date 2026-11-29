@@ -58,9 +58,14 @@ func (h *MetadataServiceHandler) leaderRedirect(ctx context.Context) error {
 	if addr == "" {
 		return status.Error(codes.Unavailable, "no leader elected yet")
 	}
-	grpcAddr, err := h.deps.FSM.GetMetadataNodeByRaftAddr(addr)
+	// raft.Leader() reports the leader's advertised raft address, which is
+	// the key the leader registered itself under in the FSM.
+	entry, err := h.deps.FSM.GetMetadataNodeByRaftAddr(addr)
 	if err == nil {
-		_ = grpc.SetTrailer(ctx, metadata.Pairs("x-leader-grpc-addr", grpcAddr.GrpcAddr))
+		_ = grpc.SetTrailer(ctx, metadata.Pairs("x-leader-grpc-addr", entry.GrpcAddr))
+	} else {
+		h.deps.Logger.Warn("leader redirect: leader gRPC address not registered yet",
+			"leaderRaftAddr", addr, "err", err)
 	}
 	return status.Error(codes.FailedPrecondition, "not leader")
 }

@@ -54,8 +54,21 @@ type Reconciler struct {
 	replicationFactor int
 	logger            *logging.CLogger
 
-	mu     sync.Mutex
-	timers map[string]*time.Timer
+	mu      sync.Mutex
+	timers  map[string]*time.Timer
+	stopped bool
+}
+
+// Stop cancels every pending reconciliation timer and makes later Schedule
+// calls no-ops. Safe to call multiple times.
+func (r *Reconciler) Stop() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stopped = true
+	for id, t := range r.timers {
+		t.Stop()
+		delete(r.timers, id)
+	}
 }
 
 // NewReconciler constructs a Reconciler. delay is the time to wait after
@@ -91,6 +104,10 @@ func NewReconciler(
 func (r *Reconciler) Schedule(nodeID string, reportedChunks []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	if r.stopped {
+		return
+	}
 
 	if old, ok := r.timers[nodeID]; ok {
 		stopped := old.Stop()

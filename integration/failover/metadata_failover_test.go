@@ -5,6 +5,8 @@ package failover
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,9 +15,11 @@ import (
 	"github.com/satyam709/distributed-fs/client/dfsclient"
 	pb_meta "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	testutil "github.com/satyam709/distributed-fs/integration/testutil"
+	"github.com/satyam709/distributed-fs/metadata"
 	"github.com/stretchr/testify/assert"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	grpcmd "google.golang.org/grpc/metadata"
 )
 
 // ---------------------------------------------------------------------------
@@ -701,5 +705,145 @@ func TestFollowerCrash_MultipleFollowers(t *testing.T) {
 		t.Error("expected List to fail after quorum lost, got nil")
 	} else {
 		t.Logf("List correctly failed after quorum lost: %v", listErr)
+	}
+}
+
+// TestRedirectTrailer_UsesAdvertisedAddrs starts a 3-node cluster whose Raft
+// and gRPC listeners bind to 0.0.0.0 while Raft advertises 127.0.0.1. A
+// follower's redirect trailer must carry the leader's advertised gRPC
+// address, not whatever the bind address happens to be.
+func TestRedirectTrailer_UsesAdvertisedAddrs(t *testing.T) {
+	t.Parallel()
+
+	const n = 3
+	type nodeAddrs struct{ bind, advertise string }
+	raftAddrs := make([]nodeAddrs, n)
+	ids := make([]string, n)
+	for i := range n {
+		ids[i] = fmt.Sprintf("redir-%d", i+1)
+		hostPort := testutil.NextRaftAddr() // 127.0.0.1:<port>
+		_, port, err := net.SplitHostPort(hostPort)
+		if err != nil {
+			t.Fatalf("split %q: %v", hostPort, err)
+		}
+		raftAddrs[i] = nodeAddrs{bind: "0.0.0.0:" + port, advertise: "127.0.0.1:" + port}
+	}
+
+	apps := make([]*metadata.MetadataApp, n)
+	for i := range n {
+		peers := map[string]string{}
+		for j := range n {
+			if j != i {
+				peers[ids[j]] = raftAddrs[j].advertise
+			}
+		}
+		app, err := metadata.NewMetadataApp(metadata.NodeConfig{
+			NodeID:            ids[i],
+			GRPCAddr:          "0.0.0.0:0",
+			RaftAddr:          raftAddrs[i].bind,
+			RaftAdvertise:     raftAddrs[i].advertise,
+			RaftDir:           t.TempDir(),
+			PeerAddrs:         peers,
+			Bootstrap:         i == 0,
+			ReplicationFactor: 3,
+			SuspectTimeout:    10 * time.Second,
+			DeadTimeout:       30 * time.Second,
+			WatcherInterval:   5 * time.Second,
+			ReconcileDelay:    10 * time.Second,
+			HeartbeatTimeout:  1 * time.Second,
+			ElectionTimeout:   3 * time.Second,
+			SnapshotInterval:  120 * time.Second,
+			SnapshotThreshold: 8192,
+			SnapshotRetain:    1,
+		})
+		if err != nil {
+			t.Fatalf("NewMetadataApp %d: %v", i, err)
+		}
+		apps[i] = app
+	}
+	defer func() {
+		for _, a := range apps {
+			_ = a.Shutdown(context.Background())
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// Run concurrently: Run waits briefly for a leader, which needs quorum.
+	runErrs := make(chan error, n)
+	for i, a := range apps {
+		go func() {
+			if err := a.Run(ctx); err != nil {
+				runErrs <- fmt.Errorf("Run %d: %w", i, err)
+				return
+			}
+			runErrs <- nil
+		}()
+	}
+	for range n {
+		if err := <-runErrs; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Wait for a leader and for every node to agree on who it is.
+	leaderIdx := -1
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		leaderIdx = -1
+		agree := true
+		for i, a := range apps {
+			lr := a.LeaderRaftAddr()
+			if lr == "" {
+				agree = false
+				break
+			}
+			if lr == a.Config.RaftAdvertiseAddr() {
+				leaderIdx = i
+			}
+		}
+		if agree && leaderIdx >= 0 {
+			break
+		}
+		leaderIdx = -1
+		time.Sleep(200 * time.Millisecond)
+	}
+	if leaderIdx < 0 {
+		t.Fatal("no leader elected within 30s")
+	}
+	followerIdx := (leaderIdx + 1) % n
+	wantAddr := apps[leaderIdx].AdvertisedGRPCAddr()
+
+	// Dial the follower via loopback on its bound port.
+	_, fport, err := net.SplitHostPort(apps[followerIdx].BoundGRPCAddr())
+	if err != nil {
+		t.Fatalf("split follower addr: %v", err)
+	}
+	conn, err := grpc.NewClient("127.0.0.1:"+fport, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial follower: %v", err)
+	}
+	defer conn.Close()
+	client := pb_meta.NewMetadataServiceClient(conn)
+
+	// The leader registers itself in the FSM asynchronously; poll until the
+	// follower has replicated the registration and emits the trailer.
+	var got string
+	for time.Now().Before(deadline) {
+		var trailer grpcmd.MD
+		callCtx, callCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err = client.ListFiles(callCtx, &pb_meta.ListFilesRequest{}, grpc.Trailer(&trailer))
+		callCancel()
+		if vals := trailer.Get("x-leader-grpc-addr"); len(vals) > 0 {
+			got = vals[0]
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if got == "" {
+		t.Fatalf("follower never returned x-leader-grpc-addr trailer (last err: %v)", err)
+	}
+	if got != wantAddr {
+		t.Fatalf("x-leader-grpc-addr = %q, want leader's advertised %q", got, wantAddr)
 	}
 }

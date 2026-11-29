@@ -322,7 +322,7 @@ func StartMultiMetadataCluster(t TB, numNodes int) *MultiMetaCluster {
 func (m *MultiMetaCluster) LeaderIndex() int {
 	for i := range m.Apps {
 		leaderAddr := m.Apps[i].LeaderRaftAddr()
-		if leaderAddr != "" && leaderAddr == m.Apps[i].Config.RaftAddr {
+		if leaderAddr != "" && leaderAddr == m.Apps[i].Config.RaftAdvertiseAddr() {
 			return i
 		}
 	}

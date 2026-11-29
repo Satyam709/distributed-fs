@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"time"
@@ -22,6 +21,10 @@ import (
 	"github.com/satyam709/distributed-fs/metadata/watcher"
 	"google.golang.org/grpc"
 )
+
+// gracefulStopTimeout bounds how long Shutdown waits for in-flight RPCs
+// before forcing the gRPC server to stop.
+const gracefulStopTimeout = 10 * time.Second
 
 type MetadataApp struct {
 	Config *NodeConfig
@@ -185,8 +188,12 @@ func (a *MetadataApp) initWorkers() {
 func (a *MetadataApp) Run(ctx context.Context) error {
 	a.logger.Info("starting metadata app", "nodeID", a.Config.NodeID)
 
+	// A leader may legitimately not exist yet (e.g. the rest of the cluster
+	// is still booting). Do not fail startup: handlers already return
+	// Unavailable or a redirect, and the leadership loop below registers
+	// this node once it wins an election.
 	if err := raftutil.WaitForLeader(a.raft, 10*time.Second); err != nil {
-		return err
+		a.logger.Warn("no raft leader yet; starting anyway", "nodeID", a.Config.NodeID, "err", err)
 	}
 
 	a.Scheduler.Start(ctx)
@@ -210,7 +217,7 @@ func (a *MetadataApp) Run(ctx context.Context) error {
 	}
 	a.grpcServer = server.NewGRPCServer(deps)
 	go func() {
-		if err := a.grpcServer.Serve(lis); err != nil && err != http.ErrServerClosed {
+		if err := a.grpcServer.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 			a.logger.Error("gRPC server exited", err)
 		}
 	}()
@@ -261,6 +268,32 @@ func (a *MetadataApp) BoundGRPCAddr() string {
 	return a.grpcLis.Addr().String()
 }
 
+// AdvertisedGRPCAddr returns the gRPC address other parties (clients, other
+// metadata nodes issuing redirects) should use to reach this node. It is
+// GRPCAdvertise when configured; otherwise the bound address, with an
+// unspecified host (0.0.0.0, ::, or empty) replaced by os.Hostname().
+func (a *MetadataApp) AdvertisedGRPCAddr() string {
+	if a.Config.GRPCAdvertise != "" {
+		return a.Config.GRPCAdvertise
+	}
+	addr := a.BoundGRPCAddr()
+	if addr == "" {
+		addr = a.Config.GRPCAddr
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		if hn, herr := os.Hostname(); herr == nil && hn != "" {
+			host = hn
+		} else {
+			return addr
+		}
+	}
+	return net.JoinHostPort(host, port)
+}
+
 // LeaderRaftAddr returns the Raft address of the current leader as seen
 // by this node. Only valid after Run(); returns "" if no leader is elected.
 func (a *MetadataApp) LeaderRaftAddr() string {
@@ -274,10 +307,13 @@ func (a *MetadataApp) registerInFSM() {
 	if !raftutil.IsLeader(a.raft) {
 		return
 	}
+	// Key by the advertised raft address: that is what raft.Leader() reports
+	// on every other node, so followers can resolve it for redirects.
+	grpcAddr := a.AdvertisedGRPCAddr()
 	payload, err := json.Marshal(fsm.CommandRegisterMetadataNode{
 		NodeID:   a.Config.NodeID,
-		RaftAddr: a.Config.RaftAddr,
-		GrpcAddr: a.BoundGRPCAddr(),
+		RaftAddr: a.Config.RaftAdvertiseAddr(),
+		GrpcAddr: grpcAddr,
 	})
 	if err != nil {
 		a.logger.Error("failed to build RegisterMetadataNode command", err)
@@ -293,19 +329,33 @@ func (a *MetadataApp) registerInFSM() {
 	} else {
 		a.logger.Info("metadata node registered in FSM",
 			"nodeID", a.Config.NodeID,
-			"grpcAddr", a.BoundGRPCAddr())
+			"grpcAddr", grpcAddr)
 	}
 }
 
 func (a *MetadataApp) Shutdown(ctx context.Context) error {
 	a.logger.Info("stopping metadata app")
 
-	if a.grpcServer != nil {
-		a.grpcServer.GracefulStop()
-	}
-
+	// Stop background workers first so nothing proposes into a dying raft or
+	// holds a handler open while the server drains.
 	a.watcher.Stop()
 	a.Scheduler.Stop()
+	a.reconciler.Stop()
+
+	if a.grpcServer != nil {
+		done := make(chan struct{})
+		go func() {
+			a.grpcServer.GracefulStop()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(gracefulStopTimeout):
+			a.logger.Warn("gRPC graceful stop timed out; forcing stop", "timeout", gracefulStopTimeout)
+			a.grpcServer.Stop()
+			<-done
+		}
+	}
 
 	if a.raft != nil {
 		if err := a.raft.Shutdown().Error(); err != nil {

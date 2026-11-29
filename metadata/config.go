@@ -34,6 +34,7 @@ const (
 const (
 	EnvMetadataNodeID            string = "METADATA_NODE_ID"
 	EnvMetadataGrpcAddr          string = "METADATA_GRPC_ADDR"
+	EnvMetadataGRPCAdvertise     string = "METADATA_GRPC_ADVERTISE"
 	EnvMetadataRaftAddr          string = "METADATA_RAFT_ADDR"
 	EnvMetadataRaftAdvertise     string = "METADATA_RAFT_ADVERTISE"
 	EnvMetadataRaftDir           string = "METADATA_RAFT_DIR"
@@ -56,6 +57,7 @@ const (
 type NodeConfig struct {
 	NodeID        string            `json:"node_id"`
 	GRPCAddr      string            `json:"grpc_addr"`
+	GRPCAdvertise string            `json:"grpc_advertise"`
 	RaftAddr      string            `json:"raft_addr"`
 	RaftAdvertise string            `json:"raft_advertise"`
 	RaftDir       string            `json:"raft_dir"`
@@ -160,7 +162,9 @@ func (c *NodeConfig) ApplyJSON(path string) error {
 	var raw struct {
 		NodeID            *string           `json:"node_id"`
 		GRPCAddr          *string           `json:"grpc_addr"`
+		GRPCAdvertise     *string           `json:"grpc_advertise"`
 		RaftAddr          *string           `json:"raft_addr"`
+		RaftAdvertise     *string           `json:"raft_advertise"`
 		RaftDir           *string           `json:"raft_dir"`
 		PeerAddrs         map[string]string `json:"peer_addrs"`
 		Bootstrap         *bool             `json:"bootstrap"`
@@ -186,8 +190,14 @@ func (c *NodeConfig) ApplyJSON(path string) error {
 	if raw.GRPCAddr != nil {
 		c.GRPCAddr = *raw.GRPCAddr
 	}
+	if raw.GRPCAdvertise != nil {
+		c.GRPCAdvertise = *raw.GRPCAdvertise
+	}
 	if raw.RaftAddr != nil {
 		c.RaftAddr = *raw.RaftAddr
+	}
+	if raw.RaftAdvertise != nil {
+		c.RaftAdvertise = *raw.RaftAdvertise
 	}
 	if raw.RaftDir != nil {
 		c.RaftDir = *raw.RaftDir
@@ -239,6 +249,9 @@ func (c *NodeConfig) ApplyEnv() error {
 	}
 	if v := os.Getenv(EnvMetadataGrpcAddr); v != "" {
 		c.GRPCAddr = v
+	}
+	if v := os.Getenv(EnvMetadataGRPCAdvertise); v != "" {
+		c.GRPCAdvertise = v
 	}
 	if v := os.Getenv(EnvMetadataRaftAddr); v != "" {
 		c.RaftAddr = v
@@ -408,6 +421,15 @@ func (c *NodeConfig) Default() {
 	if c.SnapshotRetain <= 0 {
 		c.SnapshotRetain = DefaultSnapshotRetain
 	}
+}
+
+// RaftAdvertiseAddr returns the address other nodes should use to reach this
+// node's Raft transport: RaftAdvertise if set, otherwise RaftAddr.
+func (c NodeConfig) RaftAdvertiseAddr() string {
+	if c.RaftAdvertise != "" {
+		return c.RaftAdvertise
+	}
+	return c.RaftAddr
 }
 
 func (c *NodeConfig) ReplicationCount() int {

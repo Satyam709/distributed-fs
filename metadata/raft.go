@@ -24,10 +24,7 @@ func NewRaftNode(r RaftConfig) (*raft.Raft, error) {
 	raftConfig.SnapshotInterval = r.Config.SnapshotInterval
 	raftConfig.SnapshotThreshold = r.Config.SnapshotThreshold
 
-	advertiseAddr := r.Config.RaftAdvertise
-	if advertiseAddr == "" {
-		advertiseAddr = r.Config.RaftAddr
-	}
+	advertiseAddr := r.Config.RaftAdvertiseAddr()
 
 	addr, err := net.ResolveTCPAddr("tcp", advertiseAddr)
 	if err != nil {
@@ -51,7 +48,16 @@ func NewRaftNode(r RaftConfig) (*raft.Raft, error) {
 		nil,
 	)
 	if err != nil {
+		_ = transport.Close()
 		return nil, fmt.Errorf("create snapshot store: %w", err)
+	}
+
+	// Decide on bootstrapping before NewRaft touches the stores: a node that
+	// already has raft state must never be bootstrapped again.
+	hasState, err := raft.HasExistingState(r.LogStore, r.StableStore, snapshotStore)
+	if err != nil {
+		_ = transport.Close()
+		return nil, fmt.Errorf("check existing raft state: %w", err)
 	}
 
 	raftNode, err := raft.NewRaft(
@@ -63,21 +69,17 @@ func NewRaftNode(r RaftConfig) (*raft.Raft, error) {
 		transport,
 	)
 	if err != nil {
+		_ = transport.Close()
 		return nil, fmt.Errorf("create raft: %w", err)
 	}
 
-	// Bootstrap is the operator's responsibility —
-	// set NodeConfig.Bootstrap = true only on first ever startup
-
-	if r.Config.Bootstrap {
-		bootstrapAddr := advertiseAddr
-		if bootstrapAddr == "" {
-			bootstrapAddr = r.Config.RaftAddr
-		}
+	// Bootstrap only on first-ever startup. With existing state the flag is
+	// ignored, so restarting a bootstrap node is safe and idempotent.
+	if r.Config.Bootstrap && !hasState {
 		servers := []raft.Server{
 			{
 				ID:      raft.ServerID(r.Config.NodeID),
-				Address: raft.ServerAddress(bootstrapAddr),
+				Address: raft.ServerAddress(advertiseAddr),
 			},
 		}
 
