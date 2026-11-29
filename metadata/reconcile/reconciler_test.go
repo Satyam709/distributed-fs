@@ -320,3 +320,23 @@ func TestApplyFull_ReturningNodeDeletesChunksOfDeletedFile(t *testing.T) {
 
 	assert.Equal(t, []string{"c1", "c2"}, h.rec.ApplyFull("a", []string{"c2", "c1", "c1"}, t0.Add(time.Hour)))
 }
+
+func TestUnwanted_RejudgesAgainstCurrentState(t *testing.T) {
+	h := newHarness(t, 2)
+	h.file("surplus", t0, []string{"s"}, "a", "b")
+	h.file("listed", t0, []string{"l"}, "a", "b", "c")
+	h.file("needed", t0, []string{"n"}, "a")
+	h.file("lost", t0, []string{"x"}, "a")
+	h.evict("x", "a")
+	h.apply(fsm.CmdMarkChunkLost, fsm.CommandMarkChunkLost{ChunkID: "x"})
+	h.file("uploading", t0, []string{"u"})
+	h.file("gone", t0, []string{"g"}, "a")
+	h.apply(fsm.CmdDeleteFile, fsm.CommandDeleteFile{FileID: "gone", UpdatedAt: t0})
+
+	got := h.rec.Unwanted("c", []string{"g", "l", "n", "orphan", "s", "u", "x"})
+
+	assert.Equal(t, []string{"g", "orphan", "s"}, got, "only deleting, unknown and surplus copies")
+	assert.Equal(t, fsm.ChunkStatusLost, h.chunk("x").Status, "judging changes nothing")
+	assert.Equal(t, []string{"a"}, h.chunk("n").Replicas)
+	assert.Empty(t, h.rec.Unwanted("ghost-node", []string{"orphan"}))
+}

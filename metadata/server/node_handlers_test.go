@@ -160,8 +160,12 @@ func TestHeartbeat_RequestsFullReport(t *testing.T) {
 		require.NoError(t, fsm.Propose(h.deps.Raft, mustCommand(t, typ, payload)))
 	}
 
-	propose(fsm.CmdMarkNodeSuspect, fsm.CommandMarkNodeSuspect{NodeID: "node-a", UpdatedAt: time.Now()})
 	resp := heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-a"})
+	assert.True(t, resp.GetRequestFullReport(), "first heartbeat of the term")
+	heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-b"})
+
+	propose(fsm.CmdMarkNodeSuspect, fsm.CommandMarkNodeSuspect{NodeID: "node-a", UpdatedAt: time.Now()})
+	resp = heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-a"})
 	assert.False(t, resp.GetRequestFullReport(), "a suspect node's replicas were never evicted")
 
 	propose(fsm.CmdMarkNodeDead, fsm.CommandMarkNodeDead{NodeID: "node-a", UpdatedAt: time.Now()})
@@ -210,10 +214,44 @@ func TestHeartbeat_NewTermDropsLeaderLocalState(t *testing.T) {
 	h.term--
 	h.mu.Unlock()
 
-	assert.Empty(t, heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-a"}).GetDeleteChunkIds())
+	resp := heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-a"})
+	assert.Empty(t, resp.GetDeleteChunkIds())
+	assert.True(t, resp.GetRequestFullReport(), "reports dropped with the old term are asked for again")
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	assert.Equal(t, map[string]int{"node-a": 1}, h.heartbeatsCount, "counts restart in the new term")
+	h.mu.Unlock()
+	assert.False(t, heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-a"}).GetRequestFullReport(), "asked once")
+}
+
+func TestRegisterNode_PendingDeleteIsRecheckedAgainstCurrentState(t *testing.T) {
+	h := newReconcilingHandler(t)
+	createCompleteFile(t, h, "x") // ck-x on node-a
+	require.NoError(t, fsm.Propose(h.deps.Raft, mustCommand(t, fsm.CmdAddChunkReplica,
+		fsm.CommandAddChunkReplica{ChunkID: "ck-x", NodeID: "node-b"})))
+	ctx := context.Background()
+
+	// node-c registers with a surplus copy of ck-x (already at RF 2)...
+	_, err := h.RegisterNode(ctx, &pb.RegisterNodeRequest{NodeId: "node-c", Address: "10.0.0.3:4000", ChunkIds: []string{"ck-x"}})
+	require.NoError(t, err)
+	h.deps.Reports.Drain()
+	// ...but before its next heartbeat node-b loses its copy.
+	heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-b", RemovedChunkIds: []string{"ck-x"}})
+	h.deps.Reports.Drain()
+
+	resp := heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-c"})
+	assert.Empty(t, resp.GetDeleteChunkIds(), "the copy is needed now")
+}
+
+func TestHeartbeat_DeadNodeLosesPendingDeletes(t *testing.T) {
+	h := newReconcilingHandler(t)
+	heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-a", AddedChunkIds: []string{"orphan"}})
+	h.deps.Reports.Drain()
+	require.NoError(t, fsm.Propose(h.deps.Raft, mustCommand(t, fsm.CmdMarkNodeDead,
+		fsm.CommandMarkNodeDead{NodeID: "node-a", UpdatedAt: time.Now()})))
+
+	resp := heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-a"})
+	assert.Empty(t, resp.GetDeleteChunkIds(), "decided before it died; its full report decides again")
+	assert.True(t, resp.GetRequestFullReport())
 }
 
 func TestBuildRepairInstructions_IncludesSourceAndTargetAddresses(t *testing.T) {

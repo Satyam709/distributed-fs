@@ -96,26 +96,51 @@ func (w *Worker) SubmitIncremental(nodeID string, added, removed []string) {
 }
 
 // SubmitFull queues a full report from nodeID (see Reconciler.ApplyFull).
-// It supersedes the node's queued reports, which it covers.
+// It supersedes the node's queued reports and pending deletes, which it
+// covers.
 func (w *Worker) SubmitFull(nodeID string, all []string, reportTime time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.dropQueueLocked(nodeID)
+	delete(w.deletes, nodeID)
 	delete(w.needFull, nodeID)
 	w.enqueueLocked(nodeID, report{full: true, all: slices.Clone(all), reportTime: reportTime})
 }
 
 // TakeDeletes removes and returns up to limit of the chunks nodeID should
-// delete, sorted; the rest wait for a later call.
+// delete, sorted; the rest wait for a later call. Each pending delete is
+// checked again against the current state (Reconciler.Unwanted) and
+// dropped if the copy is no longer unwanted.
 func (w *Worker) TakeDeletes(nodeID string, limit int) []string {
+	var out []string
+	for len(out) < limit {
+		batch := w.takePending(nodeID, limit-len(out))
+		if len(batch) == 0 {
+			break
+		}
+		out = append(out, w.rec.Unwanted(nodeID, batch)...)
+	}
+	return out
+}
+
+// DropDeletes discards nodeID's pending deletes, e.g. once it was found
+// dead: its next reports decide afresh.
+func (w *Worker) DropDeletes(nodeID string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.deletes, nodeID)
+}
+
+// takePending removes and returns the n smallest pending deletes of nodeID.
+func (w *Worker) takePending(nodeID string, n int) []string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	pending := w.deletes[nodeID]
-	if limit <= 0 || len(pending) == 0 {
+	if len(pending) == 0 {
 		return nil
 	}
 	ids := slices.Sorted(maps.Keys(pending))
-	ids = ids[:min(len(ids), limit)]
+	ids = ids[:min(len(ids), n)]
 	for _, id := range ids {
 		delete(pending, id)
 	}

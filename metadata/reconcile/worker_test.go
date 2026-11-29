@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/satyam709/distributed-fs/metadata/fsm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -134,4 +135,70 @@ func TestWorker_StartAppliesSubmittedReports(t *testing.T) {
 	}, 2*time.Second, 5*time.Millisecond)
 	w.Stop()
 	w.Stop() // idempotent
+}
+
+// surplusDelete leaves c with a pending delete of its surplus copy of c1
+// (RF 2, c1 on a and b).
+func surplusDelete(t *testing.T) (*harness, *Worker) {
+	t.Helper()
+	h := newHarness(t, 2)
+	h.file("f1", t0, []string{"c1"}, "a", "b")
+	w := NewWorker(h.rec)
+	w.SubmitIncremental("c", []string{"c1"}, nil)
+	w.Drain()
+	return h, w
+}
+
+func TestWorker_TakeDeletesKeepsCopyNeededSinceApply(t *testing.T) {
+	h, w := surplusDelete(t)
+	// Before c's next heartbeat, a and b both lose their copies.
+	w.SubmitIncremental("a", nil, []string{"c1"})
+	w.SubmitIncremental("b", nil, []string{"c1"})
+	w.Drain()
+	require.Empty(t, h.chunk("c1").Replicas)
+
+	assert.Empty(t, w.TakeDeletes("c", 10), "c holds the only copy")
+}
+
+func TestWorker_TakeDeletesKeepsCopyOfLostChunk(t *testing.T) {
+	h, w := surplusDelete(t)
+	for _, n := range []string{"a", "b"} {
+		h.apply(fsm.CmdMarkNodeDead, fsm.CommandMarkNodeDead{NodeID: n, UpdatedAt: t0})
+		h.evict("c1", n)
+	}
+	h.apply(fsm.CmdMarkChunkLost, fsm.CommandMarkChunkLost{ChunkID: "c1"})
+
+	assert.Empty(t, w.TakeDeletes("c", 10), "lost: c's copy is to be recovered")
+
+	w.SubmitIncremental("c", []string{"c1"}, nil) // recovers c1 on c
+	w.Drain()
+	require.Equal(t, fsm.ChunkStatusComplete, h.chunk("c1").Status)
+	assert.Empty(t, w.TakeDeletes("c", 10))
+}
+
+func TestWorker_TakeDeletesKeepsCopyListedSinceApply(t *testing.T) {
+	h, w := surplusDelete(t)
+	h.apply(fsm.CmdAddChunkReplica, fsm.CommandAddChunkReplica{ChunkID: "c1", NodeID: "c"}) // e.g. a repair landed on c
+
+	assert.Empty(t, w.TakeDeletes("c", 10))
+}
+
+func TestWorker_TakeDeletesFillsTheLimitPastDroppedOnes(t *testing.T) {
+	h, w := surplusDelete(t)
+	w.SubmitIncremental("c", []string{"o1", "o2"}, nil)
+	w.Drain()
+	h.apply(fsm.CmdAddChunkReplica, fsm.CommandAddChunkReplica{ChunkID: "c1", NodeID: "c"})
+
+	assert.Equal(t, []string{"o1", "o2"}, w.TakeDeletes("c", 2), "c1 is dropped, the next ones fill in")
+}
+
+func TestWorker_FullReportAndDeathDropPendingDeletes(t *testing.T) {
+	_, w := surplusDelete(t)
+	w.SubmitFull("c", nil, t0)
+	assert.Empty(t, w.TakeDeletes("c", 10), "superseded by the full report")
+
+	w.SubmitIncremental("c", []string{"orphan"}, nil)
+	w.Drain()
+	w.DropDeletes("c")
+	assert.Empty(t, w.TakeDeletes("c", 10))
 }

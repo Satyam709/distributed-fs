@@ -99,10 +99,17 @@ func (h *MetadataServiceHandler) Heartbeat(ctx context.Context, req *pb.Heartbea
 	h.deps.Watcher.Observe(req.NodeId)
 	// 1b. A heartbeat from a suspect or dead node revives it. A dead node's
 	// replicas were evicted, so it is asked for a full block report to
-	// restore them.
-	requestFull := false
+	// restore them, and the deletes decided before it died are dropped.
+	// The first heartbeat of a leadership term asks for one too: reports
+	// queued under an earlier leader were dropped although the node had
+	// them acknowledged.
+	requestFull := count == 1
+	if node.Status == fsm.NodeStatusDead {
+		h.deps.Reports.DropDeletes(req.NodeId)
+	}
 	if node.Status == fsm.NodeStatusSuspect || node.Status == fsm.NodeStatusDead {
-		requestFull = h.reviveNode(req.NodeId) && node.Status == fsm.NodeStatusDead
+		revived := h.reviveNode(req.NodeId)
+		requestFull = requestFull || (revived && node.Status == fsm.NodeStatusDead)
 	}
 	// 1c. Queue the block report; it is applied in the background, after
 	// the revival, so the node is judged alive.
@@ -122,8 +129,8 @@ func (h *MetadataServiceHandler) Heartbeat(ctx context.Context, req *pb.Heartbea
 	limit := h.deps.DeleteBatchLimit
 	deleting := h.deps.FSM.DeletionsForNode(req.NodeId, limit)
 	deletes := mergeDeletes(limit, deleting, h.deps.Reports.TakeDeletes(req.NodeId, limit-len(deleting)))
-	// 5. Ask for a full report after a revival from dead, or when the
-	// node's queued reports overflowed.
+	// 5. Ask for a full report as decided above, or when the node's queued
+	// reports overflowed.
 	overflowed := h.deps.Reports.TakeFullReportRequest(req.NodeId)
 	return &pb.HeartbeatResponse{
 		RepairJobs:        ins,
