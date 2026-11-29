@@ -169,6 +169,34 @@ func TestStatFile_ReturnsFileAndChunks(t *testing.T) {
 	assert.Equal(t, []string{"10.0.0.1:4000"}, resp.Chunks[0].Replicas)
 }
 
+func TestStatFile_ListsOnlyServingReplicas(t *testing.T) {
+	h := newSingleNodeHandler(t)
+	ctx := context.Background()
+	for _, id := range []string{"alive", "draining", "dead"} {
+		registerNode(t, h, id, id+":4000")
+	}
+	_, err := h.CreateFile(ctx, &pb.CreateFileRequest{
+		FileId: "f", FileName: "f", FileSize: 10, ChunkSize: 64 * 1024, ChunkIds: []string{"ck"},
+	})
+	require.NoError(t, err)
+	_, err = h.CommitChunk(ctx, &pb.CommitChunkRequest{
+		ChunkId: "ck", FileId: "f", ConfirmedNodes: []string{"alive", "draining", "dead"},
+		Checksum: []byte{1}, Size: 10,
+	})
+	require.NoError(t, err)
+	_, err = h.CommitFile(ctx, &pb.CommitFileRequest{FileId: "f", FileSize: 10, Checksum: []byte{2}})
+	require.NoError(t, err)
+	require.NoError(t, fsm.Propose(h.deps.Raft, mustCommand(t, fsm.CmdDeregisterNode,
+		fsm.CommandDeregisterNode{NodeID: "draining", UpdatedAt: time.Now()})))
+	require.NoError(t, fsm.Propose(h.deps.Raft, mustCommand(t, fsm.CmdMarkNodeDead,
+		fsm.CommandMarkNodeDead{NodeID: "dead", UpdatedAt: time.Now()})))
+
+	resp, err := h.StatFile(ctx, &pb.StatFileRequest{FileName: "f"})
+	require.NoError(t, err)
+	require.Len(t, resp.Chunks, 1)
+	assert.Equal(t, []string{"alive:4000"}, resp.Chunks[0].Replicas)
+}
+
 func TestStatFile_NotFoundWhileCreatingOrAfterDelete(t *testing.T) {
 	h := newSingleNodeHandler(t)
 	registerNode(t, h, "node-a", "10.0.0.1:4000")

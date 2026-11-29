@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -33,7 +34,7 @@ type RepairTriggerer interface {
 type FSMReader interface {
 	GetNode(nodeID string) (*fsm.NodeEntry, error)
 	GetChunksByNode(nodeID string) ([]string, error)
-	GetChunkLocations(chunkID string) ([]fsm.NodeEntry, error)
+	ReplicaView(chunkID string) (fsm.ReplicaView, error)
 }
 
 // StorageClient is the thin gRPC client used to send eviction instructions
@@ -228,30 +229,21 @@ func (r *Reconciler) handleMissingReplica(nodeID, chunkID string) {
 		return
 	}
 
-	liveReplicas, err := r.fsm.GetChunkLocations(chunkID)
+	replicas, err := r.fsm.ReplicaView(chunkID)
 	if err != nil {
 		r.logger.Warn("cannot check replication status after missing replica", slog.String("chunkID", chunkID), slog.Any("err", err))
 		return
 	}
 
 	// The eviction we just proposed may or may not have been applied to
-	// the FSM yet (depends on whether the proposer is synchronous). We
-	// check whether this node is still present in the live replica list
-	// and adjust the expected count accordingly.
-	currentLiveCount := len(liveReplicas)
-	stillListed := false
-	for _, n := range liveReplicas {
-		if n.NodeID == nodeID {
-			stillListed = true
-			break
-		}
-	}
-	expectedLiveCount := currentLiveCount
-	if stillListed {
-		expectedLiveCount = currentLiveCount - 1
+	// the FSM yet (depends on whether the proposer is synchronous), so a
+	// node still listed as durable is not counted.
+	durable := replicas.Durable
+	if slices.ContainsFunc(replicas.Serving, func(n fsm.NodeEntry) bool { return n.NodeID == nodeID }) {
+		durable--
 	}
 
-	if expectedLiveCount < r.replicationFactor {
+	if durable < r.replicationFactor {
 		// There is a narrow race window: if the FSM eviction has not been
 		// applied when the scheduler reads it, the scheduler may see the
 		// old replica count and decide no repair is needed. The scheduler

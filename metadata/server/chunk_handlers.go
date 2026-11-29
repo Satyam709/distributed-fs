@@ -31,10 +31,10 @@ func (h *MetadataServiceHandler) CommitChunk(ctx context.Context, req *pb.Commit
 		return nil, proposeError("commit chunk", err)
 	}
 
-	locations, err := h.deps.FSM.GetChunkLocations(req.ChunkId)
+	replicas, err := h.deps.FSM.ReplicaView(req.ChunkId)
 	if err != nil {
-		h.deps.Logger.Warn("cannot check chunk locations after commit", "chunkID", req.ChunkId, "err", err.Error())
-	} else if len(locations) < h.deps.ReplicationFactor {
+		h.deps.Logger.Warn("cannot check chunk replicas after commit", "chunkID", req.ChunkId, "err", err.Error())
+	} else if replicas.Durable < h.deps.ReplicationFactor {
 		h.deps.Scheduler.RequestRepair(req.ChunkId)
 	}
 

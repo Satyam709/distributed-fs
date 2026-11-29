@@ -340,3 +340,36 @@ func TestCommitChunk_ResolvesAddresses(t *testing.T) {
 	c, _ := m.GetChunk("chunk-1")
 	assert.Equal(t, []string{"b", "a"}, c.Replicas)
 }
+
+func TestReplicaView_Classification(t *testing.T) {
+	m := newTestFSM(t)
+	for _, st := range []NodeStatus{NodeStatusAlive, NodeStatusSuspect, NodeStatusDead, NodeStatusDraining} {
+		id := string(st)
+		seedNode(t, m, id, id+":4000")
+		m.nodeRegistry[id].Status = st
+	}
+	seedFile(t, m, "f1", "f1.bin", []string{"c1"})
+	m.chunkRegistry["c1"].Replicas = []string{"alive", "suspect", "dead", "draining", "unregistered"}
+
+	view, err := m.ReplicaView("c1")
+	require.NoError(t, err)
+
+	ids := func(nodes []NodeEntry) []string {
+		out := make([]string, 0, len(nodes))
+		for _, n := range nodes {
+			out = append(out, n.NodeID)
+		}
+		return out
+	}
+	assert.Equal(t, []string{"alive", "suspect"}, ids(view.Serving))
+	assert.Equal(t, []string{"alive", "suspect", "draining"}, ids(view.Sources))
+	assert.Equal(t, 2, view.Durable)
+	assert.Equal(t, []string{"draining"}, ids(view.Draining()))
+
+	locs, err := m.GetChunkLocations("c1")
+	require.NoError(t, err)
+	assert.Equal(t, view.Serving, locs, "read paths see exactly the serving replicas")
+
+	_, err = m.ReplicaView("ghost")
+	assert.ErrorIs(t, err, ErrChunkNotFound)
+}

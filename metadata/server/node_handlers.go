@@ -66,8 +66,10 @@ func (h *MetadataServiceHandler) DeregisterNode(ctx context.Context, req *pb.Der
 		return nil, status.Errorf(codes.Internal, "error proposing deregister command: %v", err)
 	}
 
-	// Trigger repair for all chunks on this node immediately.
-	h.deps.Scheduler.TriggerRepair(req.NodeId)
+	// Queue re-replication of the node's chunks; the scheduler copies them
+	// off the draining node before evicting it. Queuing keeps this RPC from
+	// waiting behind a running scheduler tick.
+	h.deps.Scheduler.RequestNodeRepair(req.NodeId)
 
 	return &pb.DeregisterNodeResponse{Success: true}, nil
 }

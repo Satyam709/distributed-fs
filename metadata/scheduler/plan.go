@@ -21,52 +21,54 @@ func retryDelay(attempts uint64) time.Duration {
 
 // repairState is what planning needs to know about one chunk.
 type repairState struct {
-	chunk *fsm.ChunkRecord
-	live  []fsm.NodeEntry // replicas on nodes that are not dead
+	chunk    *fsm.ChunkRecord
+	replicas fsm.ReplicaView
 }
 
-// loadRepairState reads chunkID and its live replicas. ok is false when the
-// chunk is unknown or not complete: only complete chunks are repaired (an
-// allocated chunk has no replicas yet by design).
+// loadRepairState reads chunkID and its classified replicas. ok is false
+// when the chunk is unknown or not complete: only complete chunks are
+// repaired (an allocated chunk has no replicas yet by design).
 func (rs *RepairScheduler) loadRepairState(chunkID string) (st repairState, ok bool) {
 	chunk, err := rs.fsm.GetChunk(chunkID)
 	if err != nil || chunk.Status != fsm.ChunkStatusComplete {
 		return repairState{}, false
 	}
-	live, err := rs.fsm.GetChunkLocations(chunkID)
+	replicas, err := rs.fsm.ReplicaView(chunkID)
 	if err != nil {
 		return repairState{}, false
 	}
-	return repairState{chunk: chunk, live: live}, true
+	return repairState{chunk: chunk, replicas: replicas}, true
 }
 
-// deficit is how many more replicas the chunk needs once the given active
-// jobs complete.
+// deficit is how many more durable replicas the chunk needs once the given
+// active jobs complete.
 func (rs *RepairScheduler) deficit(st repairState, active []fsm.RepairJob) int {
-	return rs.cfg.ReplicationFactor - len(st.live) - len(active)
+	return rs.cfg.ReplicationFactor - st.replicas.Durable - len(active)
 }
 
 // planChunk creates jobs covering chunkID's replica deficit, given its
-// active (pending or in-progress) jobs. A chunk with no live replica cannot
-// be repaired; once no active job remains for it either, it is marked lost.
+// active (pending or in-progress) jobs, and evicts draining replicas the
+// chunk no longer needs. A chunk with no source replica cannot be
+// repaired; once no active job remains for it either, it is marked lost.
 // planMu must be held.
 func (rs *RepairScheduler) planChunk(chunkID string, active []fsm.RepairJob) {
 	st, ok := rs.loadRepairState(chunkID)
 	if !ok {
 		return
 	}
-	if len(st.live) == 0 {
+	if len(st.replicas.Sources) == 0 {
 		if len(active) == 0 {
 			rs.markChunkLost(chunkID)
 		}
 		return
 	}
+	rs.evictDrained(st)
 	need := rs.deficit(st, active)
 	if need <= 0 {
 		return
 	}
 
-	source := rs.sourceStrategy.SelectPrimary(st.live).NodeID
+	source := rs.selectSource(st)
 	now := rs.cfg.Now()
 	for _, target := range rs.selectTargets(st, active, need) {
 		if err := rs.createJob(chunkID, source, target.NodeID, now); err != nil {
@@ -75,31 +77,48 @@ func (rs *RepairScheduler) planChunk(chunkID string, active []fsm.RepairJob) {
 	}
 }
 
-// stallReason says why an active job can no longer make progress, or
-// returns "" if it still can:
-//   - a pending job not dispatched within JobTimeout (its source stopped
-//     heartbeating);
-//   - an in-progress job with no report within JobTimeout of dispatch;
-//   - a job whose source no longer holds a live replica of the chunk.
-func (rs *RepairScheduler) stallReason(job fsm.RepairJob, now time.Time) string {
-	switch {
-	case job.Status == fsm.RepairStatusPending && now.Sub(job.UpdatedAt) > rs.cfg.JobTimeout:
-		return "not dispatched in time"
-	case job.Status == fsm.RepairStatusInProgress && now.Sub(job.DispatchedAt) > rs.cfg.JobTimeout:
-		return "timed out"
-	case !rs.sourceIsLive(job):
-		return "source replica unavailable"
+// evictDrained removes the chunk's draining replicas from its replica list
+// once its durable replicas alone meet the replication factor: only then
+// is the draining copy no longer needed. The node's on-disk copy is
+// cleaned up later by reconciliation.
+func (rs *RepairScheduler) evictDrained(st repairState) {
+	if st.replicas.Durable < rs.cfg.ReplicationFactor {
+		return
 	}
-	return ""
+	for _, node := range st.replicas.Draining() {
+		if err := rs.proposeEvict(st.chunk.ChunkID, node.NodeID, "drained: replication factor restored"); err != nil {
+			rs.logger.Warn("failed to evict drained replica", "chunkID", st.chunk.ChunkID, "nodeID", node.NodeID, "err", err)
+		}
+	}
 }
 
-// sourceIsLive reports whether the job's source still holds a live replica.
-func (rs *RepairScheduler) sourceIsLive(job fsm.RepairJob) bool {
-	live, err := rs.fsm.GetChunkLocations(job.ChunkID)
+// stallReason says why an active job can no longer make progress, or
+// returns "" if it still can. delayed reports that the job merely waited
+// too long, which is not a failure and costs it no attempt.
+//   - its source no longer holds a source replica of the chunk;
+//   - an in-progress job got no report within JobTimeout of dispatch;
+//   - a pending job was not dispatched within JobTimeout (delayed: a long
+//     dispatch queue at its source).
+func (rs *RepairScheduler) stallReason(job fsm.RepairJob, now time.Time) (reason string, delayed bool) {
+	switch {
+	case !rs.isSource(job.ChunkID, job.SourceNodeID):
+		return "source replica unavailable", false
+	case job.Status == fsm.RepairStatusInProgress && now.Sub(job.DispatchedAt) > rs.cfg.JobTimeout:
+		return "timed out", false
+	case job.Status == fsm.RepairStatusPending && now.Sub(job.UpdatedAt) > rs.cfg.JobTimeout:
+		return "not dispatched in time", true
+	}
+	return "", false
+}
+
+// isSource reports whether nodeID still holds a source replica of chunkID.
+// A draining node does, so its in-flight jobs carry on.
+func (rs *RepairScheduler) isSource(chunkID, nodeID string) bool {
+	replicas, err := rs.fsm.ReplicaView(chunkID)
 	if err != nil {
 		return false
 	}
-	return slices.ContainsFunc(live, func(n fsm.NodeEntry) bool { return n.NodeID == job.SourceNodeID })
+	return slices.ContainsFunc(replicas.Sources, func(n fsm.NodeEntry) bool { return n.NodeID == nodeID })
 }
 
 // retry re-plans a failed job whose backoff has elapsed: it goes back to
@@ -111,8 +130,8 @@ func (rs *RepairScheduler) retry(job fsm.RepairJob, now time.Time) {
 		rs.abandon(job, now, "chunk is no longer repairable")
 		return
 	}
-	if len(st.live) == 0 {
-		rs.abandon(job, now, "no live replica to copy from")
+	if len(st.replicas.Sources) == 0 {
+		rs.abandon(job, now, "no replica left to copy from")
 		return
 	}
 	others := rs.fsm.ActiveRepairJobs(job.ChunkID) // excludes job: it is failed
@@ -135,13 +154,13 @@ func (rs *RepairScheduler) retry(job fsm.RepairJob, now time.Time) {
 	}
 	rs.logTransitionErr(job, rs.transition(job, now, fsm.CommandUpdateRepairJob{
 		Status:     fsm.RepairStatusPending,
-		SourceNode: rs.sourceStrategy.SelectPrimary(st.live).NodeID,
+		SourceNode: rs.selectSource(st),
 		TargetNode: targets[0].NodeID,
 	}))
 }
 
-// abandon gives up on a job. If that leaves the chunk with neither a live
-// replica nor an active job, the chunk is marked lost.
+// abandon gives up on a job. If that leaves the chunk with neither a
+// source replica nor an active job, the chunk is marked lost.
 func (rs *RepairScheduler) abandon(job fsm.RepairJob, now time.Time, reason string) {
 	rs.logger.Warn("abandoning repair job", "jobID", job.JobID, "chunkID", job.ChunkID,
 		"attempts", job.Attempts, "reason", reason)
@@ -151,21 +170,32 @@ func (rs *RepairScheduler) abandon(job fsm.RepairJob, now time.Time, reason stri
 		return
 	}
 	st, ok := rs.loadRepairState(job.ChunkID)
-	if ok && len(st.live) == 0 && rs.fsm.ActiveRepairCount(job.ChunkID) == 0 {
+	if ok && len(st.replicas.Sources) == 0 && rs.fsm.ActiveRepairCount(job.ChunkID) == 0 {
 		rs.markChunkLost(job.ChunkID)
 	}
 }
 
+// selectSource picks the replica to copy the chunk from. Serving replicas
+// are preferred: a draining node may leave at any moment, so it is used
+// only when it holds the last copies. st must have a source replica.
+func (rs *RepairScheduler) selectSource(st repairState) string {
+	candidates := st.replicas.Serving
+	if len(candidates) == 0 {
+		candidates = st.replicas.Sources
+	}
+	return rs.sourceStrategy.SelectPrimary(candidates).NodeID
+}
+
 // selectTargets picks up to count alive nodes to copy the chunk to,
-// skipping its live replicas and the targets of its active jobs. When
-// fewer eligible nodes exist it returns as many as it can.
+// skipping nodes that already hold it and the targets of its active jobs.
+// When fewer eligible nodes exist it returns as many as it can.
 func (rs *RepairScheduler) selectTargets(st repairState, active []fsm.RepairJob, count int) []fsm.NodeEntry {
 	candidates, err := rs.fsm.GetLiveNodes()
 	if err != nil {
 		rs.logger.Error("cannot list live nodes", err)
 		return nil
 	}
-	exclude := slices.Clone(st.live)
+	exclude := slices.Clone(st.replicas.Sources)
 	for _, job := range active {
 		exclude = append(exclude, fsm.NodeEntry{NodeID: job.TargetNodeID})
 	}

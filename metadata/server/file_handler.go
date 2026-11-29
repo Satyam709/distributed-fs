@@ -146,19 +146,16 @@ func (h *MetadataServiceHandler) fileResponse(file *fsm.FileRecord) (*pb.GetFile
 		return nil, status.Errorf(codes.Internal, "error fetching file chunks: %v", err)
 	}
 
-	// for each chunk, get its live nodes location
+	// for each chunk, list the addresses of the replicas that may serve it
 	pbChunks := make([]*pb.ChunkInfo, 0, len(chunks))
 
 	for _, ck := range chunks {
-		resolvedAddrs := make([]string, 0, len(ck.Replicas))
-		for _, rep := range ck.Replicas {
-			node, err := h.deps.FSM.GetNode(rep)
-			if err != nil {
-				continue
-			}
-			if node.Status == fsm.NodeStatusDead || node.Status == fsm.NodeStatusDraining {
-				continue
-			}
+		serving, err := h.deps.FSM.GetChunkLocations(ck.ChunkID)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "error fetching chunk locations: %v", err)
+		}
+		resolvedAddrs := make([]string, 0, len(serving))
+		for _, node := range serving {
 			if node.Address != "" {
 				resolvedAddrs = append(resolvedAddrs, node.Address)
 			}

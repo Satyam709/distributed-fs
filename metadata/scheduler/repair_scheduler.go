@@ -11,9 +11,14 @@
 // Jobs are dispatched to their source node on its heartbeat
 // (DispatchForNode); the source copies the chunk to the target and reports
 // the outcome (OnJobComplete). A periodic Tick reclaims stalled jobs,
-// retries or abandons failed ones, plans chunks queued by RequestRepair,
-// rescans for under-replicated chunks the event-driven paths missed, and
-// prunes old finished jobs.
+// retries or abandons failed ones, plans nodes and chunks queued by
+// RequestNodeRepair and RequestRepair, rescans for under-replicated chunks
+// the event-driven paths missed, and prunes old finished jobs.
+//
+// Replicas are classified by fsm.ReplicaView. Only durable (alive or
+// suspect) replicas count toward the replication factor, but a draining
+// node remains a repair source: its replicas are copied first and evicted
+// only once the chunk is at its replication factor without them.
 package scheduler
 
 import (
@@ -76,7 +81,7 @@ type SchedulerConfig struct {
 type RepairScheduler struct {
 	proposer       Proposer
 	fsm            *fsm.MetadataFSM
-	sourceStrategy placement.PlacementStrategy // picks the live replica to copy from
+	sourceStrategy placement.PlacementStrategy // picks the replica to copy from
 	targetStrategy placement.PlacementStrategy // picks the nodes to copy to
 	cfg            SchedulerConfig
 	logger         *logging.CLogger
@@ -88,11 +93,13 @@ type RepairScheduler struct {
 	planMu     sync.Mutex
 	lastRescan time.Time // guarded by planMu; zero forces a rescan
 
-	// The repair request queue: chunk IDs queued by RequestRepair, planned
-	// by the tick loop. It lets RPC handlers ask for a repair without
-	// waiting on planMu behind a running tick.
+	// The repair request queue: node IDs queued by RequestNodeRepair and
+	// chunk IDs queued by RequestRepair, planned by the tick loop. It lets
+	// RPC handlers ask for a repair without waiting on planMu behind a
+	// running tick.
 	reqMu     sync.Mutex
-	requested map[string]struct{}
+	reqNodes  map[string]struct{}
+	reqChunks map[string]struct{}
 	wake      chan struct{} // capacity 1: nudges the tick loop to drain requests
 
 	cancel context.CancelFunc
@@ -100,7 +107,7 @@ type RepairScheduler struct {
 }
 
 // NewRepairScheduler constructs a RepairScheduler. src picks repair sources
-// among a chunk's live replicas and dst picks repair targets among alive
+// among a chunk's source replicas and dst picks repair targets among alive
 // nodes. Call Start to run the tick loop.
 func NewRepairScheduler(p Proposer, f *fsm.MetadataFSM, src, dst placement.PlacementStrategy, cfg SchedulerConfig) *RepairScheduler {
 	if cfg.ReplicationFactor <= 0 {
@@ -117,7 +124,8 @@ func NewRepairScheduler(p Proposer, f *fsm.MetadataFSM, src, dst placement.Place
 		targetStrategy: dst,
 		cfg:            cfg,
 		logger:         logging.NewCLogger().With("component", "RepairScheduler"),
-		requested:      make(map[string]struct{}),
+		reqNodes:       make(map[string]struct{}),
+		reqChunks:      make(map[string]struct{}),
 		wake:           make(chan struct{}, 1),
 	}
 }
@@ -160,7 +168,7 @@ func (rs *RepairScheduler) Tick() {
 }
 
 // tick runs one scheduling round on the leader: reclaim stalled jobs, retry
-// or abandon failed ones, plan requested chunks, then, when due, rescan
+// or abandon failed ones, plan requested nodes and chunks, then, when due, rescan
 // every chunk and prune old finished jobs. It stops early when ctx is done
 // or leadership is lost.
 func (rs *RepairScheduler) tick(ctx context.Context) {
@@ -193,25 +201,18 @@ func (rs *RepairScheduler) stopping(ctx context.Context) bool {
 	return ctx.Err() != nil || !rs.proposer.IsLeader()
 }
 
-// TriggerRepair is called when a node is marked dead or starts draining. It
-// evicts the node from every chunk it holds and re-replicates those chunks.
+// TriggerRepair re-replicates every chunk held by nodeID (see repairNode).
+// It waits for any running tick; the node watcher calls it after marking
+// a node dead. RPC handlers should use RequestNodeRepair instead.
 func (rs *RepairScheduler) TriggerRepair(nodeID string) {
-	chunkIDs, err := rs.fsm.GetChunksByNode(nodeID)
-	if err != nil {
-		rs.logger.Error("cannot list chunks of node", err, "nodeID", nodeID)
-		return
-	}
-	for _, chunkID := range chunkIDs {
-		if err := rs.proposeEvict(chunkID, nodeID, "node left the cluster"); err != nil {
-			rs.logger.Warn("failed to evict node from chunk", "chunkID", chunkID, "nodeID", nodeID, "err", err)
-		}
-		rs.ScheduleRepairForChunk(chunkID)
-	}
+	rs.planMu.Lock()
+	defer rs.planMu.Unlock()
+	rs.repairNode(context.Background(), nodeID)
 }
 
 // ScheduleRepairForChunk creates repair jobs for chunkID if it is complete
 // and under-replicated, counting its active jobs toward the replication
-// factor. A complete chunk with no live replica and no active job is
+// factor. A complete chunk with no source replica and no active job is
 // marked lost. It waits for any running tick; latency-sensitive callers
 // such as RPC handlers should use RequestRepair instead.
 func (rs *RepairScheduler) ScheduleRepairForChunk(chunkID string) {
@@ -220,12 +221,23 @@ func (rs *RepairScheduler) ScheduleRepairForChunk(chunkID string) {
 	rs.planChunk(chunkID, rs.fsm.ActiveRepairJobs(chunkID))
 }
 
+// RequestNodeRepair queues nodeID on the repair request queue and returns
+// at once; the tick loop then handles it as TriggerRepair would.
+func (rs *RepairScheduler) RequestNodeRepair(nodeID string) {
+	rs.request(rs.reqNodes, nodeID)
+}
+
 // RequestRepair queues chunkID on the repair request queue and returns at
-// once. The tick loop is woken to plan it (as ScheduleRepairForChunk
-// would) as soon as it is free; otherwise the next Tick plans it.
+// once; the tick loop then plans it as ScheduleRepairForChunk would.
 func (rs *RepairScheduler) RequestRepair(chunkID string) {
+	rs.request(rs.reqChunks, chunkID)
+}
+
+// request adds id to queue and wakes the tick loop, which plans the queue
+// as soon as it is free; otherwise the next Tick does.
+func (rs *RepairScheduler) request(queue map[string]struct{}, id string) {
 	rs.reqMu.Lock()
-	rs.requested[chunkID] = struct{}{}
+	queue[id] = struct{}{}
 	rs.reqMu.Unlock()
 	select {
 	case rs.wake <- struct{}{}:
@@ -233,17 +245,19 @@ func (rs *RepairScheduler) RequestRepair(chunkID string) {
 	}
 }
 
-// takeRequests empties the repair request queue and returns its chunk IDs,
-// sorted.
-func (rs *RepairScheduler) takeRequests() []string {
+// takeRequests empties the repair request queue and returns its node and
+// chunk IDs, each sorted.
+func (rs *RepairScheduler) takeRequests() (nodeIDs, chunkIDs []string) {
 	rs.reqMu.Lock()
 	defer rs.reqMu.Unlock()
-	ids := slices.Sorted(maps.Keys(rs.requested))
-	clear(rs.requested)
-	return ids
+	nodeIDs = slices.Sorted(maps.Keys(rs.reqNodes))
+	chunkIDs = slices.Sorted(maps.Keys(rs.reqChunks))
+	clear(rs.reqNodes)
+	clear(rs.reqChunks)
+	return nodeIDs, chunkIDs
 }
 
-// planRequested plans the queued chunks outside a full tick.
+// planRequested plans the queued requests outside a full tick.
 func (rs *RepairScheduler) planRequested(ctx context.Context) {
 	rs.planMu.Lock()
 	defer rs.planMu.Unlock()
@@ -254,11 +268,45 @@ func (rs *RepairScheduler) planRequested(ctx context.Context) {
 	rs.planRequestedLocked(ctx)
 }
 
-// planRequestedLocked plans every queued chunk. planMu must be held.
+// planRequestedLocked handles every queued node, then plans every queued
+// chunk. planMu must be held.
 func (rs *RepairScheduler) planRequestedLocked(ctx context.Context) {
-	for _, chunkID := range rs.takeRequests() {
+	nodeIDs, chunkIDs := rs.takeRequests()
+	for _, nodeID := range nodeIDs {
+		rs.repairNode(ctx, nodeID)
+	}
+	for _, chunkID := range chunkIDs {
 		if rs.stopping(ctx) {
 			return
+		}
+		rs.planChunk(chunkID, rs.fsm.ActiveRepairJobs(chunkID))
+	}
+}
+
+// repairNode re-plans every chunk listed on nodeID. A dead node is evicted
+// from each chunk first. A draining node is not: it stays a repair source
+// and is evicted only once the chunk is at its replication factor without
+// it (see evictDrained). planMu must be held.
+func (rs *RepairScheduler) repairNode(ctx context.Context, nodeID string) {
+	node, err := rs.fsm.GetNode(nodeID)
+	if err != nil {
+		rs.logger.Warn("cannot repair chunks of unknown node", "nodeID", nodeID, "err", err)
+		return
+	}
+	chunkIDs, err := rs.fsm.GetChunksByNode(nodeID)
+	if err != nil {
+		rs.logger.Error("cannot list chunks of node", err, "nodeID", nodeID)
+		return
+	}
+	evict := node.Status == fsm.NodeStatusDead
+	for _, chunkID := range chunkIDs {
+		if rs.stopping(ctx) {
+			return
+		}
+		if evict {
+			if err := rs.proposeEvict(chunkID, nodeID, "node is dead"); err != nil {
+				rs.logger.Warn("failed to evict node from chunk", "chunkID", chunkID, "nodeID", nodeID, "err", err)
+			}
 		}
 		rs.planChunk(chunkID, rs.fsm.ActiveRepairJobs(chunkID))
 	}
@@ -296,7 +344,8 @@ func (rs *RepairScheduler) DispatchForNode(nodeID string) []fsm.RepairJob {
 }
 
 // OnJobComplete records a storage node's report for jobID. Success
-// registers the target as a replica and then marks the job done; failure
+// registers the target as a replica, evicts draining replicas the chunk no
+// longer needs (see evictDrained), and then marks the job done; failure
 // marks it failed with a retry backoff. Reports that no longer match the
 // job's state (duplicates, or late reports for a job that has moved on)
 // are ignored. It returns fsm.ErrJobNotFound for an unknown job.
@@ -326,6 +375,9 @@ func (rs *RepairScheduler) OnJobComplete(jobID string, success bool, errMsg stri
 	if err := rs.propose(fsm.CmdAddChunkReplica, fsm.CommandAddChunkReplica{ChunkID: job.ChunkID, NodeID: job.TargetNodeID}); err != nil {
 		return err
 	}
+	if st, ok := rs.loadRepairState(job.ChunkID); ok {
+		rs.evictDrained(st)
+	}
 	return ignoreConflict(rs.transition(job, now, fsm.CommandUpdateRepairJob{Status: fsm.RepairStatusDone}))
 }
 
@@ -348,13 +400,17 @@ func (rs *RepairScheduler) reclaimStalled(ctx context.Context, now time.Time) {
 			if rs.stopping(ctx) {
 				return
 			}
-			reason := rs.stallReason(job, now)
+			reason, delayed := rs.stallReason(job, now)
 			if reason == "" {
 				continue
 			}
 			rs.logger.Warn("reclaiming stalled repair job", "jobID", job.JobID, "chunkID", job.ChunkID,
 				"status", job.Status, "reason", reason)
-			if err := ignoreConflict(rs.fail(job, now, reason)); err != nil {
+			reclaim := rs.fail
+			if delayed {
+				reclaim = rs.requeue
+			}
+			if err := ignoreConflict(reclaim(job, now, reason)); err != nil {
 				rs.logger.Warn("failed to reclaim repair job", "jobID", job.JobID, "err", err)
 			}
 		}
@@ -434,6 +490,18 @@ func (rs *RepairScheduler) fail(job fsm.RepairJob, now time.Time, reason string)
 	})
 }
 
+// requeue is fail for a job that was only delayed, not failed: it takes
+// the same retry path without spending an attempt, so a long dispatch
+// queue cannot exhaust its jobs' attempts.
+func (rs *RepairScheduler) requeue(job fsm.RepairJob, now time.Time, reason string) error {
+	return rs.transition(job, now, fsm.CommandUpdateRepairJob{
+		Status:        fsm.RepairStatusFailed,
+		NextAttemptAt: now.Add(retryDelay(job.Attempts)),
+		Error:         reason,
+		KeepAttempts:  true,
+	})
+}
+
 // transition proposes upd for job, conditional on the job still being in
 // the status it was read with.
 func (rs *RepairScheduler) transition(job fsm.RepairJob, now time.Time, upd fsm.CommandUpdateRepairJob) error {
@@ -463,7 +531,7 @@ func (rs *RepairScheduler) proposeEvict(chunkID, nodeID, reason string) error {
 }
 
 func (rs *RepairScheduler) markChunkLost(chunkID string) {
-	rs.logger.Warn("chunk lost: no live replica remains", "chunkID", chunkID)
+	rs.logger.Warn("chunk lost: no source replica remains", "chunkID", chunkID)
 	if err := rs.propose(fsm.CmdMarkChunkLost, fsm.CommandMarkChunkLost{ChunkID: chunkID}); err != nil {
 		rs.logger.Warn("failed to mark chunk lost", "chunkID", chunkID, "err", err)
 	}

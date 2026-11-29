@@ -958,7 +958,7 @@ func (mfsm *MetadataFSM) handleCmdCreateRepairJob(req CommandCreateRepairJob) er
 // FromStatus turns the update into a compare-and-set, so two decisions
 // about one job (a dispatch racing a timeout, a late result report) cannot
 // both apply. The attempt counter is derived from the prior state: it is
-// incremented whenever the job becomes failed.
+// incremented whenever the job becomes failed, unless KeepAttempts is set.
 func (mfsm *MetadataFSM) handleCmdUpdateRepairJob(req CommandUpdateRepairJob) error {
 	mfsm.jrMutex.Lock()
 	defer mfsm.jrMutex.Unlock()
@@ -970,7 +970,7 @@ func (mfsm *MetadataFSM) handleCmdUpdateRepairJob(req CommandUpdateRepairJob) er
 		return fmt.Errorf("cmdUpdateRepairJob: %w: job %s is %s, not %s",
 			ErrRepairJobConflict, req.JobID, job.Status, req.FromStatus)
 	}
-	if req.Status == RepairStatusFailed && job.Status != RepairStatusFailed {
+	if req.Status == RepairStatusFailed && job.Status != RepairStatusFailed && !req.KeepAttempts {
 		job.Attempts++
 	}
 	job.Status = req.Status
@@ -1188,30 +1188,73 @@ func (mfsm *MetadataFSM) GetChunk(chunkID string) (*ChunkRecord, error) {
 	return &c, nil
 }
 
-// GetChunkLocations returns the NodeEntry for each live replica of a
-// chunk, filtering out dead nodes. Returns ErrChunkNotFound if the
-// chunk does not exist.
-func (mfsm *MetadataFSM) GetChunkLocations(chunkID string) ([]NodeEntry, error) {
-	chunk, err := mfsm.GetChunk(chunkID)
+// ReplicaView classifies a chunk's replicas by the status of the nodes
+// holding them. It is the single definition of which replicas may serve
+// reads, which may be copied from, and which count toward the
+// replication factor. Dead and unregistered nodes appear nowhere.
+type ReplicaView struct {
+	// Serving holds the replicas on alive or suspect nodes: the ones read
+	// paths hand out.
+	Serving []NodeEntry
+	// Sources holds the replicas on alive, suspect or draining nodes: the
+	// valid repair sources. A draining node keeps its data until its
+	// chunks are re-replicated, but it is leaving, so it never serves.
+	Sources []NodeEntry
+	// Durable is the number of Serving replicas, the count toward the
+	// replication factor.
+	Durable int
+}
+
+// Draining returns the Sources that are not Serving: replicas on draining
+// nodes, to be evicted once the chunk is at its replication factor
+// without them.
+func (v ReplicaView) Draining() []NodeEntry {
+	var out []NodeEntry
+	for _, n := range v.Sources {
+		if !slices.ContainsFunc(v.Serving, func(s NodeEntry) bool { return s.NodeID == n.NodeID }) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// ReplicaView returns the classified replicas of chunkID, in replica-list
+// order. Returns ErrChunkNotFound if the chunk does not exist.
+func (mfsm *MetadataFSM) ReplicaView(chunkID string) (ReplicaView, error) {
+	mfsm.crMutex.RLock()
+	defer mfsm.crMutex.RUnlock()
+	chunk, err := mfsm.chunkLocked(chunkID)
 	if err != nil {
-		return nil, err
+		return ReplicaView{}, err
 	}
 
 	mfsm.nrMutex.RLock()
 	defer mfsm.nrMutex.RUnlock()
 
-	nodes := make([]NodeEntry, 0, len(chunk.Replicas))
+	var v ReplicaView
 	for _, nodeID := range chunk.Replicas {
 		node, ok := mfsm.nodeRegistry[nodeID]
 		if !ok {
-			continue // node removed from registry
-		}
-		if node.Status == NodeStatusDead {
 			continue
 		}
-		nodes = append(nodes, *node)
+		switch node.Status {
+		case NodeStatusAlive, NodeStatusSuspect:
+			v.Serving = append(v.Serving, *node)
+			v.Sources = append(v.Sources, *node)
+		case NodeStatusDraining:
+			v.Sources = append(v.Sources, *node)
+		}
 	}
-	return nodes, nil
+	v.Durable = len(v.Serving)
+	return v, nil
+}
+
+// GetChunkLocations returns the replicas of a chunk that may serve reads
+// (ReplicaView.Serving). Returns ErrChunkNotFound if the chunk does not
+// exist.
+func (mfsm *MetadataFSM) GetChunkLocations(chunkID string) ([]NodeEntry, error) {
+	v, err := mfsm.ReplicaView(chunkID)
+	return v.Serving, err
 }
 
 // GetChunksByNode scans the ChunkRegistry and returns the sorted IDs of all

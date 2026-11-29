@@ -127,6 +127,22 @@ func TestHandleCmdUpdateRepairJob(t *testing.T) {
 			},
 		},
 		{
+			name: "KeepAttempts fails a job without spending an attempt",
+			setup: func(m *MetadataFSM) {
+				seedRepairJob(t, m, "job-5")
+				m.repairJobRegistry["job-5"].Attempts = 2
+			},
+			req: CommandUpdateRepairJob{
+				JobID: "job-5", Status: RepairStatusFailed, UpdatedAt: baseTime,
+				NextAttemptAt: baseTime.Add(time.Second), Error: "not dispatched in time", KeepAttempts: true,
+			},
+			assertPost: func(t *testing.T, m *MetadataFSM) {
+				j, _ := m.GetRepairJob("job-5")
+				assert.Equal(t, RepairStatusFailed, j.Status)
+				assert.Equal(t, uint64(2), j.Attempts)
+			},
+		},
+		{
 			name: "failed to failed does not increment attempts",
 			setup: func(m *MetadataFSM) {
 				seedRepairJob(t, m, "job-3")

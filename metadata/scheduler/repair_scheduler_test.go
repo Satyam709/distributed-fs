@@ -187,6 +187,18 @@ func (h *harness) killNode(id string) {
 	h.apply(fsm.CmdMarkNodeDead, fsm.CommandMarkNodeDead{NodeID: id, UpdatedAt: t0})
 }
 
+func (h *harness) drainNode(id string) {
+	h.t.Helper()
+	h.apply(fsm.CmdDeregisterNode, fsm.CommandDeregisterNode{NodeID: id, UpdatedAt: t0})
+}
+
+func (h *harness) replicas(chunkID string) []string {
+	h.t.Helper()
+	ck, err := h.fsm.GetChunk(chunkID)
+	require.NoError(h.t, err)
+	return ck.Replicas
+}
+
 func (h *harness) createJob(jobID, chunkID, source, target string) {
 	h.t.Helper()
 	h.apply(fsm.CmdCreateRepairJob, fsm.CommandCreateRepairJob{
@@ -632,8 +644,8 @@ func TestTick_ReclaimsUndispatchedPendingAfterTimeout(t *testing.T) {
 
 	job := h.job("j1")
 	assert.Equal(t, fsm.RepairStatusFailed, job.Status)
-	assert.Equal(t, uint64(1), job.Attempts)
-	assert.Equal(t, now.Add(2*time.Second), job.NextAttemptAt)
+	assert.Zero(t, job.Attempts, "queue delay is not a failed attempt")
+	assert.Equal(t, now.Add(time.Second), job.NextAttemptAt)
 }
 
 // ---------------------------------------------------------------------------
@@ -721,6 +733,117 @@ func TestConcurrentPlanningAndDispatch(t *testing.T) {
 	for id, n := range dispatched {
 		assert.Equal(t, 1, n, "job %s dispatched more than once", id)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Draining
+// ---------------------------------------------------------------------------
+
+func TestDrain_OnlyReplicaIsSource(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "d")
+	h.drainNode("d")
+
+	h.rs.TriggerRepair("d")
+
+	created := h.prop.ofType(fsm.CmdCreateRepairJob)
+	require.Len(t, created, 3, "a draining replica does not count toward RF")
+	for _, c := range created {
+		assert.Equal(t, "d", decode[fsm.CommandCreateRepairJob](t, c).SourceNode)
+	}
+	assert.ElementsMatch(t, []string{"a", "b", "c"}, h.activeTargets("c1"))
+	assert.Empty(t, h.prop.ofType(fsm.CmdEvictChunkFromNode))
+	assert.Equal(t, []string{"d"}, h.replicas("c1"))
+}
+
+func TestDrain_EvictAfterRF(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "d")
+	h.drainNode("d")
+	h.rs.TriggerRepair("d")
+	jobs := h.rs.DispatchForNode("d")
+	require.Len(t, jobs, 3)
+
+	for i, job := range jobs {
+		require.NoError(t, h.rs.OnJobComplete(job.JobID, true, ""))
+		if i < len(jobs)-1 {
+			assert.Empty(t, h.prop.ofType(fsm.CmdEvictChunkFromNode), "d stays listed until RF is met without it")
+		}
+	}
+
+	evicts := h.prop.ofType(fsm.CmdEvictChunkFromNode)
+	require.Len(t, evicts, 1)
+	ev := decode[fsm.CommandEvictChunkFromNode](t, evicts[0])
+	assert.Equal(t, "c1", ev.ChunkID)
+	assert.Equal(t, "d", ev.NodeID)
+	assert.ElementsMatch(t, []string{"a", "b", "c"}, h.replicas("c1"))
+}
+
+func TestDrain_EvictsAtOnceWhenAlreadyAtRF(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b", "c", "d")
+	h.drainNode("d")
+
+	h.rs.TriggerRepair("d")
+
+	assert.Empty(t, h.prop.ofType(fsm.CmdCreateRepairJob))
+	require.Len(t, h.prop.ofType(fsm.CmdEvictChunkFromNode), 1)
+	assert.Equal(t, []string{"a", "b", "c"}, h.replicas("c1"))
+}
+
+func TestDrain_PrefersStayingSource(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "d")
+	// a is busier, so the source strategy alone would pick d.
+	h.apply(fsm.CmdUpdateNodeSpace, fsm.CommandUpdateNodeSpace{NodeID: "a", FreeSpace: 1000, ChunkCount: 10, UpdatedAt: t0})
+	h.drainNode("d")
+
+	h.rs.TriggerRepair("d")
+
+	active := h.fsm.ActiveRepairJobs("c1")
+	require.Len(t, active, 2)
+	for _, j := range active {
+		assert.Equal(t, "a", j.SourceNodeID, "copy from a node that stays, not the leaving one")
+	}
+}
+
+func TestTick_KeepsInFlightJobFromDrainingSource(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "d")
+	h.createJob("j1", "c1", "d", "b")
+	h.rs.DispatchForNode("d")
+	h.drainNode("d")
+
+	h.rs.Tick()
+
+	assert.Equal(t, fsm.RepairStatusInProgress, h.job("j1").Status, "a draining source is still valid")
+}
+
+func TestRequestNodeRepair_DoesNotWaitForPlanning(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b", "d")
+	h.rs.Tick() // the initial rescan finds nothing; the next is not due for 60s
+	h.drainNode("d")
+
+	h.rs.planMu.Lock() // simulate a long tick in progress
+	done := make(chan struct{})
+	go func() {
+		h.rs.RequestNodeRepair("d")
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("RequestNodeRepair waited for planMu")
+	}
+	h.rs.planMu.Unlock()
+	assert.Empty(t, h.prop.ofType(fsm.CmdCreateRepairJob))
+
+	h.clock.Set(t0.Add(time.Second))
+	h.rs.Tick()
+
+	assert.Equal(t, []string{"c"}, h.activeTargets("c1"))
+	assert.Empty(t, h.prop.ofType(fsm.CmdEvictChunkFromNode))
 }
 
 // ---------------------------------------------------------------------------

@@ -231,6 +231,9 @@ type CommandUpdateRepairJob struct {
 	DispatchedAt  time.Time    `json:"dispatched_at"`
 	UpdatedAt     time.Time    `json:"updated_at"`
 	Error         string       `json:"error"` // empty on success
+	// KeepAttempts makes a move to failed not count as an attempt: the job
+	// was delayed (e.g. it waited too long for dispatch), not failed.
+	KeepAttempts bool `json:"keep_attempts"`
 }
 
 // CommandPruneRepairJobs deletes done and abandoned repair jobs whose
