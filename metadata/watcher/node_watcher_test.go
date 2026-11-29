@@ -28,6 +28,12 @@ func (m *mockProposer) IsLeader() bool {
 	return m.leader
 }
 
+func (m *mockProposer) setLeader(v bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.leader = v
+}
+
 func (m *mockProposer) Propose(cmd fsm.MetadataCommand) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -188,6 +194,29 @@ func TestSweep_NoDeathDuringLeadershipGrace(t *testing.T) {
 	proposed := h.proposer.getProposed()
 	assert.ElementsMatch(t, []string{"a", "b", "c"}, proposedFor(t, proposed, fsm.CmdMarkNodeSuspect))
 	assert.Empty(t, proposedFor(t, proposed, fsm.CmdMarkNodeDead), "no node may die inside the grace period")
+	assert.Empty(t, h.repair.getTriggered())
+}
+
+// A sweep tick can land after this node regains leadership but before the
+// async LeaderCh consumer calls OnLeadershipGained. Sweep must detect the
+// false->true transition itself and reset the grace period.
+func TestSweep_ResetsGraceOnLeadershipTransition(t *testing.T) {
+	h := newHarness(t, true)
+	seedAliveNode(t, h.fsm, "a", h.clock.Now())
+	h.nw.OnLeadershipGained()
+	h.nw.Observe("a") // t0, while leader
+	h.nw.Sweep()
+	require.Empty(t, h.proposer.getProposed())
+
+	h.proposer.setLeader(false)
+	h.nw.Sweep() // sees follower state
+
+	h.clock.Advance(40 * time.Second)
+	h.proposer.setLeader(true)
+	// OnLeadershipGained deliberately NOT called: LeaderCh consumer is late.
+	h.nw.Sweep()
+
+	assert.Empty(t, h.proposer.getProposed(), "stale lastSeen must not be used after regaining leadership")
 	assert.Empty(t, h.repair.getTriggered())
 }
 

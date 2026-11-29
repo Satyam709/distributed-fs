@@ -536,7 +536,11 @@ func (mfsm *MetadataFSM) handleCmdMarkNodeAlive(req CommandMarkNodeAlive) error 
 	if err != nil {
 		return errors.Join(errors.New("cmdMarkNodeAlive failed: "), err)
 	}
-	node.Status = NodeStatusAlive
+	// Only suspect and dead nodes are revived; draining must stay draining
+	// and alive is already alive.
+	if node.Status == NodeStatusSuspect || node.Status == NodeStatusDead {
+		node.Status = NodeStatusAlive
+	}
 	if node.UpdatedAt.Before(req.UpdatedAt) {
 		node.UpdatedAt = req.UpdatedAt
 	}

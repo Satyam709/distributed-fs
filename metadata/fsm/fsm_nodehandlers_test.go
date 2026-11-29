@@ -254,6 +254,35 @@ func TestHandleCmdMarkNodeAlive(t *testing.T) {
 	}
 }
 
+func TestFSM_MarkNodeAlive_OnlyFromSuspectOrDead(t *testing.T) {
+	baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	later := baseTime.Add(time.Minute)
+
+	cases := []struct {
+		from NodeStatus
+		want NodeStatus
+	}{
+		{NodeStatusSuspect, NodeStatusAlive},
+		{NodeStatusDead, NodeStatusAlive},
+		{NodeStatusDraining, NodeStatusDraining},
+		{NodeStatusAlive, NodeStatusAlive},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.from), func(t *testing.T) {
+			m := newTestFSM(t)
+			seedNode(t, m, "n", "addr:1")
+			m.nodeRegistry["n"].Status = tc.from
+			m.nodeRegistry["n"].UpdatedAt = baseTime
+
+			require.NoError(t, m.handleCmdMarkNodeAlive(CommandMarkNodeAlive{NodeID: "n", UpdatedAt: later}))
+
+			n, err := m.GetNode("n")
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, n.Status)
+		})
+	}
+}
+
 func TestHandleCmdUpdateNodeSpace(t *testing.T) {
 	baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 

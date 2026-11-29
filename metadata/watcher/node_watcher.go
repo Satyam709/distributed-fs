@@ -67,6 +67,7 @@ type NodeWatcher struct {
 	mu          sync.Mutex
 	lastSeen    map[string]time.Time // leader-local heartbeat times
 	leaderSince time.Time            // fallback "seen" time for unobserved nodes
+	wasLeader   bool                 // leadership state seen by the previous sweep
 
 	// stopCh is closed by Stop() to signal the sweep goroutine to exit.
 	stopCh chan struct{}
@@ -148,6 +149,7 @@ func (nw *NodeWatcher) OnLeadershipGained() {
 	nw.mu.Lock()
 	nw.leaderSince = now
 	nw.lastSeen = make(map[string]time.Time)
+	nw.wasLeader = true
 	nw.mu.Unlock()
 }
 
@@ -166,8 +168,21 @@ func (nw *NodeWatcher) seenAt(nodeID string) time.Time {
 // only performs work when this node is the Raft leader.
 func (nw *NodeWatcher) Sweep() {
 	if !nw.proposer.IsLeader() {
+		nw.mu.Lock()
+		nw.wasLeader = false
+		nw.mu.Unlock()
 		nw.logger.Debug("NodeWatcher: sweep skipped: not leader")
 		return
+	}
+
+	// A sweep tick may land before the asynchronous LeaderCh consumer calls
+	// OnLeadershipGained. Detect the false->true transition here so stale
+	// heartbeat history is never used.
+	nw.mu.Lock()
+	gained := !nw.wasLeader
+	nw.mu.Unlock()
+	if gained {
+		nw.OnLeadershipGained()
 	}
 
 	now := nw.cfg.Now()
