@@ -75,24 +75,6 @@ func (g *GRPCClient) CreateFile(ctx context.Context, fileID, fileName string, fi
 	return resp.GetFileId(), placements, nil
 }
 
-// CommitChunk confirms that a chunk was successfully stored on the given
-// nodes with the given checksum.
-func (g *GRPCClient) CommitChunk(ctx context.Context, chunkID, fileID string, confirmedNodes []string, checksum []byte) error {
-	ctx, cancel := context.WithTimeout(ctx, g.rpcTimeout)
-	defer cancel()
-
-	_, err := g.metaClient.CommitChunk(ctx, &pb_meta.CommitChunkRequest{
-		ChunkId:        chunkID,
-		FileId:         fileID,
-		ConfirmedNodes: confirmedNodes,
-		Checksum:       checksum,
-	})
-	if err != nil {
-		return fmt.Errorf("metadataclient: CommitChunk RPC failed: %w", err)
-	}
-	return nil
-}
-
 // GetFile returns file metadata and all chunk records with current replica
 // locations for the given file ID.
 func (g *GRPCClient) GetFile(ctx context.Context, fileID string) (*FileInfo, []ChunkInfo, error) {
@@ -124,10 +106,12 @@ func (g *GRPCClient) GetFileByName(ctx context.Context, fileName string) (*FileI
 
 // ListFiles returns all complete files whose names start with the given
 // prefix, sorted by name. It follows next_page_token until the server
-// reports the last page.
+// reports the last page, and fails if the server repeats a token (which
+// would otherwise page forever).
 func (g *GRPCClient) ListFiles(ctx context.Context, prefix string) ([]FileInfo, error) {
 	var files []FileInfo
 	token := ""
+	seen := map[string]bool{}
 	for {
 		resp, err := g.listFilesPage(ctx, prefix, token)
 		if err != nil {
@@ -140,6 +124,10 @@ func (g *GRPCClient) ListFiles(ctx context.Context, prefix string) ([]FileInfo, 
 		if token == "" {
 			return files, nil
 		}
+		if seen[token] {
+			return nil, fmt.Errorf("metadataclient: ListFiles: server repeated page token %q", token)
+		}
+		seen[token] = true
 	}
 }
 

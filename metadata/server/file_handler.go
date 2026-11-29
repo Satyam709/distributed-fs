@@ -2,11 +2,11 @@ package server
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/google/uuid"
 	pb "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
+	"github.com/satyam709/distributed-fs/internal/chunking"
 	"github.com/satyam709/distributed-fs/metadata/fsm"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -41,17 +41,12 @@ func (h *MetadataServiceHandler) CreateFile(ctx context.Context, req *pb.CreateF
 		return nil, status.Errorf(codes.InvalidArgument, "chunk_size %d exceeds maximum %d (64 MB)", req.ChunkSize, maxChunkSize)
 	}
 
-	// The chunk list must match the declared size: ceil(size/chunk_size)
-	// chunks, and exactly one chunk for an empty file. The FSM enforces the
-	// same rule; checking here gives the client a precise error and avoids
-	// wasted placement work.
+	// The chunk list must match the declared size. The FSM enforces the same
+	// rule; checking here first avoids placement work and a doomed log entry.
 	if req.FileSize < 0 {
 		return nil, status.Errorf(codes.InvalidArgument, "file_size must not be negative, got %d", req.FileSize)
 	}
-	wantChunks := (req.FileSize + req.ChunkSize - 1) / req.ChunkSize
-	if wantChunks == 0 {
-		wantChunks = 1
-	}
+	wantChunks := chunking.ExpectedChunkCount(req.FileSize, req.ChunkSize)
 	if int64(len(req.ChunkIds)) != wantChunks {
 		return nil, status.Errorf(codes.InvalidArgument,
 			"file_size %d with chunk_size %d needs %d chunk ids, got %d",
@@ -106,10 +101,7 @@ func (h *MetadataServiceHandler) CreateFile(ctx context.Context, req *pb.CreateF
 	}
 
 	if err := fsm.Propose(h.deps.Raft, cmd); err != nil {
-		if errors.Is(err, fsm.ErrNameExists) {
-			return nil, status.Errorf(codes.AlreadyExists, "file name already exists: %q", req.FileName)
-		}
-		return nil, status.Errorf(codes.Internal, "error proposing command: %v", err)
+		return nil, proposeError("create file", err)
 	}
 
 	// TODO: should there be a dedicated handler to give the placement options for a chunk
@@ -222,7 +214,7 @@ func (h *MetadataServiceHandler) DeleteFile(ctx context.Context, req *pb.DeleteF
 	}
 
 	if err := fsm.Propose(h.deps.Raft, cmd); err != nil {
-		return nil, status.Errorf(codes.Internal, "error proposing delete command: %v", err)
+		return nil, proposeError("delete file", err)
 	}
 	return &pb.DeleteFileResponse{Success: true}, nil
 }
@@ -264,7 +256,7 @@ func (h *MetadataServiceHandler) CommitFile(ctx context.Context, req *pb.CommitF
 		return nil, status.Errorf(codes.Internal, "error creating commit command: %v", err)
 	}
 	if err := fsm.Propose(h.deps.Raft, cmd); err != nil {
-		return nil, status.Errorf(codes.Internal, "error proposing commit command: %v", err)
+		return nil, proposeError("commit file", err)
 	}
 	return &pb.CommitFileResponse{Success: true}, nil
 

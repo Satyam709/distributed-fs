@@ -273,7 +273,7 @@ func TestCommitChunk_RejectsDifferentChecksum(t *testing.T) {
 	err := m.handleCmdCommitChunk(CommandCommitChunk{
 		ChunkID: "chunk-1", FileID: "f1", NodeIDs: []string{"c"}, Checksum: []byte{2},
 	})
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrChecksumConflict)
 
 	c, _ := m.GetChunk("chunk-1")
 	assert.Equal(t, []string{"a", "b"}, c.Replicas)
@@ -311,7 +311,7 @@ func TestCommitChunk_RejectsWrongFile(t *testing.T) {
 	err := m.handleCmdCommitChunk(CommandCommitChunk{
 		ChunkID: "chunk-1", FileID: "other-file", NodeIDs: []string{"a"}, Checksum: []byte{1},
 	})
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrChunkFileMismatch)
 
 	c, _ := m.GetChunk("chunk-1")
 	assert.Equal(t, ChunkStatusAllocated, c.Status)

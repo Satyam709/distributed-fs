@@ -323,7 +323,7 @@ func TestCreateFile_NameReusableAfterDelete(t *testing.T) {
 func TestCreateFile_RejectsDuplicateChunkIDsInRequest(t *testing.T) {
 	m := newTestFSM(t)
 	err := m.handleCmdCreateFile(createReq("f1", "x", "x", "x"))
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrDuplicateChunkID)
 	_, err = m.GetFile("f1")
 	assert.ErrorIs(t, err, ErrFileNotFound)
 }
@@ -333,7 +333,7 @@ func TestCreateFile_RejectsChunkCountMismatch(t *testing.T) {
 	req := createReq("f1", "n", "c1", "c2")
 	req.FileSize = 10
 	req.ChunkSize = 4 // needs ceil(10/4) = 3 chunks
-	require.Error(t, m.handleCmdCreateFile(req))
+	require.ErrorIs(t, m.handleCmdCreateFile(req), ErrChunkCountMismatch)
 
 	req.ChunkIDs = []string{"c1", "c2", "c3"}
 	require.NoError(t, m.handleCmdCreateFile(req))
@@ -347,16 +347,16 @@ func TestCreateFile_RejectsChunkCountMismatch(t *testing.T) {
 	req = createReq("f3", "empty")
 	req.FileSize = 0
 	req.ChunkIDs = nil
-	require.Error(t, m.handleCmdCreateFile(req))
+	require.ErrorIs(t, m.handleCmdCreateFile(req), ErrChunkCountMismatch)
 	req.ChunkIDs = []string{"e1", "e2"}
-	require.Error(t, m.handleCmdCreateFile(req))
+	require.ErrorIs(t, m.handleCmdCreateFile(req), ErrChunkCountMismatch)
 	req.ChunkIDs = []string{"e1"}
 	require.NoError(t, m.handleCmdCreateFile(req))
 
 	// chunk size must be positive
 	req = createReq("f4", "nocs", "z1")
 	req.ChunkSize = 0
-	require.Error(t, m.handleCmdCreateFile(req))
+	require.ErrorIs(t, m.handleCmdCreateFile(req), ErrInvalidChunkSize)
 }
 
 func TestCommitFile_RejectsNonCreating(t *testing.T) {
@@ -366,7 +366,7 @@ func TestCommitFile_RejectsNonCreating(t *testing.T) {
 	require.NoError(t, m.handleCmdDeleteFile(CommandDeleteFile{FileID: "f1"}))
 
 	err := m.handleCmdCommitFile(CommandCommitFile{FileID: "f1", FileSize: 100})
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrFileNotCreating)
 	f, _ := m.GetFile("f1")
 	assert.Equal(t, FileStatusDeleted, f.Status)
 }
@@ -380,7 +380,7 @@ func TestCommitFile_IdempotentWhenAlreadyComplete(t *testing.T) {
 	require.NoError(t, m.handleCmdCommitFile(req))
 
 	req.Checksum = []byte{8}
-	require.Error(t, m.handleCmdCommitFile(req))
+	require.ErrorIs(t, m.handleCmdCommitFile(req), ErrFileNotCreating)
 }
 
 func TestFileTimestamps_SetOnCommitAndDelete(t *testing.T) {

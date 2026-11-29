@@ -28,8 +28,6 @@ type MockClient struct {
 
 	// If set, CreateFile returns this error
 	CreateFileErr error
-	// If set, CommitChunk returns this error
-	CommitChunkErr error
 	// If set, GetFile returns this error
 	GetFileErr error
 	// If set, ListFiles returns this error
@@ -43,11 +41,10 @@ type MockClient struct {
 	CommitFileErr error
 
 	// --- Call tracking ---
-	CreateFileCalls  []createFileCall
-	CommitChunkCalls []commitChunkCall
-	GetFileCalls     []string
-	DeleteFileCalls  []string
-	CommitFileCalls  []commitFileCall
+	CreateFileCalls []createFileCall
+	GetFileCalls    []string
+	DeleteFileCalls []string
+	CommitFileCalls []commitFileCall
 }
 
 type createFileCall struct {
@@ -55,13 +52,6 @@ type createFileCall struct {
 	FileSize  int64
 	ChunkSize int64
 	ChunkIDs  []string
-}
-
-type commitChunkCall struct {
-	ChunkID        string
-	FileID         string
-	ConfirmedNodes []string
-	Checksum       []byte
 }
 
 type commitFileCall struct {
@@ -118,20 +108,6 @@ func (m *MockClient) CreateFile(_ context.Context, fileID, fileName string, file
 	}
 
 	return fileID, placements, nil
-}
-
-func (m *MockClient) CommitChunk(_ context.Context, chunkID, fileID string, confirmedNodes []string, checksum []byte) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	m.CommitChunkCalls = append(m.CommitChunkCalls, commitChunkCall{
-		ChunkID: chunkID, FileID: fileID, ConfirmedNodes: confirmedNodes, Checksum: checksum,
-	})
-
-	if m.CommitChunkErr != nil {
-		return m.CommitChunkErr
-	}
-	return nil
 }
 
 func (m *MockClient) GetFile(_ context.Context, fileID string) (*FileInfo, []ChunkInfo, error) {

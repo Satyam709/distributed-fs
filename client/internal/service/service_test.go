@@ -120,11 +120,6 @@ func TestUpload_HappyPath(t *testing.T) {
 		t.Errorf("CreateFile chunkIDs: got %d, want 3", len(mockMeta.CreateFileCalls[0].ChunkIDs))
 	}
 
-	// Verify CommitChunk was NOT called (storage handler commits internally)
-	if len(mockMeta.CommitChunkCalls) != 0 {
-		t.Errorf("CommitChunk called %d times, want 0 (handled by storage server)", len(mockMeta.CommitChunkCalls))
-	}
-
 	// Verify CommitFile was called once
 	if len(mockMeta.CommitFileCalls) != 1 {
 		t.Errorf("CommitFile called %d times, want 1", len(mockMeta.CommitFileCalls))
@@ -767,8 +762,8 @@ func TestUploadThenDownload_EndToEnd(t *testing.T) {
 		t.Fatalf("Upload failed: %v", err)
 	}
 
-	// Now set up metadata for download by populating chunks from the upload's
-	// CommitChunk calls and storage mock data
+	// Now set up metadata for download by populating chunks from the
+	// storage mock's PutChunk calls
 	fileID := ""
 	for fid, fi := range mockMeta.Files {
 		if fi.FileName == "e2e.bin" {

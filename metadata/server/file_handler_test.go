@@ -267,3 +267,57 @@ func TestVerifyLeader_FailureMatchesLeaderRedirect(t *testing.T) {
 	assert.Equal(t, status.Code(h.leaderRedirect(context.Background())), status.Code(err),
 		"must be the same error as leaderRedirect")
 }
+
+func TestCreateFile_DuplicateChunkIDsIsInvalidArgument(t *testing.T) {
+	h := newSingleNodeHandler(t)
+	registerNode(t, h, "node-a", "10.0.0.1:4000")
+	const cs = 64 * 1024
+
+	_, err := h.CreateFile(context.Background(), &pb.CreateFileRequest{
+		FileId: "id-dup-ck", FileName: "dup-ck", FileSize: 2 * cs, ChunkSize: cs, ChunkIds: []string{"same", "same"},
+	})
+	assert.Equal(t, codes.InvalidArgument, status.Code(err))
+}
+
+func TestCommitChunk_RuleViolationCodes(t *testing.T) {
+	h := newSingleNodeHandler(t)
+	registerNode(t, h, "node-a", "10.0.0.1:4000")
+	ctx := context.Background()
+	_, err := h.CreateFile(ctx, &pb.CreateFileRequest{
+		FileId: "id-c", FileName: "c", FileSize: 10, ChunkSize: 64 * 1024, ChunkIds: []string{"ck-c"},
+	})
+	require.NoError(t, err)
+	commit := func(chunkID, fileID string, sum []byte) error {
+		_, err := h.CommitChunk(ctx, &pb.CommitChunkRequest{
+			ChunkId: chunkID, FileId: fileID, ConfirmedNodes: []string{"node-a"}, Checksum: sum, Size: 10,
+		})
+		return err
+	}
+
+	assert.Equal(t, codes.NotFound, status.Code(commit("ghost", "id-c", []byte{1})), "unknown chunk")
+	assert.Equal(t, codes.InvalidArgument, status.Code(commit("ck-c", "other-file", []byte{1})), "wrong file")
+	require.NoError(t, commit("ck-c", "id-c", []byte{1}))
+	require.NoError(t, commit("ck-c", "id-c", []byte{1}), "a same-checksum retry is idempotent")
+	assert.Equal(t, codes.AlreadyExists, status.Code(commit("ck-c", "id-c", []byte{2})), "checksum conflict")
+}
+
+func TestCommitFile_RuleViolationCodes(t *testing.T) {
+	h := newSingleNodeHandler(t)
+	registerNode(t, h, "node-a", "10.0.0.1:4000")
+	ctx := context.Background()
+	_, err := h.CreateFile(ctx, &pb.CreateFileRequest{
+		FileId: "id-f", FileName: "f", FileSize: 10, ChunkSize: 64 * 1024, ChunkIds: []string{"ck-f"},
+	})
+	require.NoError(t, err)
+	commit := func(size int64) error {
+		_, err := h.CommitFile(ctx, &pb.CommitFileRequest{FileId: "id-f", FileSize: size})
+		return err
+	}
+
+	assert.Equal(t, codes.Aborted, status.Code(commit(10)), "chunks not yet committed")
+	assert.Equal(t, codes.InvalidArgument, status.Code(commit(11)), "size mismatch")
+
+	_, err = h.DeleteFile(ctx, &pb.DeleteFileRequest{FileId: "id-f"})
+	require.NoError(t, err)
+	assert.Equal(t, codes.Aborted, status.Code(commit(10)), "file is deleted, not creating")
+}

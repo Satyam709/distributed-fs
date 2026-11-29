@@ -82,6 +82,11 @@ func (h *MetadataServiceHandler) leaderRedirect(ctx context.Context) error {
 // leadership cannot be confirmed it returns the same redirect error as
 // leaderRedirect so clients re-resolve the leader. Followers fail
 // VerifyLeader immediately, so no separate isLeader check is needed.
+//
+// The wait needs no ctx bound: a leader that cannot reach a quorum steps
+// down after LeaderLeaseTimeout, which answers every pending verification,
+// and MetadataApp.Shutdown drains gRPC before shutting raft down (a raft
+// that is already shut down may never answer).
 func (h *MetadataServiceHandler) verifyLeader(ctx context.Context) error {
 	if err := h.deps.Raft.VerifyLeader().Error(); err != nil {
 		return h.leaderRedirect(ctx)

@@ -5,6 +5,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/satyam709/distributed-fs/internal/checksum" // Use your internal helper
+	"github.com/satyam709/distributed-fs/internal/chunking"
 )
 
 type ChunkDescriptor struct {
@@ -23,9 +24,7 @@ func GenerateDescriptors(filePath string, chunkSize int64) ([]ChunkDescriptor, e
 
 	totalSize := fileInfo.Size()
 	fileID := uuid.New().String() // Section 2: UUID once per file
-	// ceil(totalSize/chunkSize) chunks; an empty file still has one
-	// zero-length chunk, as the metadata service requires.
-	numChunks := int(max((totalSize+chunkSize-1)/chunkSize, 1))
+	numChunks := int(chunking.ExpectedChunkCount(totalSize, chunkSize))
 
 	var descriptors []ChunkDescriptor
 	for i := 0; i < numChunks; i++ {

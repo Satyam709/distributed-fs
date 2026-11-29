@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/raft"
+	"github.com/satyam709/distributed-fs/internal/chunking"
 	"github.com/satyam709/distributed-fs/internal/logging"
 )
 
@@ -137,9 +138,38 @@ var (
 	ErrChunkNotFound        = errors.New("chunk does not exist")
 	ErrJobNotFound          = errors.New("job does not exist")
 	ErrMetadataNodeNotFound = errors.New("metadata node does not exist")
-	// ErrNameExists is returned by CmdCreateFile when a non-deleted file
-	// already owns the requested file name.
+)
+
+// Sentinel errors for commands rejected by a file or chunk rule. Handlers
+// wrap them with context; match them with errors.Is.
+var (
+	// ErrFileExists: CmdCreateFile reused an existing file ID.
+	ErrFileExists = errors.New("file id already exists")
+	// ErrNameExists: a non-deleted file already owns the requested name.
 	ErrNameExists = errors.New("name already exists")
+	// ErrChunkExists: CmdCreateFile reused a registered chunk ID.
+	ErrChunkExists = errors.New("chunk id already exists")
+	// ErrInvalidChunkSize: CmdCreateFile declared a zero chunk size.
+	ErrInvalidChunkSize = errors.New("chunk size must be positive")
+	// ErrChunkCountMismatch: the chunk list does not match the declared
+	// file size (see chunking.ExpectedChunkCount).
+	ErrChunkCountMismatch = errors.New("chunk count does not match file size")
+	// ErrDuplicateChunkID: one chunk ID appears twice in a CmdCreateFile.
+	ErrDuplicateChunkID = errors.New("duplicate chunk id in request")
+	// ErrFileSizeMismatch: CmdCommitFile's size differs from the declared one.
+	ErrFileSizeMismatch = errors.New("file size does not match declared size")
+	// ErrFileNotCreating: CmdCommitFile on a file that is not being created.
+	ErrFileNotCreating = errors.New("file is not in creating state")
+	// ErrChunksIncomplete: CmdCommitFile before every chunk is committed.
+	ErrChunksIncomplete = errors.New("not all chunks are committed")
+	// ErrChunkFileMismatch: CmdCommitChunk named a file that does not own
+	// the chunk.
+	ErrChunkFileMismatch = errors.New("chunk belongs to a different file")
+	// ErrChecksumConflict: the chunk is already committed with a different
+	// checksum.
+	ErrChecksumConflict = errors.New("chunk already committed with a different checksum")
+	// ErrChunkNotCommittable: the chunk's status (e.g. lost) forbids a commit.
+	ErrChunkNotCommittable = errors.New("chunk cannot be committed in its current state")
 )
 
 // NewEmptyMetadataFsm creates a MetadataFSM with empty registries.
@@ -614,7 +644,7 @@ func (mfsm *MetadataFSM) handleCmdCreateFile(req CommandCreateFile) error {
 
 	// Reject duplicate file IDs.
 	if _, err := mfsm.fileLocked(req.FileID); err == nil {
-		return errors.New("CmdCreateFile: fileID already exists in our systems, cannot override")
+		return fmt.Errorf("CmdCreateFile: %w: %q", ErrFileExists, req.FileID)
 	}
 
 	// File names are unique among non-deleted files.
@@ -622,18 +652,15 @@ func (mfsm *MetadataFSM) handleCmdCreateFile(req CommandCreateFile) error {
 		return fmt.Errorf("CmdCreateFile: %w: %q", ErrNameExists, req.FileName)
 	}
 
-	// The chunk list must match the declared geometry: ceil(size/chunkSize)
-	// chunks, and exactly one chunk for an empty file.
+	// The chunk list must match the declared geometry. Sizes originate from
+	// int64 proto fields, so the conversions below cannot overflow.
 	if req.ChunkSize == 0 {
-		return errors.New("CmdCreateFile: chunk size must be positive")
+		return fmt.Errorf("CmdCreateFile: %w", ErrInvalidChunkSize)
 	}
-	expected := (req.FileSize + req.ChunkSize - 1) / req.ChunkSize
-	if expected == 0 {
-		expected = 1
-	}
-	if uint64(len(req.ChunkIDs)) != expected {
-		return fmt.Errorf("CmdCreateFile: file size %d with chunk size %d needs %d chunks, got %d",
-			req.FileSize, req.ChunkSize, expected, len(req.ChunkIDs))
+	expected := chunking.ExpectedChunkCount(int64(req.FileSize), int64(req.ChunkSize))
+	if int64(len(req.ChunkIDs)) != expected {
+		return fmt.Errorf("CmdCreateFile: %w: file size %d with chunk size %d needs %d chunks, got %d",
+			ErrChunkCountMismatch, req.FileSize, req.ChunkSize, expected, len(req.ChunkIDs))
 	}
 
 	// Chunk IDs must be unique within the request and against the registry.
@@ -642,11 +669,11 @@ func (mfsm *MetadataFSM) handleCmdCreateFile(req CommandCreateFile) error {
 	seen := make(map[string]struct{}, len(req.ChunkIDs))
 	for _, cid := range req.ChunkIDs {
 		if _, dup := seen[cid]; dup {
-			return errors.New("CmdCreateFile: duplicate chunkID within request")
+			return fmt.Errorf("CmdCreateFile: %w: %q", ErrDuplicateChunkID, cid)
 		}
 		seen[cid] = struct{}{}
 		if _, ok := mfsm.chunkRegistry[cid]; ok {
-			return errors.New("CmdCreateFile: chunkID already exists in our systems, unsupported")
+			return fmt.Errorf("CmdCreateFile: %w: %q", ErrChunkExists, cid)
 		}
 	}
 
@@ -699,7 +726,7 @@ func (mfsm *MetadataFSM) handleCmdCommitFile(req CommandCommitFile) error {
 	}
 
 	if file.FileSize != req.FileSize {
-		return errors.New("cmdCommitFile: filesize mismatch")
+		return fmt.Errorf("cmdCommitFile: %w: declared %d, got %d", ErrFileSizeMismatch, file.FileSize, req.FileSize)
 	}
 
 	// A retried commit of an already-complete file is a no-op as long as it
@@ -708,7 +735,7 @@ func (mfsm *MetadataFSM) handleCmdCommitFile(req CommandCommitFile) error {
 		return nil
 	}
 	if file.Status != FileStatusCreating {
-		return fmt.Errorf("cmdCommitFile: file is %s, not creating", file.Status)
+		return fmt.Errorf("cmdCommitFile: %w: file is %s", ErrFileNotCreating, file.Status)
 	}
 
 	// Validate that every chunk has been fully replicated and committed.
@@ -721,7 +748,7 @@ func (mfsm *MetadataFSM) handleCmdCommitFile(req CommandCommitFile) error {
 		}
 
 		if ck.Status != ChunkStatusComplete {
-			err := errors.New("cmdCommitFile: chunk validation failed : chunk not commited")
+			err := fmt.Errorf("cmdCommitFile: %w: chunk %s is %s", ErrChunksIncomplete, cid, ck.Status)
 			mfsm.logger.Error("cmdCommitFile failed", err, "chunk_id", cid)
 			return err
 		}
@@ -776,7 +803,8 @@ func (mfsm *MetadataFSM) handleCmdCommitChunk(req CommandCommitChunk) error {
 		return errors.Join(errors.New("cmdCommitChunk: "), err)
 	}
 	if chunk.FileID != req.FileID {
-		return fmt.Errorf("cmdCommitChunk: chunk %s belongs to file %q, not %q", req.ChunkID, chunk.FileID, req.FileID)
+		return fmt.Errorf("cmdCommitChunk: %w: chunk %s belongs to file %q, not %q",
+			ErrChunkFileMismatch, req.ChunkID, chunk.FileID, req.FileID)
 	}
 
 	replicas := mfsm.normalizeReplicaNodeIDsLocked(req.NodeIDs)
@@ -791,7 +819,7 @@ func (mfsm *MetadataFSM) handleCmdCommitChunk(req CommandCommitChunk) error {
 		return nil
 	case ChunkStatusComplete:
 		if !bytes.Equal(chunk.Checksum, req.Checksum) {
-			return errors.New("cmdCommitChunk: chunk already committed with a different checksum")
+			return fmt.Errorf("cmdCommitChunk: %w: chunk %s", ErrChecksumConflict, req.ChunkID)
 		}
 		// Copy-on-write union, keeping existing order then first appearance.
 		merged := slices.Clone(chunk.Replicas)
@@ -803,7 +831,7 @@ func (mfsm *MetadataFSM) handleCmdCommitChunk(req CommandCommitChunk) error {
 		chunk.Replicas = merged
 		return nil
 	default:
-		return fmt.Errorf("cmdCommitChunk: chunk is %s, cannot commit", chunk.Status)
+		return fmt.Errorf("cmdCommitChunk: %w: chunk %s is %s", ErrChunkNotCommittable, req.ChunkID, chunk.Status)
 	}
 }
 

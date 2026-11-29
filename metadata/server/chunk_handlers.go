@@ -28,7 +28,7 @@ func (h *MetadataServiceHandler) CommitChunk(ctx context.Context, req *pb.Commit
 	}
 
 	if err := fsm.Propose(h.deps.Raft, cmd); err != nil {
-		return nil, status.Errorf(codes.Internal, "error proposing commit-chunk command: %v", err)
+		return nil, proposeError("commit chunk", err)
 	}
 
 	locations, err := h.deps.FSM.GetChunkLocations(req.ChunkId)
