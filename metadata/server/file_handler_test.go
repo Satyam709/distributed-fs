@@ -357,3 +357,18 @@ func TestCommitFile_RuleViolationCodes(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, codes.NotFound, status.Code(commit(10)), "deleted file")
 }
+
+func TestCommitChunk_DeletedFileIsNotFound(t *testing.T) {
+	h := newSingleNodeHandler(t)
+	registerNode(t, h, "node-a", "10.0.0.1:4000")
+	ctx := context.Background()
+	id := createCompleteFile(t, h, "gone")
+	_, err := h.DeleteFile(ctx, &pb.DeleteFileRequest{FileId: id})
+	require.NoError(t, err)
+
+	// A retried commit after the delete must not be Aborted (clients retry that).
+	_, err = h.CommitChunk(ctx, &pb.CommitChunkRequest{
+		ChunkId: "ck-gone", FileId: id, ConfirmedNodes: []string{"node-a"}, Checksum: []byte{1}, Size: 10,
+	})
+	assert.Equal(t, codes.NotFound, status.Code(err))
+}

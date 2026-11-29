@@ -981,6 +981,20 @@ func TestTick_ClosesActiveJobsOfDeletingChunk(t *testing.T) {
 	assert.Empty(t, h.prop.ofType(fsm.CmdCreateRepairJob))
 }
 
+func TestOnJobComplete_SuccessOnPurgedChunkClosesJob(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a")
+	h.createJob("j1", "c1", "a", "b")
+	h.setJob("j1", fsm.CommandUpdateRepairJob{Status: fsm.RepairStatusInProgress, DispatchedAt: t0, UpdatedAt: t0})
+	h.deleteFileOf("c1")
+	h.apply(fsm.CmdEvictChunkFromNode, fsm.CommandEvictChunkFromNode{ChunkID: "c1", NodeID: "a", EvictedAt: t0})
+	_, err := h.fsm.GetChunk("c1")
+	require.ErrorIs(t, err, fsm.ErrChunkNotFound, "precondition: the chunk is purged")
+
+	require.NoError(t, h.rs.OnJobComplete("j1", true, ""))
+	assert.Equal(t, fsm.RepairStatusDone, h.job("j1").Status)
+}
+
 func TestTick_ClosesFailedJobOfDeletedChunk(t *testing.T) {
 	h := newHarness(t)
 	h.completeChunk("c1", "a")

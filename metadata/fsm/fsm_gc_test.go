@@ -1,6 +1,8 @@
 package fsm
 
 import (
+	"bytes"
+	"io"
 	"testing"
 	"time"
 
@@ -158,20 +160,65 @@ func TestDeleteFile_AlreadyDeletedIsNotFound(t *testing.T) {
 	assert.ErrorIs(t, applyErr(t, m, CmdDeleteFile, CommandDeleteFile{FileID: "ghost"}), ErrFileNotFound)
 }
 
-func TestDeletingChunk_RejectsCommitAndLost(t *testing.T) {
+func TestDeletingChunk_CommitIsNotFoundAndRecordsLateCopy(t *testing.T) {
 	m := newTestFSM(t)
 	gcCompleteFile(t, m, "f1", []string{"c1"}, "a")
+	seedNode(t, m, "late", "late:4000")
 	applyOK(t, m, CmdDeleteFile, CommandDeleteFile{FileID: "f1", UpdatedAt: gcT0})
 
 	err := applyErr(t, m, CmdCommitChunk, CommandCommitChunk{
-		ChunkID: "c1", FileID: "f1", NodeIDs: []string{"a"}, Checksum: []byte("sum"), Size: 1,
+		ChunkID: "c1", FileID: "f1", NodeIDs: []string{"late"}, Checksum: []byte("other"), Size: 1,
 	})
-	assert.ErrorIs(t, err, ErrChunkNotCommittable)
+	assert.ErrorIs(t, err, ErrFileNotFound, "a commit to a deleted file is NotFound, never retried")
+	assert.NotErrorIs(t, err, ErrChunkNotCommittable)
+
+	assert.Equal(t, []string{"c1"}, m.DeletionsForNode("late", 10), "the late copy is deleted too")
+	ck, err := m.GetChunk("c1")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a", "late"}, ck.Replicas)
+	assert.Equal(t, ChunkStatusDeleting, ck.Status)
+	assert.Equal(t, []byte("sum"), ck.Checksum, "the late commit changes nothing else")
+}
+
+func TestDeletingChunk_IsNeverLost(t *testing.T) {
+	m := newTestFSM(t)
+	gcCompleteFile(t, m, "f1", []string{"c1"}, "a")
+	applyOK(t, m, CmdDeleteFile, CommandDeleteFile{FileID: "f1", UpdatedAt: gcT0})
 
 	applyOK(t, m, CmdMarkChunkLost, CommandMarkChunkLost{ChunkID: "c1"})
 	ck, err := m.GetChunk("c1")
 	require.NoError(t, err)
 	assert.Equal(t, ChunkStatusDeleting, ck.Status, "a deleting chunk is never marked lost")
+}
+
+func TestDeletedFile_PurgeSurvivesSnapshotRestore(t *testing.T) {
+	m := newTestFSM(t)
+	gcCompleteFile(t, m, "f1", []string{"c1", "c2"}, "a")
+	applyOK(t, m, CmdDeleteFile, CommandDeleteFile{FileID: "f1", UpdatedAt: gcT0})
+	evict(t, m, "c1", "a") // partly purged: c1 gone, c2 still deleting
+
+	data := snapshotAndPersist(t, m)
+	m2 := newTestFSM(t)
+	require.NoError(t, m2.Restore(io.NopCloser(bytes.NewReader(data))))
+
+	_, err := m2.GetChunk("c1")
+	assert.ErrorIs(t, err, ErrChunkNotFound)
+	assert.Equal(t, []string{"c2"}, m2.DeletionsForNode("a", 10))
+	_, err = m2.GetFileByName("f1.bin")
+	assert.ErrorIs(t, err, ErrFileNotFound, "a deleted file holds no name after restore")
+
+	evict(t, m2, "c2", "a")
+	_, err = m2.GetFile("f1")
+	assert.ErrorIs(t, err, ErrFileNotFound, "the restored file is purged with its last chunk")
+}
+
+func TestDeletionsForNode_NonPositiveLimitReturnsNone(t *testing.T) {
+	m := newTestFSM(t)
+	gcCompleteFile(t, m, "f1", []string{"c1"}, "a")
+	applyOK(t, m, CmdDeleteFile, CommandDeleteFile{FileID: "f1", UpdatedAt: gcT0})
+
+	assert.Empty(t, m.DeletionsForNode("a", 0))
+	assert.Empty(t, m.DeletionsForNode("a", -1))
 }
 
 func TestEvict_IdempotentWhenAbsent(t *testing.T) {

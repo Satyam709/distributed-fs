@@ -330,7 +330,7 @@ func (rs *RepairScheduler) DispatchForNode(nodeID string) []fsm.RepairJob {
 		if len(dispatched) == maxDispatchPerHeartbeat {
 			break
 		}
-		if rs.unwanted(job.ChunkID) {
+		if rs.chunkDeleted(job.ChunkID) {
 			continue
 		}
 		upd := fsm.CommandUpdateRepairJob{Status: fsm.RepairStatusInProgress, DispatchedAt: now}
@@ -352,7 +352,9 @@ func (rs *RepairScheduler) DispatchForNode(nodeID string) []fsm.RepairJob {
 // longer needs (see evictDrained), and then marks the job done; failure
 // marks it failed with a retry backoff. Reports that no longer match the
 // job's state (duplicates, or late reports for a job that has moved on)
-// are ignored. It returns fsm.ErrJobNotFound for an unknown job.
+// are ignored, and so is a success for a chunk already purged with its
+// deleted file (the job is closed). It returns fsm.ErrJobNotFound for an
+// unknown job.
 func (rs *RepairScheduler) OnJobComplete(jobID string, success bool, errMsg string) error {
 	job, err := rs.fsm.GetRepairJob(jobID)
 	if err != nil {
@@ -376,7 +378,14 @@ func (rs *RepairScheduler) OnJobComplete(jobID string, success bool, errMsg stri
 	// idempotent, and if closing fails the still-open job is resolved by a
 	// later tick: it times out and its retry finds no deficit left. The
 	// reverse order could lose the replica for good.
-	if err := rs.propose(fsm.CmdAddChunkReplica, fsm.CommandAddChunkReplica{ChunkID: job.ChunkID, NodeID: job.TargetNodeID}); err != nil {
+	err = rs.propose(fsm.CmdAddChunkReplica, fsm.CommandAddChunkReplica{ChunkID: job.ChunkID, NodeID: job.TargetNodeID})
+	if errors.Is(err, fsm.ErrChunkNotFound) {
+		// The chunk's file was deleted and the chunk already purged: the
+		// copy is no longer wanted, so the report is not an error.
+		rs.closeDeleted(job, now)
+		return nil
+	}
+	if err != nil {
 		return err
 	}
 	if st, ok := rs.loadRepairState(job.ChunkID); ok {
@@ -405,8 +414,8 @@ func (rs *RepairScheduler) reclaimStalled(ctx context.Context, now time.Time) {
 			if rs.stopping(ctx) {
 				return
 			}
-			if rs.unwanted(job.ChunkID) {
-				rs.closeUnneeded(job, now)
+			if rs.chunkDeleted(job.ChunkID) {
+				rs.closeDeleted(job, now)
 				continue
 			}
 			reason, delayed := rs.stallReason(job, now)

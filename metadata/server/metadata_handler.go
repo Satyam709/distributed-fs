@@ -36,7 +36,7 @@ type HandlerDeps struct {
 	Logger            *logging.CLogger
 	ReplicationFactor int
 	// DeleteBatchLimit caps the chunk deletions one heartbeat response
-	// carries; <= 0 means no cap.
+	// carries. Must be positive (config validation enforces it).
 	DeleteBatchLimit int
 }
 

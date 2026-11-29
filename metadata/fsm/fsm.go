@@ -839,6 +839,9 @@ func (mfsm *MetadataFSM) purgeDeletedFileLocked(fileID string) {
 // new replicas into the existing list. A different checksum is rejected and
 // leaves the chunk untouched. Replica entries that resolve to no registered
 // node are dropped.
+//
+// A commit to a deleting chunk returns ErrFileNotFound, but still unions
+// the committers into the replica list so their copies are deleted too.
 func (mfsm *MetadataFSM) handleCmdCommitChunk(req CommandCommitChunk) error {
 	mfsm.crMutex.Lock()
 	defer mfsm.crMutex.Unlock()
@@ -868,18 +871,29 @@ func (mfsm *MetadataFSM) handleCmdCommitChunk(req CommandCommitChunk) error {
 		if !bytes.Equal(chunk.Checksum, req.Checksum) {
 			return fmt.Errorf("cmdCommitChunk: %w: chunk %s has a different checksum", ErrCommitConflict, req.ChunkID)
 		}
-		// Copy-on-write union, keeping existing order then first appearance.
-		merged := slices.Clone(chunk.Replicas)
-		for _, id := range replicas {
-			if !slices.Contains(merged, id) {
-				merged = append(merged, id)
-			}
-		}
-		chunk.Replicas = merged
+		chunk.Replicas = unionReplicas(chunk.Replicas, replicas)
 		return nil
+	case ChunkStatusDeleting:
+		// A late commit (a retry, or a slow replica) after the file was
+		// deleted. Record the committers so they are told to delete their
+		// copies, then report the file as gone: retrying cannot help.
+		chunk.Replicas = unionReplicas(chunk.Replicas, replicas)
+		return fmt.Errorf("cmdCommitChunk: %w: chunk %s belongs to a deleted file", ErrFileNotFound, req.ChunkID)
 	default:
 		return fmt.Errorf("cmdCommitChunk: %w: chunk %s is %s", ErrChunkNotCommittable, req.ChunkID, chunk.Status)
 	}
+}
+
+// unionReplicas returns a new slice holding existing followed by the
+// entries of add it lacks, in first-appearance order (copy-on-write).
+func unionReplicas(existing, add []string) []string {
+	merged := slices.Clone(existing)
+	for _, id := range add {
+		if !slices.Contains(merged, id) {
+			merged = append(merged, id)
+		}
+	}
+	return merged
 }
 
 // normalizeReplicaNodeIDsLocked converts each entry in rawIDs to a registered
@@ -1337,16 +1351,16 @@ func (mfsm *MetadataFSM) ListChunkIDs(status ChunkStatus) []string {
 }
 
 // DeletionsForNode returns the sorted IDs of up to limit deleting chunks
-// that nodeID still holds: the replicas it should delete. limit <= 0 means
-// no limit.
+// that nodeID still holds: the replicas it should delete. A limit <= 0
+// returns none.
 func (mfsm *MetadataFSM) DeletionsForNode(nodeID string, limit int) []string {
+	if limit <= 0 {
+		return nil
+	}
 	ids := mfsm.filterChunkIDs(func(c *ChunkRecord) bool {
 		return c.Status == ChunkStatusDeleting && slices.Contains(c.Replicas, nodeID)
 	})
-	if limit > 0 && len(ids) > limit {
-		ids = ids[:limit]
-	}
-	return ids
+	return ids[:min(len(ids), limit)]
 }
 
 // filterChunkIDs returns the sorted IDs of the chunks matching keep.

@@ -41,9 +41,9 @@ func (rs *RepairScheduler) loadRepairState(chunkID string) (st repairState, ok b
 	return repairState{chunk: chunk, replicas: replicas}, true
 }
 
-// unwanted reports whether chunkID belongs to a deleted file: the chunk is
-// deleting or already purged. Its repair jobs have no deficit to cover.
-func (rs *RepairScheduler) unwanted(chunkID string) bool {
+// chunkDeleted reports whether chunkID belongs to a deleted file: the chunk
+// is deleting or already purged. Its repair jobs have no deficit to cover.
+func (rs *RepairScheduler) chunkDeleted(chunkID string) bool {
 	chunk, err := rs.fsm.GetChunk(chunkID) // the only error is ErrChunkNotFound
 	return err != nil || chunk.Status == fsm.ChunkStatusDeleting
 }
@@ -135,8 +135,8 @@ func (rs *RepairScheduler) isSource(chunkID, nodeID string) bool {
 func (rs *RepairScheduler) retry(job fsm.RepairJob, now time.Time) {
 	st, ok := rs.loadRepairState(job.ChunkID)
 	if !ok {
-		if rs.unwanted(job.ChunkID) {
-			rs.closeUnneeded(job, now)
+		if rs.chunkDeleted(job.ChunkID) {
+			rs.closeDeleted(job, now)
 		} else {
 			rs.abandon(job, now, "chunk is no longer repairable")
 		}
@@ -171,9 +171,9 @@ func (rs *RepairScheduler) retry(job fsm.RepairJob, now time.Time) {
 	}))
 }
 
-// closeUnneeded marks done a job whose chunk's file was deleted (see
-// unwanted).
-func (rs *RepairScheduler) closeUnneeded(job fsm.RepairJob, now time.Time) {
+// closeDeleted marks done a job whose chunk's file was deleted (see
+// chunkDeleted). A failure is only logged: a later tick closes the job.
+func (rs *RepairScheduler) closeDeleted(job fsm.RepairJob, now time.Time) {
 	rs.logger.Info("closing repair job: the chunk's file was deleted", "jobID", job.JobID, "chunkID", job.ChunkID)
 	rs.logTransitionErr(job, rs.transition(job, now, fsm.CommandUpdateRepairJob{Status: fsm.RepairStatusDone}))
 }
