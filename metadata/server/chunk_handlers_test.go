@@ -71,7 +71,7 @@ func TestNewMetadataServiceHandler_WithReconciler(t *testing.T) {
 
 	// Use a real RepairScheduler with a no-op proposer so the type matches.
 	rs := scheduler.NewRepairScheduler(nil, m, nil, nil, 3)
-	nw := watcher.NewNodeWatcher(m, nil, nil, 0, 0)
+	nw := watcher.NewNodeWatcher(m, nil, nil, watcher.WatcherConfig{})
 
 	deps := &HandlerDeps{
 		FSM:               m,

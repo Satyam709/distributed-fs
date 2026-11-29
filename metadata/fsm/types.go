@@ -71,15 +71,14 @@ type ChunkRecord struct {
 }
 
 // NodeEntry represents a storage node as known by the metadata service.
-// LastSeen is maintained in-memory only (updated by heartbeats) and is
-// NOT replicated through Raft.
+// Liveness timestamps are deliberately not stored here: they are
+// leader-local and live in the NodeWatcher.
 type NodeEntry struct {
 	NodeID       string     `json:"node_id"`
 	Address      string     `json:"address"`
 	Status       NodeStatus `json:"status"`
 	FreeSpace    uint64     `json:"free_space"`
 	ChunkCount   uint64     `json:"chunk_count"`
-	LastSeen     time.Time  `json:"-"` // in-memory only, not persisted via Raft
 	RegisteredAt time.Time  `json:"registered_at"`
 	UpdatedAt    time.Time  `json:"updated_at"`
 }

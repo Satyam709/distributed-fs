@@ -191,6 +191,13 @@ func (mfsm *MetadataFSM) Apply(rlog *raft.Log) interface{} {
 		}
 		return mfsm.handleCmdMarkNodeDead(req)
 
+	case CmdMarkNodeSuspect:
+		var req CommandMarkNodeSuspect
+		if err := json.Unmarshal(cmd.Payload, &req); err != nil {
+			return err
+		}
+		return mfsm.handleCmdMarkNodeSuspect(req)
+
 	case CmdMarkNodeAlive:
 		var req CommandMarkNodeAlive
 		if err := json.Unmarshal(cmd.Payload, &req); err != nil {
@@ -458,7 +465,6 @@ func (mfsm *MetadataFSM) handleCmdRegisterNode(req CommandRegisterNode) error {
 		FreeSpace:    req.FreeSpace,
 		RegisteredAt: req.CreatedAt,
 		UpdatedAt:    req.CreatedAt,
-		LastSeen:     req.CreatedAt, // prevent watcher from marking as dead before first heartbeat
 		Status:       NodeStatusAlive,
 		ChunkCount:   req.ChunkCount,
 	}
@@ -495,6 +501,26 @@ func (mfsm *MetadataFSM) handleCmdMarkNodeDead(req CommandMarkNodeDead) error {
 		return errors.Join(errors.New("cmdMarkNodeDead failed: "), err)
 	}
 	node.Status = NodeStatusDead
+	if node.UpdatedAt.Before(req.UpdatedAt) {
+		node.UpdatedAt = req.UpdatedAt
+	}
+	return nil
+}
+
+// handleCmdMarkNodeSuspect transitions an alive node to "suspect". Nodes
+// that are dead, draining or already suspect are left unchanged, so a late
+// suspect proposal can never resurrect or downgrade a node.
+func (mfsm *MetadataFSM) handleCmdMarkNodeSuspect(req CommandMarkNodeSuspect) error {
+	mfsm.nrMutex.Lock()
+	defer mfsm.nrMutex.Unlock()
+	node, err := mfsm.nodeLocked(req.NodeID)
+	if err != nil {
+		return errors.Join(errors.New("cmdMarkNodeSuspect failed: "), err)
+	}
+	if node.Status != NodeStatusAlive {
+		return nil
+	}
+	node.Status = NodeStatusSuspect
 	if node.UpdatedAt.Before(req.UpdatedAt) {
 		node.UpdatedAt = req.UpdatedAt
 	}
@@ -1123,23 +1149,8 @@ func (mfsm *MetadataFSM) HasActiveRepairForChunkTarget(chunkID, targetNodeID str
 	return false
 }
 
-// UpdateLastSeen directly updates a node's LastSeen timestamp in memory.
-// This is called by the gRPC heartbeat handler and is NOT a Raft operation —
-// heartbeats are too frequent for the Raft log. Only the death decision
-// (CmdMarkNodeDead) is committed through Raft.
-func (mfsm *MetadataFSM) UpdateLastSeen(nodeID string, ts time.Time) error {
-	mfsm.nrMutex.Lock()
-	defer mfsm.nrMutex.Unlock()
-	node, err := mfsm.nodeLocked(nodeID)
-	if err != nil {
-		return err
-	}
-	node.LastSeen = ts // live entry, not a clone
-	return nil
-}
-
 // GetAllNodes returns a value-copy of every NodeEntry in the registry,
-// regardless of status. Used by NodeWatcher.sweep() to iterate all nodes
+// regardless of status. Used by NodeWatcher.Sweep() to iterate all nodes
 // without holding the lock for the entire sweep duration.
 func (mfsm *MetadataFSM) GetAllNodes() []NodeEntry {
 	mfsm.nrMutex.RLock()

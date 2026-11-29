@@ -35,6 +35,9 @@ func (h *MetadataServiceHandler) RegisterNode(ctx context.Context, req *pb.Regis
 		return nil, status.Errorf(codes.Internal, "error proposing register command: %v", err)
 	}
 
+	// Registration counts as a heartbeat for liveness purposes.
+	h.deps.Watcher.Observe(req.NodeId)
+
 	// Schedule reconciliation after the configured delay. If the node
 	// re-registers before the delay expires the old timer is cancelled.
 	h.deps.Reconciler.Schedule(req.NodeId, req.ChunkIds)
@@ -75,7 +78,7 @@ func (h *MetadataServiceHandler) Heartbeat(ctx context.Context, req *pb.Heartbea
 		return nil, h.leaderRedirect(ctx)
 	}
 	// -1 see if the node even exists if not signal it to register first
-	_, err := h.deps.FSM.GetNode(req.NodeId)
+	node, err := h.deps.FSM.GetNode(req.NodeId)
 	if err != nil {
 		if err == fsm.ErrNodeNotFound {
 			return nil, status.Error(codes.NotFound, "node not registered")
@@ -87,9 +90,11 @@ func (h *MetadataServiceHandler) Heartbeat(ctx context.Context, req *pb.Heartbea
 	h.heartbeatsCount[req.NodeId]++
 	count := h.heartbeatsCount[req.NodeId]
 	h.mu.Unlock()
-	// 1. NodeWatcher.UpdateLastSeen(nodeID, now) — in memory, not Raft
-	if err := h.deps.Watcher.UpdateLastSeen(req.NodeId, time.Now()); err != nil {
-		h.deps.Logger.Warn("failed to update node last seen", "nodeID", req.NodeId, "err", err.Error())
+	// 1. NodeWatcher.Observe(nodeID) — leader-local, in memory, not Raft
+	h.deps.Watcher.Observe(req.NodeId)
+	// 1b. A heartbeat from a suspect or dead node revives it.
+	if node.Status == fsm.NodeStatusSuspect || node.Status == fsm.NodeStatusDead {
+		h.reviveNode(req.NodeId)
 	}
 	// 2. Every 10th heartbeat: propose CmdUpdateNodeSpace
 	if count%10 == 0 {
@@ -104,6 +109,23 @@ func (h *MetadataServiceHandler) Heartbeat(ctx context.Context, req *pb.Heartbea
 	// 4. Return pending repair instructions
 	ins := buildRepairInstructions(h.deps.FSM, pjobs, h.deps.Logger)
 	return &pb.HeartbeatResponse{RepairJobs: ins}, nil
+}
+
+// reviveNode proposes CmdMarkNodeAlive for a node that heartbeated while the
+// FSM considered it suspect or dead. Failures are logged; the next heartbeat
+// will retry.
+func (h *MetadataServiceHandler) reviveNode(nodeID string) {
+	cmd, err := newCommand(fsm.CmdMarkNodeAlive, fsm.CommandMarkNodeAlive{
+		NodeID:    nodeID,
+		UpdatedAt: time.Now(),
+	})
+	if err != nil {
+		h.deps.Logger.Warn("failed to build mark-alive command", "nodeID", nodeID, "err", err.Error())
+		return
+	}
+	if err := fsm.Propose(h.deps.Raft, cmd); err != nil {
+		h.deps.Logger.Warn("failed to propose mark-alive", "nodeID", nodeID, "err", err.Error())
+	}
 }
 
 func buildRepairInstructions(m repairInstructionLookup, jobIDs []string, logger interface {

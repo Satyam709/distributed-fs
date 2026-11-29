@@ -82,17 +82,6 @@ func TestGetFileAndNode_ReturnClones(t *testing.T) {
 	assert.Equal(t, "a:1", n2.Address)
 }
 
-func TestUpdateLastSeen_MutatesLiveEntry(t *testing.T) {
-	m := newTestFSM(t)
-	seedCommittedChunk(t, m)
-
-	ts := time.Now().Add(time.Hour)
-	require.NoError(t, m.UpdateLastSeen("a", ts))
-	n, err := m.GetNode("a")
-	require.NoError(t, err)
-	assert.True(t, n.LastSeen.Equal(ts))
-}
-
 func TestSnapshot_IsolatedFromEvict(t *testing.T) {
 	m := newTestFSM(t)
 	seedCommittedChunk(t, m)
@@ -120,6 +109,7 @@ func TestCommandIDs_Stable(t *testing.T) {
 		CmdCommitChunk: 8, CmdEvictChunkFromNode: 9, CmdMarkChunkLost: 10,
 		CmdCreateRepairJob: 11, CmdUpdateRepairJob: 12, CmdAddChunkReplica: 13,
 		CmdRegisterMetadataNode: 14, CmdDeregisterMetadataNode: 15,
+		CmdMarkNodeSuspect: 16,
 	}
 	for c, v := range want {
 		assert.Equal(t, v, int(c))

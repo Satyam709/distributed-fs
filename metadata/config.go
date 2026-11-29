@@ -109,6 +109,13 @@ func (c *NodeConfig) Validate() error {
 	if c.RaftDir == "" {
 		return errors.New("config: RaftDir is required")
 	}
+	if c.SuspectTimeout <= 0 || c.DeadTimeout <= 0 || c.WatcherInterval <= 0 {
+		return errors.New("config: SuspectTimeout, DeadTimeout and WatcherInterval must be positive")
+	}
+	if !(c.WatcherInterval < c.SuspectTimeout && c.SuspectTimeout < c.DeadTimeout) {
+		return fmt.Errorf("config: require WatcherInterval (%s) < SuspectTimeout (%s) < DeadTimeout (%s)",
+			c.WatcherInterval, c.SuspectTimeout, c.DeadTimeout)
+	}
 	if err := os.MkdirAll(c.RaftDir, 0755); err != nil {
 		return fmt.Errorf("failed to create raft dir %s: %w", c.RaftDir, err)
 	}

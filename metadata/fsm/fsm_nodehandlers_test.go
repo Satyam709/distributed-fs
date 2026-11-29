@@ -306,3 +306,39 @@ func TestHandleCmdUpdateNodeSpace(t *testing.T) {
 		})
 	}
 }
+
+func TestFSM_MarkNodeSuspect_OnlyFromAlive(t *testing.T) {
+	baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	t.Run("alive becomes suspect", func(t *testing.T) {
+		m := newTestFSM(t)
+		seedNode(t, m, "n", "addr:1")
+		require.NoError(t, m.handleCmdMarkNodeSuspect(CommandMarkNodeSuspect{NodeID: "n", UpdatedAt: baseTime}))
+		n, _ := m.GetNode("n")
+		assert.Equal(t, NodeStatusSuspect, n.Status)
+	})
+
+	for _, st := range []NodeStatus{NodeStatusDead, NodeStatusDraining, NodeStatusSuspect} {
+		t.Run(string(st)+" is unchanged", func(t *testing.T) {
+			m := newTestFSM(t)
+			seedNode(t, m, "n", "addr:1")
+			m.nodeRegistry["n"].Status = st
+			require.NoError(t, m.handleCmdMarkNodeSuspect(CommandMarkNodeSuspect{NodeID: "n", UpdatedAt: baseTime}))
+			n, _ := m.GetNode("n")
+			assert.Equal(t, st, n.Status)
+		})
+	}
+
+	t.Run("unknown node errors", func(t *testing.T) {
+		m := newTestFSM(t)
+		require.Error(t, m.handleCmdMarkNodeSuspect(CommandMarkNodeSuspect{NodeID: "ghost"}))
+	})
+
+	t.Run("dispatch via Apply", func(t *testing.T) {
+		m := newTestFSM(t)
+		seedNode(t, m, "n", "addr:1")
+		require.Nil(t, m.Apply(makeRaftLog(t, CmdMarkNodeSuspect, CommandMarkNodeSuspect{NodeID: "n", UpdatedAt: baseTime})))
+		n, _ := m.GetNode("n")
+		assert.Equal(t, NodeStatusSuspect, n.Status)
+	})
+}

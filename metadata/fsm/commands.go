@@ -83,6 +83,10 @@ const (
 
 	// CmdDeregisterMetadataNode — removes a metadata node from the address registry.
 	CmdDeregisterMetadataNode MetadataCmdType = 15
+
+	// CmdMarkNodeSuspect — triggered by NodeWatcher when a node misses
+	// heartbeats for SuspectTimeout. Only transitions alive → suspect.
+	CmdMarkNodeSuspect MetadataCmdType = 16
 )
 
 // MetadataCommand is the generic envelope serialised into every Raft log
@@ -111,6 +115,14 @@ type CommandDeregisterNode struct {
 
 // CommandMarkNodeDead transitions a node to "dead" after heartbeat timeout.
 type CommandMarkNodeDead struct {
+	NodeID    string    `json:"node_id"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// CommandMarkNodeSuspect transitions an alive node to "suspect" after it
+// has missed heartbeats for SuspectTimeout. Nodes in any other state are
+// left untouched.
+type CommandMarkNodeSuspect struct {
 	NodeID    string    `json:"node_id"`
 	UpdatedAt time.Time `json:"updated_at"`
 }

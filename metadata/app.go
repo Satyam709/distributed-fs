@@ -158,8 +158,11 @@ func (a *MetadataApp) initWorkers() {
 		a.FSM,
 		proposer,
 		a.Scheduler,
-		a.Config.SuspectTimeout,
-		a.Config.WatcherInterval,
+		watcher.WatcherConfig{
+			SuspectTimeout: a.Config.SuspectTimeout,
+			DeadTimeout:    a.Config.DeadTimeout,
+			Interval:       a.Config.WatcherInterval,
+		},
 	)
 
 	if a.storageClient == nil {
@@ -214,6 +217,10 @@ func (a *MetadataApp) Run(ctx context.Context) error {
 
 	// Register metadata node in FSM AFTER gRPC server is bound, so we
 	// capture the correct bound gRPC address for redirect trailers.
+	// If we are already leader, start the liveness grace period first.
+	if raftutil.IsLeader(a.raft) {
+		a.watcher.OnLeadershipGained()
+	}
 	a.registerInFSM()
 
 	// Watch for leadership changes and re-register the raft→gRPC mapping
@@ -231,6 +238,9 @@ func (a *MetadataApp) Run(ctx context.Context) error {
 				}
 				if isLeader {
 					a.logger.Info("became leader, re-registering metadata node in FSM")
+					// Start the liveness grace period before anything else so
+					// no node is judged on stale (pre-leadership) heartbeats.
+					a.watcher.OnLeadershipGained()
 					a.registerInFSM()
 				}
 			}
