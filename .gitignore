@@ -19,3 +19,15 @@ scripts/docker-compose.yml
 
 # cluster data directories
 scripts/cluster-data/
+# tool / build artifacts (kept locally, not tracked)
+graphify-out/
+.commandcode/
+.venv-ppt/
+report/*.aux
+report/*.log
+report/*.toc
+report/*.out
+report/*.lof
+report/*.lot
+console/web/node_modules/
+console/web/dist/
