@@ -275,14 +275,47 @@ func TestSweep_AliveStraightToDeadWhenVeryStale(t *testing.T) {
 	assert.Equal(t, []string{"a"}, h.repair.getTriggered())
 }
 
-func TestSweep_IgnoresDeadAndDrainingNodes(t *testing.T) {
+func TestSweep_IgnoresDeadNodes(t *testing.T) {
 	h := newHarness(t, true)
 	seedDeadNode(t, h.fsm, "dead", h.clock.Now())
-	seedAliveNode(t, h.fsm, "drain", h.clock.Now())
-	applyCmd(t, h.fsm, fsm.CmdDeregisterNode, fsm.CommandDeregisterNode{NodeID: "drain", UpdatedAt: h.clock.Now()})
 
 	h.nw.OnLeadershipGained()
 	h.clock.Advance(time.Minute)
+	h.nw.Sweep()
+
+	assert.Empty(t, h.proposer.getProposed())
+	assert.Empty(t, h.repair.getTriggered())
+}
+
+func TestSweep_DrainingNodeBecomesDeadAfterDeadTimeout(t *testing.T) {
+	h := newHarness(t, true)
+	seedAliveNode(t, h.fsm, "drain", h.clock.Now())
+	applyCmd(t, h.fsm, fsm.CmdDeregisterNode, fsm.CommandDeregisterNode{NodeID: "drain", UpdatedAt: h.clock.Now()})
+	h.nw.OnLeadershipGained()
+
+	// Past the suspect timeout: a draining node is never made suspect.
+	h.clock.Advance(25 * time.Second)
+	h.nw.Sweep()
+	assert.Empty(t, h.proposer.getProposed())
+	assert.Empty(t, h.repair.getTriggered())
+
+	h.clock.Advance(10 * time.Second) // t0+35s
+	h.nw.Sweep()
+	proposed := h.proposer.getProposed()
+	assert.Equal(t, []string{"drain"}, proposedFor(t, proposed, fsm.CmdMarkNodeDead))
+	assert.Empty(t, proposedFor(t, proposed, fsm.CmdMarkNodeSuspect))
+	assert.Equal(t, []string{"drain"}, h.repair.getTriggered())
+}
+
+func TestSweep_HeartbeatingDrainingNodeStaysDraining(t *testing.T) {
+	h := newHarness(t, true)
+	seedAliveNode(t, h.fsm, "drain", h.clock.Now())
+	applyCmd(t, h.fsm, fsm.CmdDeregisterNode, fsm.CommandDeregisterNode{NodeID: "drain", UpdatedAt: h.clock.Now()})
+	h.nw.OnLeadershipGained()
+
+	h.clock.Advance(29 * time.Second)
+	h.nw.Observe("drain")
+	h.clock.Advance(29 * time.Second)
 	h.nw.Sweep()
 
 	assert.Empty(t, h.proposer.getProposed())

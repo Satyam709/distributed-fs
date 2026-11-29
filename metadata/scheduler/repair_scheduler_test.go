@@ -819,6 +819,50 @@ func TestTick_KeepsInFlightJobFromDrainingSource(t *testing.T) {
 	assert.Equal(t, fsm.RepairStatusInProgress, h.job("j1").Status, "a draining source is still valid")
 }
 
+func TestDrain_DepartedSoleSourceEventuallyLost(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "d")
+	h.drainNode("d")
+	h.rs.TriggerRepair("d")
+	var jobIDs []string
+	for _, c := range h.prop.ofType(fsm.CmdCreateRepairJob) {
+		jobIDs = append(jobIDs, decode[fsm.CommandCreateRepairJob](t, c).JobID)
+	}
+	require.Len(t, jobIDs, 3)
+
+	// d departs without dispatching its jobs; the watcher marks it dead.
+	h.killNode("d")
+	h.rs.TriggerRepair("d")
+	require.Empty(t, h.replicas("c1"), "a dead node is evicted at once")
+
+	settled := func() bool {
+		for _, id := range jobIDs {
+			if h.job(id).Status != fsm.RepairStatusLost {
+				return false
+			}
+		}
+		return true
+	}
+	now := t0
+	for range h.rs.cfg.MaxAttempts {
+		if settled() {
+			break
+		}
+		now = now.Add(h.rs.cfg.JobTimeout + time.Hour) // past any timeout and backoff
+		h.clock.Set(now)
+		h.rs.Tick()
+	}
+
+	ck, err := h.fsm.GetChunk("c1")
+	require.NoError(t, err)
+	assert.Equal(t, fsm.ChunkStatusLost, ck.Status)
+	for _, id := range jobIDs {
+		job := h.job(id)
+		assert.Equal(t, fsm.RepairStatusLost, job.Status)
+		assert.Equal(t, uint64(1), job.Attempts, "losing the source costs an attempt")
+	}
+}
+
 func TestRequestNodeRepair_DoesNotWaitForPlanning(t *testing.T) {
 	h := newHarness(t)
 	h.completeChunk("c1", "a", "b", "d")

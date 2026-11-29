@@ -186,6 +186,18 @@ func TestHandleCmdMarkNodeDead(t *testing.T) {
 				assert.Equal(t, baseTime.Add(5*time.Minute), n.UpdatedAt)
 			},
 		},
+		{
+			name: "marks draining node as dead",
+			setup: func(m *MetadataFSM) {
+				seedNode(t, m, "node-3", "addr:8000")
+				m.nodeRegistry["node-3"].Status = NodeStatusDraining
+			},
+			req: CommandMarkNodeDead{NodeID: "node-3", UpdatedAt: baseTime},
+			assertPost: func(t *testing.T, m *MetadataFSM) {
+				n, _ := m.GetNode("node-3")
+				assert.Equal(t, NodeStatusDead, n.Status)
+			},
+		},
 	}
 
 	for _, tc := range tests {

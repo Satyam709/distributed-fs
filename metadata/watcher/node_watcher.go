@@ -164,8 +164,10 @@ func (nw *NodeWatcher) seenAt(nodeID string) time.Time {
 }
 
 // Sweep inspects every node and advances alive -> suspect -> dead for nodes
-// that have been silent too long. Draining and dead nodes are skipped. It
-// only performs work when this node is the Raft leader.
+// that have been silent too long. A draining node that goes silent is
+// marked dead after DeadTimeout without passing through suspect: it has
+// left, so its replicas must stop counting as repair sources. Dead nodes
+// are skipped. It only performs work when this node is the Raft leader.
 func (nw *NodeWatcher) Sweep() {
 	if !nw.proposer.IsLeader() {
 		nw.mu.Lock()
@@ -187,7 +189,7 @@ func (nw *NodeWatcher) Sweep() {
 
 	now := nw.cfg.Now()
 	for _, node := range nw.fsm.GetAllNodes() {
-		if node.Status != fsm.NodeStatusAlive && node.Status != fsm.NodeStatusSuspect {
+		if node.Status == fsm.NodeStatusDead {
 			continue
 		}
 
