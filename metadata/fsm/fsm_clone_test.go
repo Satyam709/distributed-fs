@@ -109,7 +109,7 @@ func TestCommandIDs_Stable(t *testing.T) {
 		CmdCommitChunk: 8, CmdEvictChunkFromNode: 9, CmdMarkChunkLost: 10,
 		CmdCreateRepairJob: 11, CmdUpdateRepairJob: 12, CmdAddChunkReplica: 13,
 		CmdRegisterMetadataNode: 14, CmdDeregisterMetadataNode: 15,
-		CmdMarkNodeSuspect: 16, CmdPruneRepairJobs: 17,
+		CmdMarkNodeSuspect: 16, CmdPruneRepairJobs: 17, CmdMarkChunkRecovered: 18,
 	}
 	for c, v := range want {
 		assert.Equal(t, v, int(c))

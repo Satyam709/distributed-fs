@@ -95,6 +95,11 @@ const (
 	// CmdPruneRepairJobs — triggered by RepairScheduler housekeeping.
 	// Deletes done and abandoned repair jobs last updated before a cutoff.
 	CmdPruneRepairJobs MetadataCmdType = 17
+
+	// CmdMarkChunkRecovered — triggered by the reconciler when a node
+	// reports holding a lost chunk (after CmdAddChunkReplica records the
+	// copy). Moves a lost chunk that has a replica back to complete.
+	CmdMarkChunkRecovered MetadataCmdType = 18
 )
 
 // MetadataCommand is the generic envelope serialised into every Raft log
@@ -202,6 +207,12 @@ type CommandEvictChunkFromNode struct {
 // CommandMarkChunkLost marks a chunk as permanently lost when repair
 // is exhausted and no live replicas remain.
 type CommandMarkChunkLost struct {
+	ChunkID string `json:"chunk_id"`
+}
+
+// CommandMarkChunkRecovered moves a lost chunk back to complete once a
+// replica of it has been found again.
+type CommandMarkChunkRecovered struct {
 	ChunkID string `json:"chunk_id"`
 }
 

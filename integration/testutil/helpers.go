@@ -137,7 +137,6 @@ func StartTestCluster(t TB, numStorage int) *TestCluster {
 		SuspectTimeout:    3 * time.Second,
 		DeadTimeout:       6 * time.Second,
 		WatcherInterval:   1 * time.Second,
-		ReconcileDelay:    2 * time.Second,
 		HeartbeatTimeout:  500 * time.Millisecond,
 		ElectionTimeout:   500 * time.Millisecond,
 		SnapshotInterval:  30 * time.Second,
@@ -272,7 +271,6 @@ func StartMultiMetadataCluster(t TB, numNodes int) *MultiMetaCluster {
 			SuspectTimeout:    10 * time.Second,
 			DeadTimeout:       30 * time.Second,
 			WatcherInterval:   5 * time.Second,
-			ReconcileDelay:    10 * time.Second,
 			HeartbeatTimeout:  1 * time.Second,
 			ElectionTimeout:   3 * time.Second,
 			SnapshotInterval:  120 * time.Second,
@@ -533,7 +531,7 @@ func PutChunkData(t *testing.T, ctx context.Context, client pb_storage.StorageSe
 
 // BuildMetaConfig creates a metadata NodeConfig with the given parameters.
 func BuildMetaConfig(nodeID, raftAddr, raftDir string, bootstrap bool, replicationFactor int,
-	suspectTimeout, deadTimeout, watcherInterval, reconcileDelay time.Duration,
+	suspectTimeout, deadTimeout, watcherInterval time.Duration,
 ) metadata.NodeConfig {
 	return metadata.NodeConfig{
 		NodeID:            nodeID,
@@ -545,7 +543,6 @@ func BuildMetaConfig(nodeID, raftAddr, raftDir string, bootstrap bool, replicati
 		SuspectTimeout:    suspectTimeout,
 		DeadTimeout:       deadTimeout,
 		WatcherInterval:   watcherInterval,
-		ReconcileDelay:    reconcileDelay,
 		HeartbeatTimeout:  500 * time.Millisecond,
 		ElectionTimeout:   500 * time.Millisecond,
 		SnapshotInterval:  120 * time.Second,

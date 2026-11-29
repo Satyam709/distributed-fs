@@ -45,7 +45,6 @@ type MetadataApp struct {
 
 	sourcePlacement placement.PlacementStrategy
 	targetPlacement placement.PlacementStrategy
-	storageClient   reconcile.StorageClient
 }
 
 type AppOption func(*MetadataApp)
@@ -65,12 +64,6 @@ func WithSourcePlacement(strategy placement.PlacementStrategy) AppOption {
 func WithTargetPlacement(strategy placement.PlacementStrategy) AppOption {
 	return func(a *MetadataApp) {
 		a.targetPlacement = strategy
-	}
-}
-
-func WithStorageClient(client reconcile.StorageClient) AppOption {
-	return func(a *MetadataApp) {
-		a.storageClient = client
 	}
 }
 
@@ -182,21 +175,9 @@ func (a *MetadataApp) initWorkers() {
 		Interval:       a.Config.GCInterval,
 	})
 
-	if a.storageClient == nil {
-		a.storageClient = reconcile.NewThinStorageClient()
-	}
-	reconciler, err := reconcile.NewReconciler(
-		a.FSM,
-		proposer,
-		a.Scheduler,
-		a.storageClient,
-		a.Config.ReconcileDelay,
-		rf,
-	)
-	if err != nil {
-		a.logger.FatalError("initWorkers: ", err)
-	}
-	a.reconciler = reconciler
+	// The reconciler runs inside RPC handlers, so it queues repairs on the
+	// scheduler without waiting for a running tick.
+	a.reconciler = reconcile.NewReconciler(a.FSM, proposer, a.Scheduler, rf)
 }
 
 func (a *MetadataApp) Run(ctx context.Context) error {
@@ -357,7 +338,6 @@ func (a *MetadataApp) Shutdown(ctx context.Context) error {
 	a.watcher.Stop()
 	a.Scheduler.Stop()
 	a.collector.Stop()
-	a.reconciler.Stop()
 
 	if a.grpcServer != nil {
 		done := make(chan struct{})
@@ -390,8 +370,8 @@ func (a *MetadataApp) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-// raftProposer wraps a *raft.Raft to satisfy the watcher.Proposer (shared by
-// the repair scheduler) and reconcile.CommandProposer interfaces.
+// raftProposer wraps a *raft.Raft to satisfy watcher.Proposer, which the
+// repair scheduler, garbage collector and reconciler share.
 type raftProposer struct {
 	raft *raft.Raft
 }

@@ -1,9 +1,7 @@
 package reconcile
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"testing"
 	"time"
 
@@ -14,316 +12,258 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// ---------------------------------------------------------------------------
-// Test helpers
-// ---------------------------------------------------------------------------
+var t0 = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 
-type testProposer struct {
-	fsm *fsm.MetadataFSM
-}
+// fsmProposer applies proposals straight to the FSM, as a leader would.
+type fsmProposer struct{ fsm *fsm.MetadataFSM }
 
-func (tp *testProposer) Propose(cmd fsm.MetadataCommand) error {
+func (p *fsmProposer) IsLeader() bool { return true }
+
+func (p *fsmProposer) Propose(cmd fsm.MetadataCommand) error {
 	raw, err := json.Marshal(cmd)
 	if err != nil {
 		return err
 	}
-	if result := tp.fsm.Apply(&raft.Log{Data: raw}); result != nil {
-		if e, ok := result.(error); ok {
-			return e
-		}
+	if out := p.fsm.Apply(&raft.Log{Data: raw}); out != nil {
+		return out.(error)
 	}
 	return nil
 }
 
-type testRepairer struct {
-	calls []string
+type fakeScheduler struct{ requested []string }
+
+func (s *fakeScheduler) RequestRepair(chunkID string) { s.requested = append(s.requested, chunkID) }
+
+type harness struct {
+	t     *testing.T
+	fsm   *fsm.MetadataFSM
+	sched *fakeScheduler
+	rec   *Reconciler
 }
 
-func (tr *testRepairer) ScheduleRepairForChunk(chunkID string) {
-	tr.calls = append(tr.calls, chunkID)
-}
-
-type testStorageClient struct {
-	calls    []deleteCall
-	failNext bool
-	failErr  error
-}
-
-type deleteCall struct {
-	addr    string
-	chunkID string
-}
-
-func (tsc *testStorageClient) DeleteChunk(ctx context.Context, addr, chunkID string) error {
-	tsc.calls = append(tsc.calls, deleteCall{addr: addr, chunkID: chunkID})
-	if tsc.failNext {
-		tsc.failNext = false
-		if tsc.failErr != nil {
-			return tsc.failErr
-		}
-		return errors.New("mock delete failure")
-	}
-	return nil
-}
-
-func applyFSMCommand(t *testing.T, m *fsm.MetadataFSM, typ fsm.MetadataCmdType, payload any) {
+// newHarness builds a reconciler with replication factor rf over an FSM
+// holding alive nodes a, b, c and d.
+func newHarness(t *testing.T, rf int) *harness {
 	t.Helper()
+	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
+	h := &harness{t: t, fsm: m, sched: &fakeScheduler{}}
+	h.rec = NewReconciler(m, &fsmProposer{fsm: m}, h.sched, rf)
+	for _, id := range []string{"a", "b", "c", "d"} {
+		h.apply(fsm.CmdRegisterNode, fsm.CommandRegisterNode{NodeID: id, Address: id + ":4000", CreatedAt: t0})
+	}
+	return h
+}
 
+func (h *harness) apply(typ fsm.MetadataCmdType, payload any) {
+	h.t.Helper()
 	raw, err := json.Marshal(payload)
-	require.NoError(t, err)
-
-	cmdRaw, err := json.Marshal(fsm.MetadataCommand{Type: typ, Payload: raw})
-	require.NoError(t, err)
-
-	if out := m.Apply(&raft.Log{Data: cmdRaw}); out != nil {
-		require.NoError(t, out.(error))
+	require.NoError(h.t, err)
+	cmd, err := json.Marshal(fsm.MetadataCommand{Type: typ, Payload: raw})
+	require.NoError(h.t, err)
+	if out := h.fsm.Apply(&raft.Log{Data: cmd}); out != nil {
+		require.NoError(h.t, out.(error))
 	}
 }
 
-func setupFSMWithNodesAndChunks(t *testing.T) *fsm.MetadataFSM {
-	t.Helper()
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	now := time.Now()
-
-	// Register 3 nodes.
-	applyFSMCommand(t, m, fsm.CmdRegisterNode, fsm.CommandRegisterNode{
-		NodeID: "node-a", Address: "10.0.0.1:4000", FreeSpace: 1024, ChunkCount: 2, CreatedAt: now,
+// file creates file fileID with one chunk per chunkID; each chunk is
+// committed at committedAt on replicas, or left allocated if there are none.
+func (h *harness) file(fileID string, committedAt time.Time, chunkIDs []string, replicas ...string) {
+	h.t.Helper()
+	h.apply(fsm.CmdCreateFile, fsm.CommandCreateFile{
+		FileID: fileID, FileName: fileID, ChunkIDs: chunkIDs,
+		FileSize: uint64(len(chunkIDs)), ChunkSize: 1, CreatedAt: t0,
 	})
-	applyFSMCommand(t, m, fsm.CmdRegisterNode, fsm.CommandRegisterNode{
-		NodeID: "node-b", Address: "10.0.0.2:4000", FreeSpace: 1024, ChunkCount: 2, CreatedAt: now,
-	})
-	applyFSMCommand(t, m, fsm.CmdRegisterNode, fsm.CommandRegisterNode{
-		NodeID: "node-c", Address: "10.0.0.3:4000", FreeSpace: 1024, ChunkCount: 2, CreatedAt: now,
-	})
-
-	// Create a file with 2 chunks.
-	applyFSMCommand(t, m, fsm.CmdCreateFile, fsm.CommandCreateFile{
-		FileID:    "file-1",
-		FileName:  "f.bin",
-		ChunkIDs:  []string{"chunk-1", "chunk-2"},
-		FileSize:  2,
-		ChunkSize: 1,
-		CreatedAt: now,
-	})
-
-	// Commit chunks with replicas on all 3 nodes (RF=3).
-	applyFSMCommand(t, m, fsm.CmdCommitChunk, fsm.CommandCommitChunk{
-		ChunkID:  "chunk-1",
-		FileID:   "file-1",
-		NodeIDs:  []string{"node-a", "node-b", "node-c"},
-		Checksum: []byte("chk1"),
-	})
-	applyFSMCommand(t, m, fsm.CmdCommitChunk, fsm.CommandCommitChunk{
-		ChunkID:  "chunk-2",
-		FileID:   "file-1",
-		NodeIDs:  []string{"node-a", "node-b", "node-c"},
-		Checksum: []byte("chk2"),
-	})
-
-	return m
+	if len(replicas) == 0 {
+		return
+	}
+	for _, cid := range chunkIDs {
+		h.apply(fsm.CmdCommitChunk, fsm.CommandCommitChunk{
+			ChunkID: cid, FileID: fileID, NodeIDs: replicas, Checksum: []byte("sum"), Size: 1, CommittedAt: committedAt,
+		})
+	}
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-func TestReconcileNode_NoDiscrepancy(t *testing.T) {
-	m := setupFSMWithNodesAndChunks(t)
-	proposer := &testProposer{fsm: m}
-	repairer := &testRepairer{}
-	storage := &testStorageClient{}
-
-	r, err := NewReconciler(m, proposer, repairer, storage, 0, 3)
-	require.NoError(t, err)
-	r.ReconcileNode("node-a", []string{"chunk-1", "chunk-2"})
-
-	assert.Empty(t, storage.calls)
-	assert.Empty(t, repairer.calls)
-
-	// Verify no replicas were removed.
-	loc, err := m.GetChunkLocations("chunk-1")
-	require.NoError(t, err)
-	assert.Len(t, loc, 3)
+func (h *harness) chunk(id string) *fsm.ChunkRecord {
+	h.t.Helper()
+	ck, err := h.fsm.GetChunk(id)
+	require.NoError(h.t, err)
+	return ck
 }
 
-func TestReconcileNode_StaleReplica(t *testing.T) {
-	m := setupFSMWithNodesAndChunks(t)
-	proposer := &testProposer{fsm: m}
-	repairer := &testRepairer{}
-	storage := &testStorageClient{}
-
-	r, err := NewReconciler(m, proposer, repairer, storage, 0, 3)
-	require.NoError(t, err)
-	// node-a reports chunk-99 which FSM does not know about.
-	r.ReconcileNode("node-a", []string{"chunk-1", "chunk-2", "chunk-99"})
-
-	require.Len(t, storage.calls, 1)
-	assert.Equal(t, "10.0.0.1:4000", storage.calls[0].addr)
-	assert.Equal(t, "chunk-99", storage.calls[0].chunkID)
-
-	// Repair should NOT be triggered for a stale replica.
-	assert.Empty(t, repairer.calls)
+func (h *harness) evict(chunkID, nodeID string) {
+	h.t.Helper()
+	h.apply(fsm.CmdEvictChunkFromNode, fsm.CommandEvictChunkFromNode{ChunkID: chunkID, NodeID: nodeID, EvictedAt: t0})
 }
 
-func TestReconcileNode_MissingReplica_UnderReplicated(t *testing.T) {
-	m := setupFSMWithNodesAndChunks(t)
-	proposer := &testProposer{fsm: m}
-	repairer := &testRepairer{}
-	storage := &testStorageClient{}
+// Rules for chunks a node reports holding: one test per row.
 
-	r, err := NewReconciler(m, proposer, repairer, storage, 0, 3)
-	require.NoError(t, err)
-	// node-a reports only chunk-1; chunk-2 is missing.
-	// After evicting node-a from chunk-2, only node-b and node-c remain
-	// => 2 live replicas < RF(3) => repair should be scheduled.
-	r.ReconcileNode("node-a", []string{"chunk-1"})
+func TestHeld_UnknownChunkIsDeleted(t *testing.T) {
+	h := newHarness(t, 3)
 
-	// No DeleteChunk calls for missing replicas.
-	assert.Empty(t, storage.calls)
-
-	// Repair should be triggered for chunk-2.
-	require.Len(t, repairer.calls, 1)
-	assert.Equal(t, "chunk-2", repairer.calls[0])
-
-	// Verify node-a was evicted from chunk-2.
-	loc, err := m.GetChunkLocations("chunk-2")
-	require.NoError(t, err)
-	assert.Len(t, loc, 2)
+	assert.Equal(t, []string{"ghost"}, h.rec.ApplyIncremental("a", []string{"ghost"}, nil))
+	assert.Empty(t, h.sched.requested)
 }
 
-func TestReconcileNode_MissingReplica_StillReplicated(t *testing.T) {
-	m := setupFSMWithNodesAndChunks(t)
-	proposer := &testProposer{fsm: m}
-	repairer := &testRepairer{}
-	storage := &testStorageClient{}
+func TestHeld_DeletingChunkIsDeleted(t *testing.T) {
+	h := newHarness(t, 3)
+	h.file("f1", t0, []string{"c1"}, "a")
+	h.apply(fsm.CmdDeleteFile, fsm.CommandDeleteFile{FileID: "f1", UpdatedAt: t0})
 
-	// Change RF to 2 so that after eviction we are still adequately replicated.
-	r, err := NewReconciler(m, proposer, repairer, storage, 0, 2)
-	require.NoError(t, err)
-	r.ReconcileNode("node-a", []string{"chunk-1"})
-
-	// No repair because 2 remaining replicas == RF.
-	assert.Empty(t, repairer.calls)
-
-	// But node-a should still be evicted from chunk-2.
-	loc, err := m.GetChunkLocations("chunk-2")
-	require.NoError(t, err)
-	assert.Len(t, loc, 2)
+	// d holds a copy the FSM never listed, a is a listed holder.
+	assert.Equal(t, []string{"c1"}, h.rec.ApplyIncremental("d", []string{"c1"}, nil))
+	assert.Equal(t, []string{"c1"}, h.rec.ApplyIncremental("a", []string{"c1"}, nil))
+	assert.Equal(t, []string{"a"}, h.chunk("c1").Replicas, "deletion is confirmed by the removal report, not here")
 }
 
-func TestReconcileNode_Mixed(t *testing.T) {
-	m := setupFSMWithNodesAndChunks(t)
-	proposer := &testProposer{fsm: m}
-	repairer := &testRepairer{}
-	storage := &testStorageClient{}
+func TestHeld_CompleteUnlistedUnderReplicatedIsAdopted(t *testing.T) {
+	h := newHarness(t, 3)
+	h.file("f1", t0, []string{"c1"}, "a", "b")
 
-	r, err := NewReconciler(m, proposer, repairer, storage, 0, 3)
-	require.NoError(t, err)
-
-	// node-a has stale chunk-99 and is missing chunk-2.
-	r.ReconcileNode("node-a", []string{"chunk-1", "chunk-99"})
-
-	require.Len(t, storage.calls, 1)
-	assert.Equal(t, "chunk-99", storage.calls[0].chunkID)
-
-	require.Len(t, repairer.calls, 1)
-	assert.Equal(t, "chunk-2", repairer.calls[0])
+	assert.Empty(t, h.rec.ApplyIncremental("c", []string{"c1"}, nil))
+	assert.Equal(t, []string{"a", "b", "c"}, h.chunk("c1").Replicas)
 }
 
-func TestReconcileNode_NodeNotFound(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	proposer := &testProposer{fsm: m}
-	repairer := &testRepairer{}
-	storage := &testStorageClient{}
+func TestHeld_CompleteUnlistedAtReplicationFactorIsDeleted(t *testing.T) {
+	h := newHarness(t, 2)
+	h.file("f1", t0, []string{"c1"}, "a", "b")
 
-	r, err := NewReconciler(m, proposer, repairer, storage, 0, 3)
-	require.NoError(t, err)
-
-	r.ReconcileNode("ghost-node", []string{"chunk-1"})
-
-	assert.Empty(t, storage.calls)
-	assert.Empty(t, repairer.calls)
+	assert.Equal(t, []string{"c1"}, h.rec.ApplyIncremental("c", []string{"c1"}, nil))
+	assert.Equal(t, []string{"a", "b"}, h.chunk("c1").Replicas)
 }
 
-func TestReconcileNode_DeleteChunkFailure(t *testing.T) {
-	m := setupFSMWithNodesAndChunks(t)
-	proposer := &testProposer{fsm: m}
-	repairer := &testRepairer{}
-	storage := &testStorageClient{failNext: true, failErr: errors.New("conn refused")}
+func TestHeld_CompleteUnlistedOnDrainingNodeIsDeleted(t *testing.T) {
+	h := newHarness(t, 3)
+	h.file("f1", t0, []string{"c1"}, "a", "b", "c")
+	// c drained: its copy was re-replicated to d, then c was evicted.
+	h.apply(fsm.CmdDeregisterNode, fsm.CommandDeregisterNode{NodeID: "c", UpdatedAt: t0})
+	h.apply(fsm.CmdAddChunkReplica, fsm.CommandAddChunkReplica{ChunkID: "c1", NodeID: "d"})
+	h.evict("c1", "c")
+	h.evict("c1", "b") // even under-replicated, a draining node's copy is not adopted
 
-	r, err := NewReconciler(m, proposer, repairer, storage, 0, 3)
-	require.NoError(t, err)
-
-	r.ReconcileNode("node-a", []string{"chunk-1", "chunk-2", "chunk-99"})
-
-	// DeleteChunk was attempted and failed.
-	require.Len(t, storage.calls, 1)
-	assert.Equal(t, "chunk-99", storage.calls[0].chunkID)
-
-	// Despite RPC failure, the FSM eviction was still proposed.
-	// chunk-99 is not in the FSM anyway, but the proposer ran.
-	assert.Empty(t, repairer.calls)
+	assert.Equal(t, []string{"c1"}, h.rec.ApplyIncremental("c", []string{"c1"}, nil))
+	assert.Equal(t, []string{"a", "d"}, h.chunk("c1").Replicas)
 }
 
-func TestReconcileNode_MultipleStaleChunks(t *testing.T) {
-	m := setupFSMWithNodesAndChunks(t)
-	proposer := &testProposer{fsm: m}
-	repairer := &testRepairer{}
-	storage := &testStorageClient{}
+func TestHeld_CompleteListedIsKept(t *testing.T) {
+	h := newHarness(t, 3)
+	h.file("f1", t0, []string{"c1"}, "a", "b", "c")
 
-	r, err := NewReconciler(m, proposer, repairer, storage, 0, 3)
-	require.NoError(t, err)
-
-	r.ReconcileNode("node-a", []string{"chunk-1", "chunk-2", "chunk-x", "chunk-y"})
-
-	require.Len(t, storage.calls, 2)
-	assert.Equal(t, "chunk-x", storage.calls[0].chunkID)
-	assert.Equal(t, "chunk-y", storage.calls[1].chunkID)
+	assert.Empty(t, h.rec.ApplyFull("a", []string{"c1"}, t0.Add(time.Hour)))
+	assert.Equal(t, []string{"a", "b", "c"}, h.chunk("c1").Replicas)
+	assert.Empty(t, h.sched.requested)
 }
 
-func TestSchedule_CancelsOldTimer(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	proposer := &testProposer{fsm: m}
-	repairer := &testRepairer{}
-	storage := &testStorageClient{}
+func TestHeld_AllocatedChunkIsIgnored(t *testing.T) {
+	h := newHarness(t, 3)
+	h.file("f1", t0, []string{"c1"}) // upload in flight
 
-	r, err := NewReconciler(m, proposer, repairer, storage, 0, 3)
-	require.NoError(t, err)
-
-	r.reconcileDelay = 50 * time.Millisecond
-
-	r.Schedule("node-a", []string{"chunk-1"})
-	r.Schedule("node-a", []string{"chunk-2"}) // should cancel first timer
-
-	// Immediately after the second Schedule, the new timer should be in the map.
-	r.mu.Lock()
-	_, exists := r.timers["node-a"]
-	r.mu.Unlock()
-	assert.True(t, exists, "second timer should still be in map")
-
-	// Wait for the timer to fire.
-	time.Sleep(150 * time.Millisecond)
-
-	r.mu.Lock()
-	_, exists = r.timers["node-a"]
-	r.mu.Unlock()
-	assert.False(t, exists, "timer should have fired and been deleted")
+	assert.Empty(t, h.rec.ApplyIncremental("a", []string{"c1"}, nil))
+	ck := h.chunk("c1")
+	assert.Equal(t, fsm.ChunkStatusAllocated, ck.Status)
+	assert.Empty(t, ck.Replicas)
 }
 
-func TestCancel_StopsTimer(t *testing.T) {
-	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	proposer := &testProposer{fsm: m}
-	repairer := &testRepairer{}
-	storage := &testStorageClient{}
+func TestHeld_LostChunkIsRecovered(t *testing.T) {
+	h := newHarness(t, 3)
+	h.file("f1", t0, []string{"c1"}, "a")
+	h.evict("c1", "a")
+	h.apply(fsm.CmdMarkChunkLost, fsm.CommandMarkChunkLost{ChunkID: "c1"})
 
-	r, err := NewReconciler(m, proposer, repairer, storage, 0, 3)
-	require.NoError(t, err)
+	assert.Empty(t, h.rec.ApplyFull("a", []string{"c1"}, t0.Add(time.Hour)))
+	ck := h.chunk("c1")
+	assert.Equal(t, fsm.ChunkStatusComplete, ck.Status)
+	assert.Equal(t, []string{"a"}, ck.Replicas)
+	assert.Equal(t, []string{"c1"}, h.sched.requested, "the recovered chunk is re-replicated")
+}
 
-	r.Schedule("node-a", []string{"chunk-1"})
-	r.Cancel("node-a")
+// Chunks a node no longer holds.
 
-	r.mu.Lock()
-	_, exists := r.timers["node-a"]
-	r.mu.Unlock()
-	assert.False(t, exists)
+func TestApplyIncremental_RemovedEvictsAndSchedules(t *testing.T) {
+	h := newHarness(t, 3)
+	h.file("f1", t0, []string{"c1", "c2"}, "a", "b", "c")
+
+	assert.Empty(t, h.rec.ApplyIncremental("a", nil, []string{"c1", "ghost"}))
+	assert.Equal(t, []string{"b", "c"}, h.chunk("c1").Replicas)
+	assert.Equal(t, []string{"a", "b", "c"}, h.chunk("c2").Replicas)
+	assert.Equal(t, []string{"c1"}, h.sched.requested)
+}
+
+func TestApplyIncremental_RemovedDeletingChunkIsPurged(t *testing.T) {
+	h := newHarness(t, 3)
+	h.file("f1", t0, []string{"c1"}, "a", "b")
+	h.apply(fsm.CmdDeleteFile, fsm.CommandDeleteFile{FileID: "f1", UpdatedAt: t0})
+
+	h.rec.ApplyIncremental("a", nil, []string{"c1"})
+	h.rec.ApplyIncremental("b", nil, []string{"c1"})
+
+	_, err := h.fsm.GetChunk("c1")
+	assert.ErrorIs(t, err, fsm.ErrChunkNotFound, "purged once every holder reported it gone")
+	_, err = h.fsm.GetFile("f1")
+	assert.ErrorIs(t, err, fsm.ErrFileNotFound)
+	assert.Empty(t, h.sched.requested, "a deleted chunk is never repaired")
+}
+
+func TestApplyIncremental_ChunkInBothListsCountsAsRemoved(t *testing.T) {
+	h := newHarness(t, 3)
+	h.file("f1", t0, []string{"c1"}, "a", "b", "c")
+
+	assert.Empty(t, h.rec.ApplyIncremental("a", []string{"c1"}, []string{"c1"}))
+	assert.Equal(t, []string{"b", "c"}, h.chunk("c1").Replicas)
+}
+
+func TestApplyFull_EvictsMissingCommittedBefore(t *testing.T) {
+	h := newHarness(t, 3)
+	h.file("f1", t0, []string{"c1", "c2"}, "a", "b", "c")
+
+	deletes := h.rec.ApplyFull("a", []string{"c2"}, t0.Add(time.Minute))
+
+	assert.Empty(t, deletes)
+	assert.Equal(t, []string{"b", "c"}, h.chunk("c1").Replicas)
+	assert.Equal(t, []string{"a", "b", "c"}, h.chunk("c2").Replicas)
+	assert.Equal(t, []string{"c1"}, h.sched.requested)
+}
+
+func TestApplyFull_KeepsChunkCommittedAfterReport(t *testing.T) {
+	h := newHarness(t, 3)
+	reportTime := t0
+	h.file("f1", reportTime.Add(time.Second), []string{"c1"}, "a", "b", "c")
+	h.file("f2", reportTime, []string{"c2"}, "a", "b", "c") // committed at the report instant
+
+	assert.Empty(t, h.rec.ApplyFull("a", nil, reportTime))
+	assert.Equal(t, []string{"a", "b", "c"}, h.chunk("c1").Replicas, "committed while the report was in flight")
+	assert.Equal(t, []string{"a", "b", "c"}, h.chunk("c2").Replicas)
+	assert.Empty(t, h.sched.requested)
+}
+
+func TestApplyFull_RevivedNodeRestoresReplica(t *testing.T) {
+	h := newHarness(t, 3)
+	h.file("f1", t0, []string{"c1", "c2"}, "a", "b", "c")
+	// c died: the watcher's repair evicted it everywhere. Then it came back.
+	h.apply(fsm.CmdMarkNodeDead, fsm.CommandMarkNodeDead{NodeID: "c", UpdatedAt: t0})
+	h.evict("c1", "c")
+	h.evict("c2", "c")
+	h.apply(fsm.CmdAddChunkReplica, fsm.CommandAddChunkReplica{ChunkID: "c2", NodeID: "d"}) // c2 was repaired meanwhile
+	h.apply(fsm.CmdMarkNodeAlive, fsm.CommandMarkNodeAlive{NodeID: "c", UpdatedAt: t0})
+
+	deletes := h.rec.ApplyFull("c", []string{"c1", "c2"}, t0.Add(time.Hour))
+
+	assert.Equal(t, []string{"a", "b", "c"}, h.chunk("c1").Replicas, "the revived copy is listed again")
+	assert.Equal(t, []string{"c2"}, deletes, "c2 is back at RF without c")
+	assert.Equal(t, []string{"a", "b", "d"}, h.chunk("c2").Replicas)
+}
+
+// Review Focus #4: a file deleted while a holder was dead.
+func TestApplyFull_ReturningNodeDeletesChunksOfDeletedFile(t *testing.T) {
+	h := newHarness(t, 3)
+	h.file("f1", t0, []string{"c1"}, "a", "b")
+	h.file("f2", t0, []string{"c2"}, "a", "c")
+	h.apply(fsm.CmdMarkNodeDead, fsm.CommandMarkNodeDead{NodeID: "a", UpdatedAt: t0})
+	h.evict("c1", "a")
+	h.evict("c2", "a")
+	h.apply(fsm.CmdDeleteFile, fsm.CommandDeleteFile{FileID: "f1", UpdatedAt: t0})
+	h.apply(fsm.CmdDeleteFile, fsm.CommandDeleteFile{FileID: "f2", UpdatedAt: t0})
+	h.rec.ApplyIncremental("c", nil, []string{"c2"}) // c2 fully purged, c1 still deleting on b
+	h.apply(fsm.CmdMarkNodeAlive, fsm.CommandMarkNodeAlive{NodeID: "a", UpdatedAt: t0})
+
+	assert.Equal(t, []string{"c1", "c2"}, h.rec.ApplyFull("a", []string{"c2", "c1", "c1"}, t0.Add(time.Hour)))
 }

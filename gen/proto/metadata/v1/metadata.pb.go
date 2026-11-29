@@ -959,13 +959,18 @@ func (x *ReportCorruptionResponse) GetSuccess() bool {
 }
 
 type RegisterNodeRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	Address       string                 `protobuf:"bytes,2,opt,name=address,proto3" json:"address,omitempty"` // e.g., "ip:port"
-	FreeSpace     int64                  `protobuf:"varint,3,opt,name=free_space,json=freeSpace,proto3" json:"free_space,omitempty"`
-	ChunkIds      []string               `protobuf:"bytes,4,rep,name=chunk_ids,json=chunkIds,proto3" json:"chunk_ids,omitempty"` // chunks currently stored on this node or // chunks node claims to have on startup
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	NodeId    string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	Address   string                 `protobuf:"bytes,2,opt,name=address,proto3" json:"address,omitempty"` // e.g., "ip:port"
+	FreeSpace int64                  `protobuf:"varint,3,opt,name=free_space,json=freeSpace,proto3" json:"free_space,omitempty"`
+	// Every chunk stored on this node: treated as a full block report.
+	ChunkIds []string `protobuf:"bytes,4,rep,name=chunk_ids,json=chunkIds,proto3" json:"chunk_ids,omitempty"`
+	// When the chunk_ids list was generated, in Unix milliseconds. Chunks
+	// committed after it are never evicted for being absent. Zero means the
+	// time the request was received.
+	ReportTimeUnixMs int64 `protobuf:"varint,5,opt,name=report_time_unix_ms,json=reportTimeUnixMs,proto3" json:"report_time_unix_ms,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *RegisterNodeRequest) Reset() {
@@ -1024,6 +1029,13 @@ func (x *RegisterNodeRequest) GetChunkIds() []string {
 		return x.ChunkIds
 	}
 	return nil
+}
+
+func (x *RegisterNodeRequest) GetReportTimeUnixMs() int64 {
+	if x != nil {
+		return x.ReportTimeUnixMs
+	}
+	return 0
 }
 
 type RegisterNodeResponse struct {
@@ -1159,12 +1171,24 @@ func (x *DeregisterNodeResponse) GetSuccess() bool {
 }
 
 type HeartbeatRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	FreeSpace     int64                  `protobuf:"varint,2,opt,name=free_space,json=freeSpace,proto3" json:"free_space,omitempty"`
-	ChunkCount    int32                  `protobuf:"varint,3,opt,name=chunk_count,json=chunkCount,proto3" json:"chunk_count,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	NodeId     string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	FreeSpace  int64                  `protobuf:"varint,2,opt,name=free_space,json=freeSpace,proto3" json:"free_space,omitempty"`
+	ChunkCount int32                  `protobuf:"varint,3,opt,name=chunk_count,json=chunkCount,proto3" json:"chunk_count,omitempty"`
+	// Incremental block report: chunks stored and removed since the last
+	// successful heartbeat.
+	AddedChunkIds   []string `protobuf:"bytes,4,rep,name=added_chunk_ids,json=addedChunkIds,proto3" json:"added_chunk_ids,omitempty"`
+	RemovedChunkIds []string `protobuf:"bytes,5,rep,name=removed_chunk_ids,json=removedChunkIds,proto3" json:"removed_chunk_ids,omitempty"`
+	// Full block report: when set, all_chunk_ids lists every chunk stored on
+	// this node, as of report_time_unix_ms.
+	FullReport  bool     `protobuf:"varint,6,opt,name=full_report,json=fullReport,proto3" json:"full_report,omitempty"`
+	AllChunkIds []string `protobuf:"bytes,7,rep,name=all_chunk_ids,json=allChunkIds,proto3" json:"all_chunk_ids,omitempty"`
+	// When the full report was generated, in Unix milliseconds. Chunks
+	// committed after it are never evicted for being absent. Zero means the
+	// time the request was received.
+	ReportTimeUnixMs int64 `protobuf:"varint,8,opt,name=report_time_unix_ms,json=reportTimeUnixMs,proto3" json:"report_time_unix_ms,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *HeartbeatRequest) Reset() {
@@ -1218,6 +1242,41 @@ func (x *HeartbeatRequest) GetChunkCount() int32 {
 	return 0
 }
 
+func (x *HeartbeatRequest) GetAddedChunkIds() []string {
+	if x != nil {
+		return x.AddedChunkIds
+	}
+	return nil
+}
+
+func (x *HeartbeatRequest) GetRemovedChunkIds() []string {
+	if x != nil {
+		return x.RemovedChunkIds
+	}
+	return nil
+}
+
+func (x *HeartbeatRequest) GetFullReport() bool {
+	if x != nil {
+		return x.FullReport
+	}
+	return false
+}
+
+func (x *HeartbeatRequest) GetAllChunkIds() []string {
+	if x != nil {
+		return x.AllChunkIds
+	}
+	return nil
+}
+
+func (x *HeartbeatRequest) GetReportTimeUnixMs() int64 {
+	if x != nil {
+		return x.ReportTimeUnixMs
+	}
+	return 0
+}
+
 // response may carry repair instructions piggybacked
 type HeartbeatResponse struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
@@ -1225,8 +1284,11 @@ type HeartbeatResponse struct {
 	// Chunks of deleted files the node should delete from its disk. A batch is
 	// capped; the rest follow on later heartbeats. Repeats are harmless.
 	DeleteChunkIds []string `protobuf:"bytes,2,rep,name=delete_chunk_ids,json=deleteChunkIds,proto3" json:"delete_chunk_ids,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Set when the node should send a full block report on its next heartbeat,
+	// e.g. after it was revived from dead.
+	RequestFullReport bool `protobuf:"varint,3,opt,name=request_full_report,json=requestFullReport,proto3" json:"request_full_report,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *HeartbeatResponse) Reset() {
@@ -1271,6 +1333,13 @@ func (x *HeartbeatResponse) GetDeleteChunkIds() []string {
 		return x.DeleteChunkIds
 	}
 	return nil
+}
+
+func (x *HeartbeatResponse) GetRequestFullReport() bool {
+	if x != nil {
+		return x.RequestFullReport
+	}
+	return false
 }
 
 // HeartbeatResponse carries RepairInstruction — repair jobs are piggybacked on heartbeats,
@@ -1794,29 +1863,37 @@ const file_proto_metadata_v1_metadata_proto_rawDesc = "" +
 	"\vreporter_id\x18\x02 \x01(\tR\n" +
 	"reporterId\"4\n" +
 	"\x18ReportCorruptionResponse\x12\x18\n" +
-	"\asuccess\x18\x01 \x01(\bR\asuccess\"\x84\x01\n" +
+	"\asuccess\x18\x01 \x01(\bR\asuccess\"\xb3\x01\n" +
 	"\x13RegisterNodeRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aaddress\x18\x02 \x01(\tR\aaddress\x12\x1d\n" +
 	"\n" +
 	"free_space\x18\x03 \x01(\x03R\tfreeSpace\x12\x1b\n" +
-	"\tchunk_ids\x18\x04 \x03(\tR\bchunkIds\"/\n" +
+	"\tchunk_ids\x18\x04 \x03(\tR\bchunkIds\x12-\n" +
+	"\x13report_time_unix_ms\x18\x05 \x01(\x03R\x10reportTimeUnixMs\"/\n" +
 	"\x14RegisterNodeResponse\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\"0\n" +
 	"\x15DeregisterNodeRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\"2\n" +
 	"\x16DeregisterNodeResponse\x12\x18\n" +
-	"\asuccess\x18\x01 \x01(\bR\asuccess\"k\n" +
+	"\asuccess\x18\x01 \x01(\bR\asuccess\"\xb3\x02\n" +
 	"\x10HeartbeatRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1d\n" +
 	"\n" +
 	"free_space\x18\x02 \x01(\x03R\tfreeSpace\x12\x1f\n" +
 	"\vchunk_count\x18\x03 \x01(\x05R\n" +
-	"chunkCount\"\x84\x01\n" +
+	"chunkCount\x12&\n" +
+	"\x0fadded_chunk_ids\x18\x04 \x03(\tR\raddedChunkIds\x12*\n" +
+	"\x11removed_chunk_ids\x18\x05 \x03(\tR\x0fremovedChunkIds\x12\x1f\n" +
+	"\vfull_report\x18\x06 \x01(\bR\n" +
+	"fullReport\x12\"\n" +
+	"\rall_chunk_ids\x18\a \x03(\tR\vallChunkIds\x12-\n" +
+	"\x13report_time_unix_ms\x18\b \x01(\x03R\x10reportTimeUnixMs\"\xb4\x01\n" +
 	"\x11HeartbeatResponse\x12E\n" +
 	"\vrepair_jobs\x18\x01 \x03(\v2$.proto.metadata.v1.RepairInstructionR\n" +
 	"repairJobs\x12(\n" +
-	"\x10delete_chunk_ids\x18\x02 \x03(\tR\x0edeleteChunkIds\"\xf8\x01\n" +
+	"\x10delete_chunk_ids\x18\x02 \x03(\tR\x0edeleteChunkIds\x12.\n" +
+	"\x13request_full_report\x18\x03 \x01(\bR\x11requestFullReport\"\xf8\x01\n" +
 	"\x11RepairInstruction\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12\x19\n" +
 	"\bchunk_id\x18\x02 \x01(\tR\achunkId\x12$\n" +

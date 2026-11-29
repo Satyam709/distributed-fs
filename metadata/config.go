@@ -21,7 +21,6 @@ const (
 	DefaultSuspectTimeout    = 10 * time.Second
 	DefaultDeadTimeout       = 30 * time.Second
 	DefaultWatcherInterval   = 5 * time.Second
-	DefaultReconcileDelay    = 30 * time.Second
 
 	DefaultRepairTickInterval   = 5 * time.Second
 	DefaultRepairJobTimeout     = 2 * time.Minute
@@ -56,7 +55,6 @@ const (
 	EnvMetadataSuspectTimeout    string = "METADATA_SUSPECT_TIMEOUT"
 	EnvMetadataDeadTimeout       string = "METADATA_DEAD_TIMEOUT"
 	EnvMetadataWatcherInterval   string = "METADATA_WATCHER_INTERVAL"
-	EnvMetadataReconcileDelay    string = "METADATA_RECONCILE_DELAY"
 	EnvMetadataHeartbeatTimeout  string = "METADATA_HEARTBEAT_TIMEOUT"
 	EnvMetadataElectionTimeout   string = "METADATA_ELECTION_TIMEOUT"
 	EnvMetadataSnapshotInterval  string = "METADATA_SNAPSHOT_INTERVAL"
@@ -89,7 +87,6 @@ type NodeConfig struct {
 	SuspectTimeout    time.Duration `json:"suspect_timeout"`
 	DeadTimeout       time.Duration `json:"dead_timeout"`
 	WatcherInterval   time.Duration `json:"watcher_interval"`
-	ReconcileDelay    time.Duration `json:"reconcile_delay"`
 
 	HeartbeatTimeout time.Duration `json:"heartbeat_timeout"`
 	ElectionTimeout  time.Duration `json:"election_timeout"`
@@ -125,7 +122,6 @@ func DefaultNodeConfig() NodeConfig {
 		SuspectTimeout:    DefaultSuspectTimeout,
 		DeadTimeout:       DefaultDeadTimeout,
 		WatcherInterval:   DefaultWatcherInterval,
-		ReconcileDelay:    DefaultReconcileDelay,
 		HeartbeatTimeout:  DefaultHeartbeatTimeout,
 		ElectionTimeout:   DefaultElectionTimeout,
 		SnapshotInterval:  DefaultSnapshotInterval,
@@ -239,7 +235,6 @@ func (c *NodeConfig) ApplyJSON(path string) error {
 		SuspectTimeout    json.RawMessage   `json:"suspect_timeout"`
 		DeadTimeout       json.RawMessage   `json:"dead_timeout"`
 		WatcherInterval   json.RawMessage   `json:"watcher_interval"`
-		ReconcileDelay    json.RawMessage   `json:"reconcile_delay"`
 		HeartbeatTimeout  json.RawMessage   `json:"heartbeat_timeout"`
 		ElectionTimeout   json.RawMessage   `json:"election_timeout"`
 		SnapshotInterval  json.RawMessage   `json:"snapshot_interval"`
@@ -309,9 +304,6 @@ func (c *NodeConfig) ApplyJSON(path string) error {
 	}
 	if err := applyDurationJSON(raw.WatcherInterval, &c.WatcherInterval); err != nil {
 		return fmt.Errorf("config: watcher_interval: %w", err)
-	}
-	if err := applyDurationJSON(raw.ReconcileDelay, &c.ReconcileDelay); err != nil {
-		return fmt.Errorf("config: reconcile_delay: %w", err)
 	}
 	if err := applyDurationJSON(raw.HeartbeatTimeout, &c.HeartbeatTimeout); err != nil {
 		return fmt.Errorf("config: heartbeat_timeout: %w", err)
@@ -387,9 +379,6 @@ func (c *NodeConfig) ApplyEnv() error {
 		return err
 	}
 	if err := applyDurationEnv(EnvMetadataWatcherInterval, &c.WatcherInterval); err != nil {
-		return err
-	}
-	if err := applyDurationEnv(EnvMetadataReconcileDelay, &c.ReconcileDelay); err != nil {
 		return err
 	}
 	if err := applyDurationEnv(EnvMetadataHeartbeatTimeout, &c.HeartbeatTimeout); err != nil {
@@ -535,9 +524,6 @@ func (c *NodeConfig) Default() {
 	}
 	if c.WatcherInterval <= 0 {
 		c.WatcherInterval = DefaultWatcherInterval
-	}
-	if c.ReconcileDelay <= 0 {
-		c.ReconcileDelay = DefaultReconcileDelay
 	}
 	if c.HeartbeatTimeout <= 0 {
 		c.HeartbeatTimeout = DefaultHeartbeatTimeout

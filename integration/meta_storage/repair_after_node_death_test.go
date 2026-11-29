@@ -34,7 +34,7 @@ func startRepairCluster(t *testing.T, numStorage, rf int) *repairCluster {
 	// Build metadata config with custom replication factor.
 	raftDir := t.TempDir()
 	metaCfg := testutil.BuildMetaConfig("meta-repair-1", testutil.NextRaftAddr(), raftDir, true, rf,
-		3*time.Second, 6*time.Second, 1*time.Second, 2*time.Second)
+		3*time.Second, 6*time.Second, 1*time.Second)
 
 	app, err := testutil.NewMetadataApp(metaCfg)
 	require.NoError(t, err)
@@ -61,13 +61,6 @@ func startRepairCluster(t *testing.T, numStorage, rf int) *repairCluster {
 	}
 
 	time.Sleep(500 * time.Millisecond)
-
-	// Wait for initial reconciler runs to complete (ReconcileDelay=2s).
-	// The reconciler uses chunk lists captured at registration time,
-	// which are always empty for newly started nodes. Uploading chunks
-	// before the reconciler completes causes false "missing replica"
-	// evictions.
-	time.Sleep(3 * time.Second)
 
 	return rc
 }

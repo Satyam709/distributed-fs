@@ -32,7 +32,6 @@ Only the Raft leader handles write operations. Followers redirect clients to the
 | `METADATA_SUSPECT_TIMEOUT` | duration | `10s` | Time before a node is marked suspect |
 | `METADATA_DEAD_TIMEOUT` | duration | `30s` | Time before a node is marked dead |
 | `METADATA_WATCHER_INTERVAL` | duration | `5s` | NodeWatcher sweep frequency |
-| `METADATA_RECONCILE_DELAY` | duration | `30s` | Delay before reconciling a rejoining node |
 | `METADATA_HEARTBEAT_TIMEOUT` | duration | `1s` | Raft heartbeat interval |
 | `METADATA_ELECTION_TIMEOUT` | duration | `5s` | Raft election timeout |
 | `METADATA_SNAPSHOT_INTERVAL` | duration | `30s` | Snapshot check interval |
@@ -58,7 +57,6 @@ Only the Raft leader handles write operations. Followers redirect clients to the
   "suspect_timeout": "10s",
   "dead_timeout": "30s",
   "watcher_interval": "5s",
-  "reconcile_delay": "30s",
   "heartbeat_timeout": "1s",
   "election_timeout": "5s",
   "snapshot_interval": "30s",
@@ -94,7 +92,7 @@ Only the Raft leader handles write operations. Followers redirect clients to the
 │  │log+stable│   │ SelectNodes  │            │             │
 │  └──────────┘   └──────────────┘   ┌────────▼──────────┐  │
 │                                    │ Reconciler        │  │
-│  ┌──────────────────────────────┐  │ (reconciler/)     │  │
+│  ┌──────────────────────────────┐  │ (reconcile/)      │  │
 │  │        gRPC Server           │  │ handles node      │  │
 │  │  (server/server.go)          │  │ restarts + stale  │  │
 │  │  File / Chunk / Node /       │  │ replica eviction  │  │
@@ -193,14 +191,18 @@ Repair jobs are piggybacked on heartbeat responses — metadata never opens conn
 
 ## Reconciliation
 
-When a storage node restarts and re-registers:
+Storage nodes send block reports: incrementally on every heartbeat (`added_chunk_ids`, `removed_chunk_ids`), and in full (`full_report`, `all_chunk_ids`, `report_time_unix_ms`) periodically, when the heartbeat response sets `request_full_report` (after a dead node is revived), and on `RegisterNode` (`chunk_ids`). The Reconciler (`metadata/reconcile/`) applies them right away:
 
-1. Wait `ReconcileDelay` (30s) to confirm stability
-2. Compare node's reported chunk inventory against FSM's canonical replica list
-3. **Stale replica**: node has chunk but not in canonical list → eviction RPC to node, remove from FSM
-4. **Missing chunk**: FSM expected chunk on node but node doesn't have it → remove from record, trigger repair if under-replicated
+| Reported chunk | Action |
+|---|---|
+| Unknown, or of a deleted file | Node deletes it |
+| Complete, node not listed | Listed again if the node is alive and the chunk is under-replicated; otherwise the node deletes it |
+| Allocated (upload in flight) | Ignored |
+| Lost | Listed again, marked complete, re-replicated |
 
-The FSM is always the source of truth.
+A chunk the node reports removed, or that a full report lacks while the FSM lists it on the node, is evicted from the node and repaired. A full report only evicts chunks committed before `report_time_unix_ms`, so a chunk committed while the report was in flight is kept.
+
+Deletes go back on the heartbeat response's `delete_chunk_ids`; metadata never dials storage nodes. The FSM is always the source of truth.
 
 ---
 
@@ -278,7 +280,7 @@ export METADATA_BOOTSTRAP=false
 | `fsm` | `metadata/fsm/commands.go` | All `MetadataCommand` types |
 | `fsm` | `metadata/fsm/types.go` | `FileRecord`, `ChunkRecord`, `NodeEntry`, `RepairJob` |
 | `placement` | `metadata/placement/strategy.go` | Node selection for chunk placement |
-| `reconciler` | `metadata/reconciler/reconciler.go` | Node restart reconciliation |
+| `reconciler` | `metadata/reconcile/reconciler.go` | Block-report reconciliation |
 | `scheduler` | `metadata/scheduler/repair_scheduler.go` | Repair job creation and dispatch |
 | `server` | `metadata/server/server.go` | gRPC server setup |
 | `server` | `metadata/server/handler.go` | Main handler with leader check |

@@ -44,14 +44,19 @@ type MetadataServiceHandler struct {
 	pb.UnimplementedMetadataServiceServer
 	deps *HandlerDeps
 
+	// mu guards the leader-local per-node state below.
 	mu              sync.Mutex
 	heartbeatsCount map[string]int
+	// pendingDeletes holds, per node, the deletes from its registration
+	// block report until its next heartbeat delivers them.
+	pendingDeletes map[string][]string
 }
 
 func NewMetadataServiceHandler(deps *HandlerDeps) *MetadataServiceHandler {
 	return &MetadataServiceHandler{
 		deps:            deps,
 		heartbeatsCount: map[string]int{},
+		pendingDeletes:  map[string][]string{},
 	}
 }
 

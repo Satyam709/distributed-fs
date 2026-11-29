@@ -227,7 +227,6 @@ func startCluster(numStorage int) (*cluster, error) {
         SuspectTimeout:    3 * time.Second,
         DeadTimeout:       6 * time.Second,
         WatcherInterval:   1 * time.Second,
-        ReconcileDelay:    2 * time.Second,
         HeartbeatTimeout:  500 * time.Millisecond,
         ElectionTimeout:   500 * time.Millisecond,
         SnapshotInterval:  30 * time.Second,

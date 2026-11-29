@@ -293,6 +293,13 @@ func (mfsm *MetadataFSM) Apply(rlog *raft.Log) interface{} {
 		}
 		return mfsm.handleCmdMarkChunkLost(req)
 
+	case CmdMarkChunkRecovered:
+		var req CommandMarkChunkRecovered
+		if err := json.Unmarshal(cmd.Payload, &req); err != nil {
+			return err
+		}
+		return mfsm.handleCmdMarkChunkRecovered(req)
+
 	// Repair-job commands
 	case CmdCreateRepairJob:
 		var req CommandCreateRepairJob
@@ -896,13 +903,18 @@ func unionReplicas(existing, add []string) []string {
 	return merged
 }
 
-// normalizeReplicaNodeIDsLocked converts each entry in rawIDs to a registered
-// node ID, preserving first-appearance order and removing duplicates.
-// nrMutex must be held (read lock is enough).
-// An entry that is already a node ID is kept as-is. Otherwise it is treated
-// as an address and resolved by scanning the registry in sorted node-ID
-// order (so ties between nodes sharing an address resolve identically on
-// every replica). Entries that resolve to no node are dropped.
+// normalizeReplicaNodeIDsLocked converts each entry in rawIDs to the ID of a
+// registered node that is not dead, preserving first-appearance order and
+// removing duplicates. nrMutex must be held (read lock is enough).
+// An entry that is a node ID is kept as-is unless that node is dead.
+// Otherwise it is treated as an address and resolved by scanning the
+// registry in sorted node-ID order (so ties between nodes sharing an
+// address resolve identically on every replica), skipping dead nodes.
+// Entries that resolve to no such node are dropped.
+//
+// Dead nodes are dropped because their replicas were already evicted when
+// they died; listing one again would never be cleaned up. A dead node that
+// returns gets its copies back through its block report.
 func (mfsm *MetadataFSM) normalizeReplicaNodeIDsLocked(rawIDs []string) []string {
 	normalized := make([]string, 0, len(rawIDs))
 	seen := make(map[string]struct{}, len(rawIDs))
@@ -916,8 +928,10 @@ func (mfsm *MetadataFSM) normalizeReplicaNodeIDsLocked(rawIDs []string) []string
 	}
 
 	for _, entry := range rawIDs {
-		if _, err := mfsm.nodeLocked(entry); err == nil {
-			add(entry)
+		if node, err := mfsm.nodeLocked(entry); err == nil {
+			if node.Status != NodeStatusDead {
+				add(entry)
+			}
 			continue
 		}
 		if sortedIDs == nil {
@@ -928,7 +942,7 @@ func (mfsm *MetadataFSM) normalizeReplicaNodeIDsLocked(rawIDs []string) []string
 			sort.Strings(sortedIDs)
 		}
 		for _, id := range sortedIDs {
-			if mfsm.nodeRegistry[id].Address == entry {
+			if node := mfsm.nodeRegistry[id]; node.Address == entry && node.Status != NodeStatusDead {
 				add(id)
 				break
 			}
@@ -989,6 +1003,24 @@ func (mfsm *MetadataFSM) handleCmdMarkChunkLost(req CommandMarkChunkLost) error 
 		return nil
 	}
 	chunk.Status = ChunkStatusLost
+	return nil
+}
+
+// handleCmdMarkChunkRecovered moves a lost chunk with at least one replica
+// back to complete: a node reported holding a copy after the chunk was
+// given up. Any other chunk is left unchanged, so the command is
+// idempotent and cannot revive a lost chunk that still has no copy.
+func (mfsm *MetadataFSM) handleCmdMarkChunkRecovered(req CommandMarkChunkRecovered) error {
+	mfsm.crMutex.Lock()
+	defer mfsm.crMutex.Unlock()
+
+	chunk, err := mfsm.chunkLocked(req.ChunkID)
+	if err != nil {
+		return fmt.Errorf("cmdMarkChunkRecovered: %w: %s", err, req.ChunkID)
+	}
+	if chunk.Status == ChunkStatusLost && len(chunk.Replicas) > 0 {
+		chunk.Status = ChunkStatusComplete
+	}
 	return nil
 }
 

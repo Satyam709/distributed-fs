@@ -68,8 +68,7 @@ func TestGetChunkLocations_ChunkNotFound(t *testing.T) {
 // Test that the handler constructor accepts the reconciler without panic.
 func TestNewMetadataServiceHandler_WithReconciler(t *testing.T) {
 	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())
-	rec, err := reconcile.NewReconciler(m, nil, nil, nil, 0, 3)
-	require.NoError(t, err)
+	rec := reconcile.NewReconciler(m, nil, nil, 3)
 
 	rs := scheduler.NewRepairScheduler(nil, m, nil, nil, scheduler.SchedulerConfig{ReplicationFactor: 3})
 	nw := watcher.NewNodeWatcher(m, nil, nil, watcher.WatcherConfig{})

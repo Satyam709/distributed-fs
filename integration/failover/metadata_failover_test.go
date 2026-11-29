@@ -749,7 +749,6 @@ func TestRedirectTrailer_UsesAdvertisedAddrs(t *testing.T) {
 			SuspectTimeout:    10 * time.Second,
 			DeadTimeout:       30 * time.Second,
 			WatcherInterval:   5 * time.Second,
-			ReconcileDelay:    10 * time.Second,
 			HeartbeatTimeout:  1 * time.Second,
 			ElectionTimeout:   3 * time.Second,
 			SnapshotInterval:  120 * time.Second,
