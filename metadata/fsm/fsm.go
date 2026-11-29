@@ -158,16 +158,14 @@ var (
 	ErrDuplicateChunkID = errors.New("duplicate chunk id in request")
 	// ErrFileSizeMismatch: CmdCommitFile's size differs from the declared one.
 	ErrFileSizeMismatch = errors.New("file size does not match declared size")
-	// ErrFileNotCreating: CmdCommitFile on a file that is not being created.
-	ErrFileNotCreating = errors.New("file is not in creating state")
 	// ErrChunksIncomplete: CmdCommitFile before every chunk is committed.
 	ErrChunksIncomplete = errors.New("not all chunks are committed")
 	// ErrChunkFileMismatch: CmdCommitChunk named a file that does not own
 	// the chunk.
 	ErrChunkFileMismatch = errors.New("chunk belongs to a different file")
-	// ErrChecksumConflict: the chunk is already committed with a different
-	// checksum.
-	ErrChecksumConflict = errors.New("chunk already committed with a different checksum")
+	// ErrCommitConflict: the chunk or file is already committed with
+	// different contents (checksum, or size for a file).
+	ErrCommitConflict = errors.New("already committed with different contents")
 	// ErrChunkNotCommittable: the chunk's status (e.g. lost) forbids a commit.
 	ErrChunkNotCommittable = errors.New("chunk cannot be committed in its current state")
 )
@@ -711,9 +709,11 @@ func (mfsm *MetadataFSM) handleCmdCreateFile(req CommandCreateFile) error {
 // CreateFile time (the file hasn't been uploaded yet), so CommitFile is
 // the authoritative source for the file-level checksum.
 //
-// Re-committing a complete file with the same checksum is a no-op, so a
-// client may safely retry. If any validation fails the file status is left
-// unchanged and an error is returned.
+// Commits are idempotent: re-committing a complete file with the same size
+// (and the same checksum, when both sides have one) is a no-op, so a client
+// may safely retry. Different contents return ErrCommitConflict; a deleted
+// file reports ErrFileNotFound. If any validation fails the file status is
+// left unchanged and an error is returned.
 func (mfsm *MetadataFSM) handleCmdCommitFile(req CommandCommitFile) error {
 	mfsm.crMutex.RLock()
 	defer mfsm.crMutex.RUnlock()
@@ -725,17 +725,19 @@ func (mfsm *MetadataFSM) handleCmdCommitFile(req CommandCommitFile) error {
 		return errors.Join(errors.New("cmdCommitFile: "), err)
 	}
 
-	if file.FileSize != req.FileSize {
-		return fmt.Errorf("cmdCommitFile: %w: declared %d, got %d", ErrFileSizeMismatch, file.FileSize, req.FileSize)
+	switch file.Status {
+	case FileStatusDeleted:
+		return fmt.Errorf("cmdCommitFile: %w: %s is deleted", ErrFileNotFound, req.FileID)
+	case FileStatusComplete:
+		sameSum := len(file.CheckSum) == 0 || len(req.Checksum) == 0 || bytes.Equal(file.CheckSum, req.Checksum)
+		if file.FileSize == req.FileSize && sameSum {
+			return nil
+		}
+		return fmt.Errorf("cmdCommitFile: %w: file %s", ErrCommitConflict, req.FileID)
 	}
 
-	// A retried commit of an already-complete file is a no-op as long as it
-	// carries the same checksum; any other non-creating state is an error.
-	if file.Status == FileStatusComplete && bytes.Equal(file.CheckSum, req.Checksum) {
-		return nil
-	}
-	if file.Status != FileStatusCreating {
-		return fmt.Errorf("cmdCommitFile: %w: file is %s", ErrFileNotCreating, file.Status)
+	if file.FileSize != req.FileSize {
+		return fmt.Errorf("cmdCommitFile: %w: declared %d, got %d", ErrFileSizeMismatch, file.FileSize, req.FileSize)
 	}
 
 	// Validate that every chunk has been fully replicated and committed.
@@ -819,7 +821,7 @@ func (mfsm *MetadataFSM) handleCmdCommitChunk(req CommandCommitChunk) error {
 		return nil
 	case ChunkStatusComplete:
 		if !bytes.Equal(chunk.Checksum, req.Checksum) {
-			return fmt.Errorf("cmdCommitChunk: %w: chunk %s", ErrChecksumConflict, req.ChunkID)
+			return fmt.Errorf("cmdCommitChunk: %w: chunk %s has a different checksum", ErrCommitConflict, req.ChunkID)
 		}
 		// Copy-on-write union, keeping existing order then first appearance.
 		merged := slices.Clone(chunk.Replicas)

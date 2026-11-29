@@ -317,7 +317,15 @@ func TestCommitFile_RuleViolationCodes(t *testing.T) {
 	assert.Equal(t, codes.Aborted, status.Code(commit(10)), "chunks not yet committed")
 	assert.Equal(t, codes.InvalidArgument, status.Code(commit(11)), "size mismatch")
 
+	_, err = h.CommitChunk(ctx, &pb.CommitChunkRequest{
+		ChunkId: "ck-f", FileId: "id-f", ConfirmedNodes: []string{"node-a"}, Checksum: []byte{1}, Size: 10,
+	})
+	require.NoError(t, err)
+	require.NoError(t, commit(10))
+	require.NoError(t, commit(10), "a repeated commit is an idempotent no-op")
+	assert.Equal(t, codes.AlreadyExists, status.Code(commit(11)), "complete with a different size")
+
 	_, err = h.DeleteFile(ctx, &pb.DeleteFileRequest{FileId: "id-f"})
 	require.NoError(t, err)
-	assert.Equal(t, codes.Aborted, status.Code(commit(10)), "file is deleted, not creating")
+	assert.Equal(t, codes.NotFound, status.Code(commit(10)), "deleted file")
 }

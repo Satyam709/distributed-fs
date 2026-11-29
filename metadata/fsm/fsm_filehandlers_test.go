@@ -359,28 +359,43 @@ func TestCreateFile_RejectsChunkCountMismatch(t *testing.T) {
 	require.ErrorIs(t, m.handleCmdCreateFile(req), ErrInvalidChunkSize)
 }
 
-func TestCommitFile_RejectsNonCreating(t *testing.T) {
+func TestCommitFile_DeletedNotFound(t *testing.T) {
 	m := newTestFSM(t)
 	seedFile(t, m, "f1", "a", []string{"c1"})
 	m.chunkRegistry["c1"].Status = ChunkStatusComplete
 	require.NoError(t, m.handleCmdDeleteFile(CommandDeleteFile{FileID: "f1"}))
 
 	err := m.handleCmdCommitFile(CommandCommitFile{FileID: "f1", FileSize: 100})
-	require.ErrorIs(t, err, ErrFileNotCreating)
+	require.ErrorIs(t, err, ErrFileNotFound)
 	f, _ := m.GetFile("f1")
 	assert.Equal(t, FileStatusDeleted, f.Status)
 }
 
-func TestCommitFile_IdempotentWhenAlreadyComplete(t *testing.T) {
+func TestCommitFile_IdempotentWhenComplete(t *testing.T) {
 	m := newTestFSM(t)
 	seedFile(t, m, "f1", "a", []string{"c1"})
 	m.chunkRegistry["c1"].Status = ChunkStatusComplete
-	req := CommandCommitFile{FileID: "f1", FileSize: 100, Checksum: []byte{9}}
-	require.NoError(t, m.handleCmdCommitFile(req))
+	t1 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	req := CommandCommitFile{FileID: "f1", FileSize: 100, Checksum: []byte{9}, UpdatedAt: t1}
 	require.NoError(t, m.handleCmdCommitFile(req))
 
-	req.Checksum = []byte{8}
-	require.ErrorIs(t, m.handleCmdCommitFile(req), ErrFileNotCreating)
+	// Retries with the same contents succeed without touching the record.
+	retry := req
+	retry.UpdatedAt = t1.Add(time.Hour)
+	require.NoError(t, m.handleCmdCommitFile(retry))
+	retry.Checksum = nil // a retry that omits the checksum still matches
+	require.NoError(t, m.handleCmdCommitFile(retry))
+	f, _ := m.GetFile("f1")
+	assert.Equal(t, []byte{9}, f.CheckSum)
+	assert.True(t, t1.Equal(f.UpdatedAt))
+
+	// A commit with different contents conflicts.
+	conflict := req
+	conflict.Checksum = []byte{8}
+	require.ErrorIs(t, m.handleCmdCommitFile(conflict), ErrCommitConflict)
+	conflict = req
+	conflict.FileSize = 101
+	require.ErrorIs(t, m.handleCmdCommitFile(conflict), ErrCommitConflict)
 }
 
 func TestFileTimestamps_SetOnCommitAndDelete(t *testing.T) {

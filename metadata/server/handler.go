@@ -37,16 +37,15 @@ func proposeErrorCode(err error) codes.Code {
 		return codes.NotFound
 	case errors.Is(err, fsm.ErrFileExists), errors.Is(err, fsm.ErrNameExists),
 		errors.Is(err, fsm.ErrChunkExists),
-		// The chunk is already committed with other contents; a retry
-		// cannot succeed, so this is not Aborted (which clients retry).
-		errors.Is(err, fsm.ErrChecksumConflict):
+		// Already committed with other contents: a retry can never
+		// succeed, so this is not Aborted (which clients retry).
+		errors.Is(err, fsm.ErrCommitConflict):
 		return codes.AlreadyExists
 	case errors.Is(err, fsm.ErrInvalidChunkSize), errors.Is(err, fsm.ErrChunkCountMismatch),
 		errors.Is(err, fsm.ErrDuplicateChunkID), errors.Is(err, fsm.ErrFileSizeMismatch),
 		errors.Is(err, fsm.ErrChunkFileMismatch):
 		return codes.InvalidArgument
-	case errors.Is(err, fsm.ErrFileNotCreating), errors.Is(err, fsm.ErrChunksIncomplete),
-		errors.Is(err, fsm.ErrChunkNotCommittable):
+	case errors.Is(err, fsm.ErrChunksIncomplete), errors.Is(err, fsm.ErrChunkNotCommittable):
 		return codes.Aborted
 	default:
 		return codes.Internal
