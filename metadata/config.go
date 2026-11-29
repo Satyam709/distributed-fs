@@ -29,6 +29,10 @@ const (
 	DefaultRepairRescanInterval = 60 * time.Second
 	DefaultDoneJobRetention     = time.Hour
 
+	DefaultUploadLeaseTTL   = time.Hour
+	DefaultGCInterval       = 30 * time.Second
+	DefaultDeleteBatchLimit = 1000
+
 	DefaultHeartbeatTimeout = 1 * time.Second
 	DefaultElectionTimeout  = 5 * time.Second
 	DefaultSnapshotInterval = 30 * time.Second
@@ -64,6 +68,10 @@ const (
 	EnvMetadataMaxRepairAttempts    string = "METADATA_MAX_REPAIR_ATTEMPTS"
 	EnvMetadataRepairRescanInterval string = "METADATA_REPAIR_RESCAN_INTERVAL"
 	EnvMetadataDoneJobRetention     string = "METADATA_DONE_JOB_RETENTION"
+
+	EnvMetadataUploadLeaseTTL   string = "METADATA_UPLOAD_LEASE_TTL"
+	EnvMetadataGCInterval       string = "METADATA_GC_INTERVAL"
+	EnvMetadataDeleteBatchLimit string = "METADATA_DELETE_BATCH_LIMIT"
 )
 
 type NodeConfig struct {
@@ -98,6 +106,13 @@ type NodeConfig struct {
 	MaxRepairAttempts    int           `json:"max_repair_attempts"`
 	RepairRescanInterval time.Duration `json:"repair_rescan_interval"`
 	DoneJobRetention     time.Duration `json:"done_job_retention"`
+
+	// Garbage collection: how long an upload may stay unfinished before it
+	// is deleted, the collector period, and the most chunk deletions one
+	// heartbeat response carries.
+	UploadLeaseTTL   time.Duration `json:"upload_lease_ttl"`
+	GCInterval       time.Duration `json:"gc_interval"`
+	DeleteBatchLimit int           `json:"delete_batch_limit"`
 }
 
 func DefaultNodeConfig() NodeConfig {
@@ -122,6 +137,10 @@ func DefaultNodeConfig() NodeConfig {
 		MaxRepairAttempts:    DefaultMaxRepairAttempts,
 		RepairRescanInterval: DefaultRepairRescanInterval,
 		DoneJobRetention:     DefaultDoneJobRetention,
+
+		UploadLeaseTTL:   DefaultUploadLeaseTTL,
+		GCInterval:       DefaultGCInterval,
+		DeleteBatchLimit: DefaultDeleteBatchLimit,
 	}
 }
 
@@ -153,6 +172,8 @@ func (c *NodeConfig) Validate() error {
 		{"RepairJobTimeout", c.RepairJobTimeout},
 		{"RepairRescanInterval", c.RepairRescanInterval},
 		{"DoneJobRetention", c.DoneJobRetention},
+		{"UploadLeaseTTL", c.UploadLeaseTTL},
+		{"GCInterval", c.GCInterval},
 	} {
 		if f.d <= 0 {
 			return fmt.Errorf("config: %s must be positive, got %s", f.name, f.d)
@@ -160,6 +181,9 @@ func (c *NodeConfig) Validate() error {
 	}
 	if c.MaxRepairAttempts <= 0 {
 		return fmt.Errorf("config: MaxRepairAttempts must be positive, got %d", c.MaxRepairAttempts)
+	}
+	if c.DeleteBatchLimit <= 0 {
+		return fmt.Errorf("config: DeleteBatchLimit must be positive, got %d", c.DeleteBatchLimit)
 	}
 	if err := os.MkdirAll(c.RaftDir, 0755); err != nil {
 		return fmt.Errorf("failed to create raft dir %s: %w", c.RaftDir, err)
@@ -227,6 +251,10 @@ func (c *NodeConfig) ApplyJSON(path string) error {
 		MaxRepairAttempts    *int            `json:"max_repair_attempts"`
 		RepairRescanInterval json.RawMessage `json:"repair_rescan_interval"`
 		DoneJobRetention     json.RawMessage `json:"done_job_retention"`
+
+		UploadLeaseTTL   json.RawMessage `json:"upload_lease_ttl"`
+		GCInterval       json.RawMessage `json:"gc_interval"`
+		DeleteBatchLimit *int            `json:"delete_batch_limit"`
 	}
 
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -269,6 +297,9 @@ func (c *NodeConfig) ApplyJSON(path string) error {
 	if raw.MaxRepairAttempts != nil {
 		c.MaxRepairAttempts = *raw.MaxRepairAttempts
 	}
+	if raw.DeleteBatchLimit != nil {
+		c.DeleteBatchLimit = *raw.DeleteBatchLimit
+	}
 
 	if err := applyDurationJSON(raw.SuspectTimeout, &c.SuspectTimeout); err != nil {
 		return fmt.Errorf("config: suspect_timeout: %w", err)
@@ -302,6 +333,12 @@ func (c *NodeConfig) ApplyJSON(path string) error {
 	}
 	if err := applyDurationJSON(raw.DoneJobRetention, &c.DoneJobRetention); err != nil {
 		return fmt.Errorf("config: done_job_retention: %w", err)
+	}
+	if err := applyDurationJSON(raw.UploadLeaseTTL, &c.UploadLeaseTTL); err != nil {
+		return fmt.Errorf("config: upload_lease_ttl: %w", err)
+	}
+	if err := applyDurationJSON(raw.GCInterval, &c.GCInterval); err != nil {
+		return fmt.Errorf("config: gc_interval: %w", err)
 	}
 
 	return nil
@@ -396,6 +433,19 @@ func (c *NodeConfig) ApplyEnv() error {
 	}
 	if err := applyDurationEnv(EnvMetadataDoneJobRetention, &c.DoneJobRetention); err != nil {
 		return err
+	}
+	if err := applyDurationEnv(EnvMetadataUploadLeaseTTL, &c.UploadLeaseTTL); err != nil {
+		return err
+	}
+	if err := applyDurationEnv(EnvMetadataGCInterval, &c.GCInterval); err != nil {
+		return err
+	}
+	if v := os.Getenv(EnvMetadataDeleteBatchLimit); v != "" {
+		parsed, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid env var %s: %w", EnvMetadataDeleteBatchLimit, err)
+		}
+		c.DeleteBatchLimit = parsed
 	}
 	return nil
 }
@@ -518,6 +568,15 @@ func (c *NodeConfig) Default() {
 	}
 	if c.DoneJobRetention <= 0 {
 		c.DoneJobRetention = DefaultDoneJobRetention
+	}
+	if c.UploadLeaseTTL <= 0 {
+		c.UploadLeaseTTL = DefaultUploadLeaseTTL
+	}
+	if c.GCInterval <= 0 {
+		c.GCInterval = DefaultGCInterval
+	}
+	if c.DeleteBatchLimit <= 0 {
+		c.DeleteBatchLimit = DefaultDeleteBatchLimit
 	}
 }
 

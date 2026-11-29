@@ -1,16 +1,42 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/raft"
+	pb "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	"github.com/satyam709/distributed-fs/internal/logging"
 	"github.com/satyam709/distributed-fs/metadata/fsm"
+	"github.com/satyam709/distributed-fs/metadata/scheduler"
+	"github.com/satyam709/distributed-fs/metadata/watcher"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestHeartbeat_CarriesDeleteInstructions(t *testing.T) {
+	h := newSingleNodeHandler(t)
+	h.deps.Scheduler = scheduler.NewRepairScheduler(nil, h.deps.FSM, nil, nil, scheduler.SchedulerConfig{})
+	h.deps.Watcher = watcher.NewNodeWatcher(h.deps.FSM, nil, nil, watcher.WatcherConfig{})
+	h.deps.DeleteBatchLimit = 1
+	registerNode(t, h, "node-a", "10.0.0.1:4000")
+	ctx := context.Background()
+	for _, name := range []string{"x", "y"} {
+		_, err := h.DeleteFile(ctx, &pb.DeleteFileRequest{FileId: createCompleteFile(t, h, name)})
+		require.NoError(t, err)
+	}
+
+	resp, err := h.Heartbeat(ctx, &pb.HeartbeatRequest{NodeId: "node-a"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ck-x"}, resp.GetDeleteChunkIds(), "capped at DeleteBatchLimit")
+
+	h.deps.DeleteBatchLimit = 10
+	resp, err = h.Heartbeat(ctx, &pb.HeartbeatRequest{NodeId: "node-a"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ck-x", "ck-y"}, resp.GetDeleteChunkIds())
+}
 
 func TestBuildRepairInstructions_IncludesSourceAndTargetAddresses(t *testing.T) {
 	m := fsm.NewEmptyMetadataFsm(logging.NewCLogger())

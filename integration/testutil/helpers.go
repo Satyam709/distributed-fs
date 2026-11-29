@@ -149,6 +149,10 @@ func StartTestCluster(t TB, numStorage int) *TestCluster {
 		MaxRepairAttempts:    metadata.DefaultMaxRepairAttempts,
 		RepairRescanInterval: testRepairRescanInterval,
 		DoneJobRetention:     metadata.DefaultDoneJobRetention,
+
+		UploadLeaseTTL:   metadata.DefaultUploadLeaseTTL,
+		GCInterval:       metadata.DefaultGCInterval,
+		DeleteBatchLimit: metadata.DefaultDeleteBatchLimit,
 	}
 
 	app, err := metadata.NewMetadataApp(metaCfg)
@@ -280,6 +284,10 @@ func StartMultiMetadataCluster(t TB, numNodes int) *MultiMetaCluster {
 			MaxRepairAttempts:    metadata.DefaultMaxRepairAttempts,
 			RepairRescanInterval: metadata.DefaultRepairRescanInterval,
 			DoneJobRetention:     metadata.DefaultDoneJobRetention,
+
+			UploadLeaseTTL:   metadata.DefaultUploadLeaseTTL,
+			GCInterval:       metadata.DefaultGCInterval,
+			DeleteBatchLimit: metadata.DefaultDeleteBatchLimit,
 		}
 
 		app, err := metadata.NewMetadataApp(metaCfg)
@@ -549,6 +557,10 @@ func BuildMetaConfig(nodeID, raftAddr, raftDir string, bootstrap bool, replicati
 		MaxRepairAttempts:    metadata.DefaultMaxRepairAttempts,
 		RepairRescanInterval: testRepairRescanInterval,
 		DoneJobRetention:     metadata.DefaultDoneJobRetention,
+
+		UploadLeaseTTL:   metadata.DefaultUploadLeaseTTL,
+		GCInterval:       metadata.DefaultGCInterval,
+		DeleteBatchLimit: metadata.DefaultDeleteBatchLimit,
 	}
 }
 

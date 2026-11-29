@@ -97,7 +97,7 @@ func TestHandleCmdEvictChunkFromNode(t *testing.T) {
 			assertPost: func(t *testing.T, m *MetadataFSM) {},
 		},
 		{
-			name: "node not in replicas",
+			name: "node not in replicas is a no-op",
 			setup: func(m *MetadataFSM) {
 				seedFile(t, m, "f1", "b.bin", []string{"ck-1"})
 				m.chunkRegistry["ck-1"].Replicas = []string{"n1", "n2"}
@@ -105,7 +105,7 @@ func TestHandleCmdEvictChunkFromNode(t *testing.T) {
 			req: CommandEvictChunkFromNode{
 				ChunkID: "ck-1", NodeID: "n3", EvictedAt: now, Reason: "test",
 			},
-			wantErr: true,
+			wantErr: false,
 			assertPost: func(t *testing.T, m *MetadataFSM) {
 				c, _ := m.GetChunk("ck-1")
 				assert.Len(t, c.Replicas, 2, "replicas must be unchanged")

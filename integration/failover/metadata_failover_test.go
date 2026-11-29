@@ -761,6 +761,10 @@ func TestRedirectTrailer_UsesAdvertisedAddrs(t *testing.T) {
 			MaxRepairAttempts:    metadata.DefaultMaxRepairAttempts,
 			RepairRescanInterval: metadata.DefaultRepairRescanInterval,
 			DoneJobRetention:     metadata.DefaultDoneJobRetention,
+
+			UploadLeaseTTL:   metadata.DefaultUploadLeaseTTL,
+			GCInterval:       metadata.DefaultGCInterval,
+			DeleteBatchLimit: metadata.DefaultDeleteBatchLimit,
 		})
 		if err != nil {
 			t.Fatalf("NewMetadataApp %d: %v", i, err)

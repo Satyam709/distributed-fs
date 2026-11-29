@@ -27,7 +27,8 @@ type repairState struct {
 
 // loadRepairState reads chunkID and its classified replicas. ok is false
 // when the chunk is unknown or not complete: only complete chunks are
-// repaired (an allocated chunk has no replicas yet by design).
+// repaired (an allocated chunk has no replicas yet by design, and a
+// deleting one is no longer wanted).
 func (rs *RepairScheduler) loadRepairState(chunkID string) (st repairState, ok bool) {
 	chunk, err := rs.fsm.GetChunk(chunkID)
 	if err != nil || chunk.Status != fsm.ChunkStatusComplete {
@@ -38,6 +39,13 @@ func (rs *RepairScheduler) loadRepairState(chunkID string) (st repairState, ok b
 		return repairState{}, false
 	}
 	return repairState{chunk: chunk, replicas: replicas}, true
+}
+
+// unwanted reports whether chunkID belongs to a deleted file: the chunk is
+// deleting or already purged. Its repair jobs have no deficit to cover.
+func (rs *RepairScheduler) unwanted(chunkID string) bool {
+	chunk, err := rs.fsm.GetChunk(chunkID) // the only error is ErrChunkNotFound
+	return err != nil || chunk.Status == fsm.ChunkStatusDeleting
 }
 
 // deficit is how many more durable replicas the chunk needs once the given
@@ -127,7 +135,11 @@ func (rs *RepairScheduler) isSource(chunkID, nodeID string) bool {
 func (rs *RepairScheduler) retry(job fsm.RepairJob, now time.Time) {
 	st, ok := rs.loadRepairState(job.ChunkID)
 	if !ok {
-		rs.abandon(job, now, "chunk is no longer repairable")
+		if rs.unwanted(job.ChunkID) {
+			rs.closeUnneeded(job, now)
+		} else {
+			rs.abandon(job, now, "chunk is no longer repairable")
+		}
 		return
 	}
 	if len(st.replicas.Sources) == 0 {
@@ -157,6 +169,13 @@ func (rs *RepairScheduler) retry(job fsm.RepairJob, now time.Time) {
 		SourceNode: rs.selectSource(st),
 		TargetNode: targets[0].NodeID,
 	}))
+}
+
+// closeUnneeded marks done a job whose chunk's file was deleted (see
+// unwanted).
+func (rs *RepairScheduler) closeUnneeded(job fsm.RepairJob, now time.Time) {
+	rs.logger.Info("closing repair job: the chunk's file was deleted", "jobID", job.JobID, "chunkID", job.ChunkID)
+	rs.logTransitionErr(job, rs.transition(job, now, fsm.CommandUpdateRepairJob{Status: fsm.RepairStatusDone}))
 }
 
 // abandon gives up on a job. If that leaves the chunk with neither a

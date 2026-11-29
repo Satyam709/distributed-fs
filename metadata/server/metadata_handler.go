@@ -35,6 +35,9 @@ type HandlerDeps struct {
 	TargetPlacement   placement.PlacementStrategy
 	Logger            *logging.CLogger
 	ReplicationFactor int
+	// DeleteBatchLimit caps the chunk deletions one heartbeat response
+	// carries; <= 0 means no cap.
+	DeleteBatchLimit int
 }
 
 type MetadataServiceHandler struct {

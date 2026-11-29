@@ -155,6 +155,48 @@ func TestApplyEnv_RejectsBadMaxRepairAttempts(t *testing.T) {
 	assert.Error(t, cfg.ApplyEnv())
 }
 
+func TestGCDefaults(t *testing.T) {
+	cfg := DefaultNodeConfig()
+	assert.Equal(t, time.Hour, cfg.UploadLeaseTTL)
+	assert.Equal(t, 30*time.Second, cfg.GCInterval)
+	assert.Equal(t, 1000, cfg.DeleteBatchLimit)
+}
+
+func TestApplyJSON_ReadsGCSettings(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	require.NoError(t, os.WriteFile(configPath, []byte(`{
+		"upload_lease_ttl": "10m",
+		"gc_interval": "5s",
+		"delete_batch_limit": 50
+	}`), 0644))
+
+	cfg := DefaultNodeConfig()
+	require.NoError(t, cfg.ApplyJSON(configPath))
+
+	assert.Equal(t, 10*time.Minute, cfg.UploadLeaseTTL)
+	assert.Equal(t, 5*time.Second, cfg.GCInterval)
+	assert.Equal(t, 50, cfg.DeleteBatchLimit)
+}
+
+func TestApplyEnv_ReadsGCSettings(t *testing.T) {
+	t.Setenv(EnvMetadataUploadLeaseTTL, "2h")
+	t.Setenv(EnvMetadataGCInterval, "1m")
+	t.Setenv(EnvMetadataDeleteBatchLimit, "200")
+
+	cfg := DefaultNodeConfig()
+	require.NoError(t, cfg.ApplyEnv())
+
+	assert.Equal(t, 2*time.Hour, cfg.UploadLeaseTTL)
+	assert.Equal(t, time.Minute, cfg.GCInterval)
+	assert.Equal(t, 200, cfg.DeleteBatchLimit)
+}
+
+func TestApplyEnv_RejectsBadDeleteBatchLimit(t *testing.T) {
+	t.Setenv(EnvMetadataDeleteBatchLimit, "lots")
+	cfg := DefaultNodeConfig()
+	assert.Error(t, cfg.ApplyEnv())
+}
+
 func TestRaftAdvertiseAddr(t *testing.T) {
 	cfg := NodeConfig{RaftAddr: "0.0.0.0:5001"}
 	assert.Equal(t, "0.0.0.0:5001", cfg.RaftAdvertiseAddr())

@@ -21,6 +21,10 @@ const (
 	ChunkStatusAllocated ChunkStatus = "allocated"
 	ChunkStatusComplete  ChunkStatus = "complete"
 	ChunkStatusLost      ChunkStatus = "lost"
+	// ChunkStatusDeleting: the owning file was deleted and the chunk's
+	// replicas are being removed from their storage nodes. The chunk is
+	// dropped from the registry once its last replica is evicted.
+	ChunkStatusDeleting ChunkStatus = "deleting"
 )
 
 // NodeStatus represents the health state of a storage node.

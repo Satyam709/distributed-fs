@@ -1220,10 +1220,13 @@ func (x *HeartbeatRequest) GetChunkCount() int32 {
 
 // response may carry repair instructions piggybacked
 type HeartbeatResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RepairJobs    []*RepairInstruction   `protobuf:"bytes,1,rep,name=repair_jobs,json=repairJobs,proto3" json:"repair_jobs,omitempty"` // empty if nothing to do
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	RepairJobs []*RepairInstruction   `protobuf:"bytes,1,rep,name=repair_jobs,json=repairJobs,proto3" json:"repair_jobs,omitempty"` // empty if nothing to do
+	// Chunks of deleted files the node should delete from its disk. A batch is
+	// capped; the rest follow on later heartbeats. Repeats are harmless.
+	DeleteChunkIds []string `protobuf:"bytes,2,rep,name=delete_chunk_ids,json=deleteChunkIds,proto3" json:"delete_chunk_ids,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *HeartbeatResponse) Reset() {
@@ -1259,6 +1262,13 @@ func (*HeartbeatResponse) Descriptor() ([]byte, []int) {
 func (x *HeartbeatResponse) GetRepairJobs() []*RepairInstruction {
 	if x != nil {
 		return x.RepairJobs
+	}
+	return nil
+}
+
+func (x *HeartbeatResponse) GetDeleteChunkIds() []string {
+	if x != nil {
+		return x.DeleteChunkIds
 	}
 	return nil
 }
@@ -1802,10 +1812,11 @@ const file_proto_metadata_v1_metadata_proto_rawDesc = "" +
 	"\n" +
 	"free_space\x18\x02 \x01(\x03R\tfreeSpace\x12\x1f\n" +
 	"\vchunk_count\x18\x03 \x01(\x05R\n" +
-	"chunkCount\"Z\n" +
+	"chunkCount\"\x84\x01\n" +
 	"\x11HeartbeatResponse\x12E\n" +
 	"\vrepair_jobs\x18\x01 \x03(\v2$.proto.metadata.v1.RepairInstructionR\n" +
-	"repairJobs\"\xf8\x01\n" +
+	"repairJobs\x12(\n" +
+	"\x10delete_chunk_ids\x18\x02 \x03(\tR\x0edeleteChunkIds\"\xf8\x01\n" +
 	"\x11RepairInstruction\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12\x19\n" +
 	"\bchunk_id\x18\x02 \x01(\tR\achunkId\x12$\n" +

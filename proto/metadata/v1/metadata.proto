@@ -149,6 +149,9 @@ message HeartbeatRequest {
 // response may carry repair instructions piggybacked
 message HeartbeatResponse {
   repeated RepairInstruction repair_jobs = 1; // empty if nothing to do
+  // Chunks of deleted files the node should delete from its disk. A batch is
+  // capped; the rest follow on later heartbeats. Repeats are harmless.
+  repeated string delete_chunk_ids = 2;
 }
 
 //HeartbeatResponse carries RepairInstruction — repair jobs are piggybacked on heartbeats,

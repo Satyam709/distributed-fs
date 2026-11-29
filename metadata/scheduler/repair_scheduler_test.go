@@ -922,3 +922,75 @@ func TestRetryDelay(t *testing.T) {
 		assert.Equal(t, want, retryDelay(attempts), "attempts=%d", attempts)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Deleted files
+// ---------------------------------------------------------------------------
+
+func (h *harness) deleteFileOf(chunkID string) {
+	h.t.Helper()
+	h.apply(fsm.CmdDeleteFile, fsm.CommandDeleteFile{FileID: "file-" + chunkID, UpdatedAt: t0})
+}
+
+func TestRescan_IgnoresDeletingChunks(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a") // under-replicated
+	h.completeChunk("c2", "b") // its only holder dies
+	h.killNode("b")
+	h.deleteFileOf("c1")
+	h.deleteFileOf("c2")
+
+	h.rs.Tick()
+	h.rs.ScheduleRepairForChunk("c1")
+
+	assert.Empty(t, h.prop.ofType(fsm.CmdCreateRepairJob), "a deleting chunk is not repaired")
+	assert.Empty(t, h.prop.ofType(fsm.CmdMarkChunkLost), "a deleting chunk is never lost")
+}
+
+func TestTriggerRepair_PurgesDeletingChunksOfDeadNode(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b")
+	h.deleteFileOf("c1")
+	h.apply(fsm.CmdEvictChunkFromNode, fsm.CommandEvictChunkFromNode{ChunkID: "c1", NodeID: "a", EvictedAt: t0})
+	h.killNode("b") // the last holder dies before deleting its copy
+
+	h.rs.TriggerRepair("b")
+
+	_, err := h.fsm.GetChunk("c1")
+	assert.ErrorIs(t, err, fsm.ErrChunkNotFound)
+	_, err = h.fsm.GetFile("file-c1")
+	assert.ErrorIs(t, err, fsm.ErrFileNotFound)
+	assert.Empty(t, h.prop.ofType(fsm.CmdCreateRepairJob))
+}
+
+func TestTick_ClosesActiveJobsOfDeletingChunk(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a")
+	h.createJob("pending", "c1", "a", "b")
+	h.createJob("running", "c1", "a", "c")
+	h.setJob("running", fsm.CommandUpdateRepairJob{Status: fsm.RepairStatusInProgress, DispatchedAt: t0, UpdatedAt: t0})
+	h.deleteFileOf("c1")
+
+	assert.Empty(t, h.rs.DispatchForNode("a"), "a deleting chunk is not copied")
+
+	h.rs.Tick()
+
+	assert.Equal(t, fsm.RepairStatusDone, h.job("pending").Status)
+	assert.Equal(t, fsm.RepairStatusDone, h.job("running").Status)
+	assert.Empty(t, h.fsm.ActiveRepairJobs("c1"))
+	assert.Empty(t, h.prop.ofType(fsm.CmdCreateRepairJob))
+}
+
+func TestTick_ClosesFailedJobOfDeletedChunk(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a")
+	h.createJob("j1", "c1", "a", "b")
+	h.failJobTimes("j1", 1)
+	h.deleteFileOf("c1")
+
+	h.clock.Set(t0.Add(time.Minute))
+	h.rs.Tick()
+
+	assert.Equal(t, fsm.RepairStatusDone, h.job("j1").Status, "no deficit: the chunk is being deleted")
+	assert.Empty(t, h.prop.ofType(fsm.CmdCreateRepairJob))
+}

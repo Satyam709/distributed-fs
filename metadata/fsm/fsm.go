@@ -773,17 +773,25 @@ func (mfsm *MetadataFSM) handleCmdCommitFile(req CommandCommitFile) error {
 	return nil
 }
 
-// handleCmdDeleteFile marks a file as deleted. The actual eviction of
-// chunk replicas from storage nodes is handled asynchronously by the
-// RepairScheduler / eviction queue — this handler only updates the
-// canonical metadata state.
+// handleCmdDeleteFile deletes a creating or complete file: the file is
+// marked deleted and its name freed at once. Each of its chunks that has
+// replicas becomes deleting, so its holders are told to delete it on their
+// heartbeats (see DeletionsForNode) and it is purged when its last replica
+// is evicted. A chunk without replicas is purged right away, and the file
+// record goes with its last chunk. Deleting a deleted or unknown file
+// returns ErrFileNotFound.
 func (mfsm *MetadataFSM) handleCmdDeleteFile(req CommandDeleteFile) error {
+	mfsm.crMutex.Lock()
+	defer mfsm.crMutex.Unlock()
 	mfsm.fiMutex.Lock()
 	defer mfsm.fiMutex.Unlock()
 
 	file, err := mfsm.fileLocked(req.FileID)
 	if err != nil {
-		return errors.Join(errors.New("cmdDeleteFile: "), err)
+		return fmt.Errorf("cmdDeleteFile: %w: %s", err, req.FileID)
+	}
+	if file.Status == FileStatusDeleted {
+		return fmt.Errorf("cmdDeleteFile: %w: %s is already deleted", ErrFileNotFound, req.FileID)
 	}
 
 	file.Status = FileStatusDeleted
@@ -792,7 +800,34 @@ func (mfsm *MetadataFSM) handleCmdDeleteFile(req CommandDeleteFile) error {
 	if mfsm.nameIndex[file.Filename] == file.FileID {
 		delete(mfsm.nameIndex, file.Filename)
 	}
+	for _, cid := range file.ChunkIDs {
+		chunk, ok := mfsm.chunkRegistry[cid]
+		if !ok || chunk.FileID != file.FileID {
+			continue
+		}
+		if len(chunk.Replicas) == 0 {
+			delete(mfsm.chunkRegistry, cid)
+			continue
+		}
+		chunk.Status = ChunkStatusDeleting
+	}
+	mfsm.purgeDeletedFileLocked(file.FileID)
 	return nil
+}
+
+// purgeDeletedFileLocked drops the record of a deleted file once none of
+// its chunks remains in the registry. crMutex and fiMutex must be held.
+func (mfsm *MetadataFSM) purgeDeletedFileLocked(fileID string) {
+	file, ok := mfsm.fileIndex[fileID]
+	if !ok || file.Status != FileStatusDeleted {
+		return
+	}
+	for _, cid := range file.ChunkIDs {
+		if chunk, ok := mfsm.chunkRegistry[cid]; ok && chunk.FileID == fileID {
+			return
+		}
+	}
+	delete(mfsm.fileIndex, fileID)
 }
 
 // handleCmdCommitChunk finalises a chunk after replication is confirmed.
@@ -891,31 +926,43 @@ func (mfsm *MetadataFSM) normalizeReplicaNodeIDsLocked(rawIDs []string) []string
 
 // handleCmdEvictChunkFromNode removes a single node from a chunk's
 // replica list. This is used during reconciliation (stale replica),
-// corruption reporting, or node death clean-up. The replica slice is
-// replaced, never edited in place (copy-on-write).
+// corruption reporting, node death clean-up and deletion. The replica
+// slice is replaced, never edited in place (copy-on-write). Evicting a
+// node that holds no replica is a no-op, so repeated evictions are safe.
+//
+// A deleting chunk left with no replica is purged from the registry, and
+// its file record with it once the file has no chunk left.
 func (mfsm *MetadataFSM) handleCmdEvictChunkFromNode(req CommandEvictChunkFromNode) error {
 	mfsm.crMutex.Lock()
 	defer mfsm.crMutex.Unlock()
 
 	chunk, err := mfsm.chunkLocked(req.ChunkID)
 	if err != nil {
-		return errors.Join(errors.New("cmdEvictChunk: "), err)
+		return fmt.Errorf("cmdEvictChunk: %w: %s", err, req.ChunkID)
 	}
 
 	idx := slices.Index(chunk.Replicas, req.NodeID)
 	if idx == -1 {
-		return errors.New("cmdEvictChunk: chunk not present on node")
+		return nil
 	}
 	replicas := make([]string, 0, len(chunk.Replicas)-1)
 	replicas = append(replicas, chunk.Replicas[:idx]...)
 	replicas = append(replicas, chunk.Replicas[idx+1:]...)
 	chunk.Replicas = replicas
+
+	if chunk.Status == ChunkStatusDeleting && len(replicas) == 0 {
+		delete(mfsm.chunkRegistry, chunk.ChunkID)
+		mfsm.fiMutex.Lock()
+		mfsm.purgeDeletedFileLocked(chunk.FileID)
+		mfsm.fiMutex.Unlock()
+	}
 	return nil
 }
 
 // handleCmdMarkChunkLost marks a chunk as permanently lost.
 // This is the terminal state when repair has been exhausted and no
-// live replicas remain.
+// live replicas remain. A deleting chunk is left alone: it is no longer
+// wanted, so it cannot be lost, and it must stay purgeable.
 func (mfsm *MetadataFSM) handleCmdMarkChunkLost(req CommandMarkChunkLost) error {
 	mfsm.crMutex.Lock()
 	defer mfsm.crMutex.Unlock()
@@ -923,6 +970,9 @@ func (mfsm *MetadataFSM) handleCmdMarkChunkLost(req CommandMarkChunkLost) error 
 	chunk, err := mfsm.chunkLocked(req.ChunkID)
 	if err != nil {
 		return errors.Join(errors.New("cmdMarkChunkLost: "), err)
+	}
+	if chunk.Status == ChunkStatusDeleting {
+		return nil
 	}
 	chunk.Status = ChunkStatusLost
 	return nil
@@ -1003,7 +1053,9 @@ func (mfsm *MetadataFSM) handleCmdPruneRepairJobs(req CommandPruneRepairJobs) er
 
 // handleCmdAddChunkReplica adds a single node to a chunk's replica list.
 // This is used after a successful repair to register the new replica.
-// The operation is idempotent — if the node is already present, it's a no-op.
+// A repair that lands on a deleting chunk is recorded too, so the new
+// holder is told to delete its copy. The operation is idempotent — if
+// the node is already present, it's a no-op.
 // The replica slice is replaced, never appended in place (copy-on-write).
 func (mfsm *MetadataFSM) handleCmdAddChunkReplica(req CommandAddChunkReplica) error {
 	mfsm.crMutex.Lock()
@@ -1075,6 +1127,22 @@ func (mfsm *MetadataFSM) GetFile(fileID string) (*FileRecord, error) {
 	}
 	c := file.Clone()
 	return &c, nil
+}
+
+// ExpiredUploads returns the sorted IDs of the files still being uploaded
+// (status creating) that were created before the given time.
+func (mfsm *MetadataFSM) ExpiredUploads(before time.Time) []string {
+	mfsm.fiMutex.RLock()
+	defer mfsm.fiMutex.RUnlock()
+
+	var ids []string
+	for id, file := range mfsm.fileIndex {
+		if file.Status == FileStatusCreating && file.CreatedAt.Before(before) {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 // GetFileByName returns a clone of the non-deleted file that owns the given
@@ -1266,6 +1334,19 @@ func (mfsm *MetadataFSM) GetChunksByNode(nodeID string) ([]string, error) {
 // ListChunkIDs returns the sorted IDs of all chunks with the given status.
 func (mfsm *MetadataFSM) ListChunkIDs(status ChunkStatus) []string {
 	return mfsm.filterChunkIDs(func(c *ChunkRecord) bool { return c.Status == status })
+}
+
+// DeletionsForNode returns the sorted IDs of up to limit deleting chunks
+// that nodeID still holds: the replicas it should delete. limit <= 0 means
+// no limit.
+func (mfsm *MetadataFSM) DeletionsForNode(nodeID string, limit int) []string {
+	ids := mfsm.filterChunkIDs(func(c *ChunkRecord) bool {
+		return c.Status == ChunkStatusDeleting && slices.Contains(c.Replicas, nodeID)
+	})
+	if limit > 0 && len(ids) > limit {
+		ids = ids[:limit]
+	}
+	return ids
 }
 
 // filterChunkIDs returns the sorted IDs of the chunks matching keep.

@@ -315,7 +315,8 @@ func (rs *RepairScheduler) repairNode(ctx context.Context, nodeID string) {
 // DispatchForNode hands up to maxDispatchPerHeartbeat of the node's pending
 // jobs to it: each is marked in-progress and returned so the heartbeat
 // response can carry it. A job is returned only if this call moved it, so
-// concurrent heartbeats never dispatch a job twice.
+// concurrent heartbeats never dispatch a job twice. Jobs for chunks of
+// deleted files are held back for the tick loop to close.
 func (rs *RepairScheduler) DispatchForNode(nodeID string) []fsm.RepairJob {
 	pending, err := rs.fsm.GetPendingJobsForNode(nodeID)
 	if err != nil {
@@ -328,6 +329,9 @@ func (rs *RepairScheduler) DispatchForNode(nodeID string) []fsm.RepairJob {
 	for _, job := range pending {
 		if len(dispatched) == maxDispatchPerHeartbeat {
 			break
+		}
+		if rs.unwanted(job.ChunkID) {
+			continue
 		}
 		upd := fsm.CommandUpdateRepairJob{Status: fsm.RepairStatusInProgress, DispatchedAt: now}
 		if err := rs.transition(job, now, upd); err != nil {
@@ -390,15 +394,20 @@ func ignoreConflict(err error) error {
 	return err
 }
 
-// reclaimStalled fails active jobs that can no longer make progress (see
-// stallReason), sending them through the normal retry path, which re-picks
-// their source and target.
+// reclaimStalled closes active jobs for chunks of deleted files,
+// and fails those that can no longer make progress (see stallReason),
+// sending them through the normal retry path, which re-picks their source
+// and target.
 func (rs *RepairScheduler) reclaimStalled(ctx context.Context, now time.Time) {
 	for _, status := range activeStatuses {
 		jobs, _ := rs.fsm.GetJobsByStatus(status)
 		for _, job := range jobs {
 			if rs.stopping(ctx) {
 				return
+			}
+			if rs.unwanted(job.ChunkID) {
+				rs.closeUnneeded(job, now)
+				continue
 			}
 			reason, delayed := rs.stallReason(job, now)
 			if reason == "" {

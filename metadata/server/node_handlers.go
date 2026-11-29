@@ -107,7 +107,11 @@ func (h *MetadataServiceHandler) Heartbeat(ctx context.Context, req *pb.Heartbea
 	// 3. Dispatch this node's pending repair jobs on the response.
 	jobs := h.deps.Scheduler.DispatchForNode(req.NodeId)
 	ins := buildRepairInstructions(h.deps.FSM, jobs, h.deps.Logger)
-	return &pb.HeartbeatResponse{RepairJobs: ins}, nil
+	// 4. Tell the node which replicas of deleted files to remove.
+	return &pb.HeartbeatResponse{
+		RepairJobs:     ins,
+		DeleteChunkIds: h.deps.FSM.DeletionsForNode(req.NodeId, h.deps.DeleteBatchLimit),
+	}, nil
 }
 
 // reviveNode proposes CmdMarkNodeAlive for a node that heartbeated while the

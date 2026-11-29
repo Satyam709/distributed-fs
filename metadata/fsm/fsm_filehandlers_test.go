@@ -250,12 +250,26 @@ func TestHandleCmdDeleteFile(t *testing.T) {
 			name: "soft-delete existing file",
 			setup: func(m *MetadataFSM) {
 				seedFile(t, m, "file-1", "doomed.txt", []string{"ck-1"})
+				m.chunkRegistry["ck-1"].Replicas = []string{"n1"}
 			},
 			req:     CommandDeleteFile{FileID: "file-1"},
 			wantErr: false,
 			assertPost: func(t *testing.T, m *MetadataFSM) {
-				f, _ := m.GetFile("file-1")
+				f, err := m.GetFile("file-1")
+				require.NoError(t, err)
 				assert.Equal(t, FileStatusDeleted, f.Status)
+			},
+		},
+		{
+			name: "file without replicas is purged",
+			setup: func(m *MetadataFSM) {
+				seedFile(t, m, "file-1", "doomed.txt", []string{"ck-1"})
+			},
+			req:     CommandDeleteFile{FileID: "file-1"},
+			wantErr: false,
+			assertPost: func(t *testing.T, m *MetadataFSM) {
+				_, err := m.GetFile("file-1")
+				assert.ErrorIs(t, err, ErrFileNotFound)
 			},
 		},
 	}
@@ -314,7 +328,7 @@ func TestCreateFile_NameReusableAfterDelete(t *testing.T) {
 	assert.Equal(t, "f2", got.FileID)
 
 	// Deleting the old file again must not free the new owner's name.
-	require.NoError(t, m.handleCmdDeleteFile(CommandDeleteFile{FileID: "f1"}))
+	require.ErrorIs(t, m.handleCmdDeleteFile(CommandDeleteFile{FileID: "f1"}), ErrFileNotFound)
 	got, err = m.GetFileByName("same.txt")
 	require.NoError(t, err)
 	assert.Equal(t, "f2", got.FileID)
@@ -363,6 +377,7 @@ func TestCommitFile_DeletedNotFound(t *testing.T) {
 	m := newTestFSM(t)
 	seedFile(t, m, "f1", "a", []string{"c1"})
 	m.chunkRegistry["c1"].Status = ChunkStatusComplete
+	m.chunkRegistry["c1"].Replicas = []string{"n1"} // keeps the deleted record around
 	require.NoError(t, m.handleCmdDeleteFile(CommandDeleteFile{FileID: "f1"}))
 
 	err := m.handleCmdCommitFile(CommandCommitFile{FileID: "f1", FileSize: 100})
@@ -402,6 +417,7 @@ func TestFileTimestamps_SetOnCommitAndDelete(t *testing.T) {
 	m := newTestFSM(t)
 	seedFile(t, m, "f1", "a", []string{"c1"})
 	m.chunkRegistry["c1"].Status = ChunkStatusComplete
+	m.chunkRegistry["c1"].Replicas = []string{"n1"} // keeps the deleted record around
 	t1 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	t2 := t1.Add(time.Hour)
 

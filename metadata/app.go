@@ -14,6 +14,7 @@ import (
 	"github.com/satyam709/distributed-fs/internal/logging"
 	"github.com/satyam709/distributed-fs/internal/raftutil"
 	"github.com/satyam709/distributed-fs/metadata/fsm"
+	"github.com/satyam709/distributed-fs/metadata/gc"
 	"github.com/satyam709/distributed-fs/metadata/placement"
 	"github.com/satyam709/distributed-fs/metadata/reconcile"
 	"github.com/satyam709/distributed-fs/metadata/scheduler"
@@ -37,6 +38,7 @@ type MetadataApp struct {
 	watcher    *watcher.NodeWatcher
 	Scheduler  *scheduler.RepairScheduler
 	reconciler *reconcile.Reconciler
+	collector  *gc.Collector
 
 	grpcServer *grpc.Server
 	grpcLis    net.Listener
@@ -175,6 +177,11 @@ func (a *MetadataApp) initWorkers() {
 		},
 	)
 
+	a.collector = gc.NewCollector(a.FSM, proposer, gc.Config{
+		UploadLeaseTTL: a.Config.UploadLeaseTTL,
+		Interval:       a.Config.GCInterval,
+	})
+
 	if a.storageClient == nil {
 		a.storageClient = reconcile.NewThinStorageClient()
 	}
@@ -204,6 +211,7 @@ func (a *MetadataApp) Run(ctx context.Context) error {
 	}
 
 	a.Scheduler.Start(ctx)
+	a.collector.Start(ctx)
 	go a.watcher.Start()
 
 	lis, err := net.Listen("tcp", a.Config.GRPCAddr)
@@ -221,6 +229,7 @@ func (a *MetadataApp) Run(ctx context.Context) error {
 		TargetPlacement:   a.targetPlacement,
 		Logger:            a.logger,
 		ReplicationFactor: a.Config.ReplicationCount(),
+		DeleteBatchLimit:  a.Config.DeleteBatchLimit,
 	}
 	a.grpcServer = server.NewGRPCServer(deps)
 	go func() {
@@ -347,6 +356,7 @@ func (a *MetadataApp) Shutdown(ctx context.Context) error {
 	// holds a handler open while the server drains.
 	a.watcher.Stop()
 	a.Scheduler.Stop()
+	a.collector.Stop()
 	a.reconciler.Stop()
 
 	if a.grpcServer != nil {

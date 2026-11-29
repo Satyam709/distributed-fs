@@ -46,8 +46,10 @@ const (
 	// Marks the FileRecord as complete after validating every chunk.
 	CmdCommitFile MetadataCmdType = 6
 
-	// CmdDeleteFile — triggered by client delete request.
-	// Marks the FileRecord as deleted; chunk eviction happens async.
+	// CmdDeleteFile — triggered by a client delete request, or by the
+	// garbage collector for an upload whose lease expired.
+	// Marks the FileRecord as deleted and its chunks as deleting; storage
+	// nodes are told to delete the replicas on their heartbeats.
 	CmdDeleteFile MetadataCmdType = 7
 
 	// CmdCommitChunk — triggered by storage node after replication.
@@ -55,7 +57,8 @@ const (
 	CmdCommitChunk MetadataCmdType = 8
 
 	// CmdEvictChunkFromNode — triggered by reconciliation or node death.
-	// Removes a node from the chunk's replica list.
+	// Removes a node from the chunk's replica list; a deleting chunk left
+	// with no replica is purged, and so is its file once no chunk remains.
 	CmdEvictChunkFromNode MetadataCmdType = 9
 
 	// CmdMarkChunkLost — triggered when repair is exhausted.
@@ -169,7 +172,8 @@ type CommandCommitFile struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-// CommandDeleteFile marks a file as deleted. Chunk eviction is async.
+// CommandDeleteFile marks a creating or complete file as deleted. Chunks
+// with replicas become deleting; the rest are dropped at once.
 type CommandDeleteFile struct {
 	FileID    string    `json:"file_id"`
 	UpdatedAt time.Time `json:"updated_at"`
