@@ -161,19 +161,30 @@ func TestWorker_TakeDeletesKeepsCopyNeededSinceApply(t *testing.T) {
 }
 
 func TestWorker_TakeDeletesKeepsCopyOfLostChunk(t *testing.T) {
-	h, w := surplusDelete(t)
-	for _, n := range []string{"a", "b"} {
-		h.apply(fsm.CmdMarkNodeDead, fsm.CommandMarkNodeDead{NodeID: n, UpdatedAt: t0})
-		h.evict("c1", n)
+	// c's surplus copy of c1 is queued for deletion, then a and b die and
+	// c1 is lost. Each case changes the state once more and only then lets
+	// the delete be taken.
+	for name, recoverOn := range map[string]string{
+		"still lost":     "",
+		"recovered on c": "c", // the FSM now lists c's copy
+		"recovered on d": "d", // one alive copy elsewhere: c's is still needed (RF 2)
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, w := surplusDelete(t)
+			for _, n := range []string{"a", "b"} {
+				h.apply(fsm.CmdMarkNodeDead, fsm.CommandMarkNodeDead{NodeID: n, UpdatedAt: t0})
+				h.evict("c1", n)
+			}
+			h.apply(fsm.CmdMarkChunkLost, fsm.CommandMarkChunkLost{ChunkID: "c1"})
+			if recoverOn != "" {
+				h.apply(fsm.CmdMarkChunkRecovered, fsm.CommandMarkChunkRecovered{ChunkID: "c1", NodeID: recoverOn})
+				require.Equal(t, fsm.ChunkStatusComplete, h.chunk("c1").Status)
+			}
+
+			require.Contains(t, w.deletes["c"], "c1", "the delete is still queued")
+			assert.Empty(t, w.TakeDeletes("c", 10), "c's copy is kept")
+		})
 	}
-	h.apply(fsm.CmdMarkChunkLost, fsm.CommandMarkChunkLost{ChunkID: "c1"})
-
-	assert.Empty(t, w.TakeDeletes("c", 10), "lost: c's copy is to be recovered")
-
-	w.SubmitIncremental("c", []string{"c1"}, nil) // recovers c1 on c
-	w.Drain()
-	require.Equal(t, fsm.ChunkStatusComplete, h.chunk("c1").Status)
-	assert.Empty(t, w.TakeDeletes("c", 10))
 }
 
 func TestWorker_TakeDeletesKeepsCopyListedSinceApply(t *testing.T) {

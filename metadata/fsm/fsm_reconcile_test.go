@@ -106,13 +106,20 @@ func TestAddChunkReplica_IgnoresDeadNode(t *testing.T) {
 
 func TestReplicaView_AliveExcludesSuspect(t *testing.T) {
 	m := newTestFSM(t)
-	gcCompleteFile(t, m, "f1", []string{"c1"}, "a", "b")
+	gcCompleteFile(t, m, "f1", []string{"c1"}, "a", "b", "c")
 	applyOK(t, m, CmdMarkNodeSuspect, CommandMarkNodeSuspect{NodeID: "b", UpdatedAt: gcT0})
+	markDead(t, m, "c") // still listed: dead nodes are evicted by the scheduler
 
 	v, err := m.ReplicaView("c1")
 	require.NoError(t, err)
+	assert.Equal(t, []string{"a", "b", "c"}, v.Replicas, "the whole list, whatever the status")
 	assert.Equal(t, 2, v.Durable)
 	assert.Equal(t, 1, v.Alive)
+
+	v.Replicas[0] = "x"
+	ck, err := m.GetChunk("c1")
+	require.NoError(t, err)
+	assert.Equal(t, "a", ck.Replicas[0], "the view does not share FSM state")
 }
 
 func TestCommitChunk_DropsDeadNodesFromCompleteUnion(t *testing.T) {

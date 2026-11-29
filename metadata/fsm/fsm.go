@@ -1323,6 +1323,9 @@ func (mfsm *MetadataFSM) GetChunk(chunkID string) (*ChunkRecord, error) {
 // reads, which may be copied from, and which count toward the
 // replication factor. Dead and unregistered nodes appear nowhere.
 type ReplicaView struct {
+	// Replicas is the chunk's whole replica list, whatever the nodes'
+	// status, read together with the classification below.
+	Replicas []string
 	// Serving holds the replicas on alive or suspect nodes: the ones read
 	// paths hand out.
 	Serving []NodeEntry
@@ -1364,7 +1367,7 @@ func (mfsm *MetadataFSM) ReplicaView(chunkID string) (ReplicaView, error) {
 	mfsm.nrMutex.RLock()
 	defer mfsm.nrMutex.RUnlock()
 
-	var v ReplicaView
+	v := ReplicaView{Replicas: slices.Clone(chunk.Replicas)}
 	for _, nodeID := range chunk.Replicas {
 		node, ok := mfsm.nodeRegistry[nodeID]
 		if !ok {

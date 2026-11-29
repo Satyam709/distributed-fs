@@ -151,12 +151,14 @@ func (r *Reconciler) judge(node fsm.NodeEntry, chunkID string) verdict {
 		}
 		return keepCopy
 	case fsm.ChunkStatusComplete:
-		if slices.Contains(chunk.Replicas, node.NodeID) || len(chunk.Checksum) == 0 {
+		if len(chunk.Checksum) == 0 {
 			return keepCopy
 		}
+		// The listing and the counts come from one consistent read, so a
+		// copy listed meanwhile is never counted toward its own surplus.
 		view, err := r.fsm.ReplicaView(chunkID)
 		switch {
-		case err != nil:
+		case err != nil, slices.Contains(view.Replicas, node.NodeID):
 			return keepCopy
 		case view.Alive >= r.rf:
 			return deleteCopy
