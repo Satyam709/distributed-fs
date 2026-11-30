@@ -71,7 +71,7 @@ pb-lint: check-buf
 	buf lint
 
 install-golangci-lint:
-	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.3
+	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
 
 clean: 
 	@echo "Cleaning project directory..."

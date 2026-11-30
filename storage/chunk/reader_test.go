@@ -42,13 +42,13 @@ func flipByte(t *testing.T, s store.Store, offset int64) {
 	require.NoError(t, err)
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	require.NoError(t, err)
-	defer f.Close()
 	b := make([]byte, 1)
 	_, err = f.ReadAt(b, offset)
 	require.NoError(t, err)
 	b[0] ^= 0xFF
 	_, err = f.WriteAt(b, offset)
 	require.NoError(t, err)
+	require.NoError(t, f.Close())
 }
 
 // readAll drains r, returning the frames read and the first non-EOF error.

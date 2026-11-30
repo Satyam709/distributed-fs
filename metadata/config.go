@@ -156,7 +156,7 @@ func (c *NodeConfig) Validate() error {
 	if c.SuspectTimeout <= 0 || c.DeadTimeout <= 0 || c.WatcherInterval <= 0 {
 		return errors.New("config: SuspectTimeout, DeadTimeout and WatcherInterval must be positive")
 	}
-	if !(c.WatcherInterval < c.SuspectTimeout && c.SuspectTimeout < c.DeadTimeout) {
+	if c.WatcherInterval >= c.SuspectTimeout || c.SuspectTimeout >= c.DeadTimeout {
 		return fmt.Errorf("config: require WatcherInterval (%s) < SuspectTimeout (%s) < DeadTimeout (%s)",
 			c.WatcherInterval, c.SuspectTimeout, c.DeadTimeout)
 	}

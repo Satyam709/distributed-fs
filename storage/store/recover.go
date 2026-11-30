@@ -157,7 +157,7 @@ func metaOfFile(path string) (ChunkMeta, error) {
 	if err != nil {
 		return ChunkMeta{}, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }() // read-only: a close error loses nothing
 	b := NewMetaBuilder()
 	if _, err := io.Copy(b, f); err != nil {
 		return ChunkMeta{}, err

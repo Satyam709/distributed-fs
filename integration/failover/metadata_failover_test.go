@@ -372,7 +372,7 @@ func TestAllMetaNodesCrash_OperationsFail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("raw dial: %v", err)
 	}
-	defer rawConn.Close()
+	defer func() { _ = rawConn.Close() }()
 	rawClient := pb_meta.NewMetadataServiceClient(rawConn)
 
 	shortCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -832,7 +832,7 @@ func TestRedirectTrailer_UsesAdvertisedAddrs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial follower: %v", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	client := pb_meta.NewMetadataServiceClient(conn)
 
 	// The leader registers itself in the FSM asynchronously; poll until the
