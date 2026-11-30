@@ -72,6 +72,9 @@ func TestWorker_OverflowAsksForFullReport(t *testing.T) {
 	h := newHarness(t, 3)
 	h.file("f1", t0, []string{"c1"}, "a", "b", "c")
 	w := NewWorker(h.rec)
+	w.SubmitFull("a", []string{"c1"}, t0)
+	w.Drain()
+	require.False(t, w.NeedsFullReport("a"))
 
 	for i := 0; i <= maxQueuedReports; i++ {
 		w.SubmitIncremental("a", []string{fmt.Sprintf("o%d", i)}, []string{"c1"})
@@ -80,14 +83,29 @@ func TestWorker_OverflowAsksForFullReport(t *testing.T) {
 
 	assert.Equal(t, []string{"a", "b", "c"}, h.chunk("c1").Replicas, "the overflowing queue was dropped")
 	assert.Empty(t, w.TakeDeletes("a", 1000))
-	assert.True(t, w.TakeFullReportRequest("a"))
-	assert.False(t, w.TakeFullReportRequest("a"), "asked once")
+	assert.True(t, w.NeedsFullReport("a"))
+	assert.True(t, w.NeedsFullReport("a"), "asked until one arrives")
 
-	for i := 0; i <= maxQueuedReports; i++ {
-		w.SubmitIncremental("b", nil, nil)
-	}
-	w.SubmitFull("b", nil, t0)
-	assert.False(t, w.TakeFullReportRequest("b"), "a full report answers the request")
+	w.SubmitFull("a", []string{"c1"}, t0)
+	assert.False(t, w.NeedsFullReport("a"), "a full report answers the request")
+}
+
+func TestWorker_FullReportNeededOncePerTerm(t *testing.T) {
+	h := newHarness(t, 3)
+	w := NewWorker(h.rec)
+
+	assert.True(t, w.NeedsFullReport("a"), "none received yet")
+	assert.True(t, w.NeedsFullReport("a"), "asking does not answer")
+	w.SubmitFull("a", nil, t0)
+	assert.False(t, w.NeedsFullReport("a"))
+
+	w.RequestFullReport("a") // e.g. revived from dead
+	assert.True(t, w.NeedsFullReport("a"))
+	w.SubmitFull("a", nil, t0)
+	assert.False(t, w.NeedsFullReport("a"))
+
+	w.Reset() // a new term
+	assert.True(t, w.NeedsFullReport("a"), "reports of the old term do not count")
 }
 
 func TestWorker_DropsEverythingWhenNotLeader(t *testing.T) {

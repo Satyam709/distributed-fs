@@ -37,7 +37,8 @@ type Worker struct {
 	queues   map[string][]report            // node ID → its reports, oldest first
 	ready    []string                       // nodes with queued reports, in service order
 	deletes  map[string]map[string]struct{} // node ID → chunks it should delete
-	needFull map[string]struct{}            // nodes whose queue overflowed
+	hadFull  map[string]struct{}            // nodes that sent a full report since the last Reset
+	needFull map[string]struct{}            // nodes asked for another one (overflow, revival)
 
 	wake   chan struct{} // capacity 1
 	cancel context.CancelFunc
@@ -50,6 +51,7 @@ func NewWorker(r *Reconciler) *Worker {
 		rec:      r,
 		queues:   make(map[string][]report),
 		deletes:  make(map[string]map[string]struct{}),
+		hadFull:  make(map[string]struct{}),
 		needFull: make(map[string]struct{}),
 		wake:     make(chan struct{}, 1),
 	}
@@ -97,13 +99,14 @@ func (w *Worker) SubmitIncremental(nodeID string, added, removed []string) {
 
 // SubmitFull queues a full report from nodeID (see Reconciler.ApplyFull).
 // It supersedes the node's queued reports and pending deletes, which it
-// covers.
+// covers, and answers any request for a full report.
 func (w *Worker) SubmitFull(nodeID string, all []string, reportTime time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.dropQueueLocked(nodeID)
 	delete(w.deletes, nodeID)
 	delete(w.needFull, nodeID)
+	w.hadFull[nodeID] = struct{}{}
 	w.enqueueLocked(nodeID, report{full: true, all: slices.Clone(all), reportTime: reportTime})
 }
 
@@ -150,17 +153,29 @@ func (w *Worker) takePending(nodeID string, n int) []string {
 	return ids
 }
 
-// TakeFullReportRequest reports, once, whether nodeID must send a full
-// report because its queued reports overflowed.
-func (w *Worker) TakeFullReportRequest(nodeID string) bool {
+// RequestFullReport asks nodeID for a full report, e.g. because it was
+// revived from dead and its evicted replicas must be restored.
+func (w *Worker) RequestFullReport(nodeID string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	_, ok := w.needFull[nodeID]
-	delete(w.needFull, nodeID)
-	return ok
+	w.needFull[nodeID] = struct{}{}
 }
 
-// Reset drops every queued report, pending delete and full-report request.
+// NeedsFullReport reports whether nodeID must send a full report: it has
+// sent none since the last Reset (reports queued under an earlier leader
+// were dropped although the node had them acknowledged), its queued
+// reports overflowed, or one was requested. It stays true until SubmitFull
+// receives one, so a request lost with its response is made again.
+func (w *Worker) NeedsFullReport(nodeID string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, had := w.hadFull[nodeID]
+	_, need := w.needFull[nodeID]
+	return !had || need
+}
+
+// Reset drops every queued report, pending delete and full-report record:
+// every node is asked for a full report again.
 func (w *Worker) Reset() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -168,6 +183,7 @@ func (w *Worker) Reset() {
 	clear(w.queues)
 	w.ready = nil
 	clear(w.deletes)
+	clear(w.hadFull)
 	clear(w.needFull)
 }
 

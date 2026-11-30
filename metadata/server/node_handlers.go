@@ -100,19 +100,17 @@ func (h *MetadataServiceHandler) Heartbeat(ctx context.Context, req *pb.Heartbea
 	// 1b. A heartbeat from a suspect or dead node revives it. A dead node's
 	// replicas were evicted, so it is asked for a full block report to
 	// restore them, and the deletes decided before it died are dropped.
-	// The first heartbeat of a leadership term asks for one too: reports
-	// queued under an earlier leader were dropped although the node had
-	// them acknowledged.
-	requestFull := count == 1
 	if node.Status == fsm.NodeStatusDead {
 		h.deps.Reports.DropDeletes(req.NodeId)
 	}
 	if node.Status == fsm.NodeStatusSuspect || node.Status == fsm.NodeStatusDead {
-		revived := h.reviveNode(req.NodeId)
-		requestFull = requestFull || (revived && node.Status == fsm.NodeStatusDead)
+		if h.reviveNode(req.NodeId) && node.Status == fsm.NodeStatusDead {
+			h.deps.Reports.RequestFullReport(req.NodeId)
+		}
 	}
 	// 1c. Queue the block report; it is applied in the background, after
-	// the revival, so the node is judged alive.
+	// the revival, so the node is judged alive. A full report answers any
+	// request for one.
 	h.submitBlockReport(req, receivedAt)
 	// 2. Every 10th heartbeat: propose CmdUpdateNodeSpace
 	if count%10 == 0 {
@@ -129,13 +127,15 @@ func (h *MetadataServiceHandler) Heartbeat(ctx context.Context, req *pb.Heartbea
 	limit := h.deps.DeleteBatchLimit
 	deleting := h.deps.FSM.DeletionsForNode(req.NodeId, limit)
 	deletes := mergeDeletes(limit, deleting, h.deps.Reports.TakeDeletes(req.NodeId, limit-len(deleting)))
-	// 5. Ask for a full report as decided above, or when the node's queued
-	// reports overflowed.
-	overflowed := h.deps.Reports.TakeFullReportRequest(req.NodeId)
+	// 5. Ask for a full report until one arrives: none was received in this
+	// leadership term (reports queued under an earlier leader were dropped
+	// although the node had them acknowledged), the node was revived from
+	// dead, or its queued reports overflowed. Repeating the request on
+	// every response means a lost response cannot lose it.
 	return &pb.HeartbeatResponse{
 		RepairJobs:        ins,
 		DeleteChunkIds:    deletes,
-		RequestFullReport: requestFull || overflowed,
+		RequestFullReport: h.deps.Reports.NeedsFullReport(req.NodeId),
 	}, nil
 }
 

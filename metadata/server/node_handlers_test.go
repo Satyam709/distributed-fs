@@ -161,12 +161,21 @@ func TestHeartbeat_RequestsFullReport(t *testing.T) {
 		require.NoError(t, fsm.Propose(h.deps.Raft, mustCommand(t, typ, payload)))
 	}
 
-	resp := heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-a"})
-	assert.True(t, resp.GetRequestFullReport(), "first heartbeat of the term")
-	heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-b"})
+	fullReport := func(nodeID string) *pb.HeartbeatResponse {
+		return heartbeat(t, h, &pb.HeartbeatRequest{NodeId: nodeID, FullReport: true, ReportTimeUnixMs: time.Now().UnixMilli()})
+	}
+
+	// No full report from node-a in this term yet. The request is repeated
+	// until one arrives: a lost response must not lose it.
+	for range 3 {
+		assert.True(t, heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-a"}).GetRequestFullReport(), "none received this term")
+	}
+	assert.False(t, fullReport("node-a").GetRequestFullReport(), "the report answers the request")
+	assert.False(t, heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-a"}).GetRequestFullReport())
+	fullReport("node-b")
 
 	propose(fsm.CmdMarkNodeSuspect, fsm.CommandMarkNodeSuspect{NodeID: "node-a", UpdatedAt: time.Now()})
-	resp = heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-a"})
+	resp := heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-a"})
 	assert.False(t, resp.GetRequestFullReport(), "a suspect node's replicas were never evicted")
 
 	propose(fsm.CmdMarkNodeDead, fsm.CommandMarkNodeDead{NodeID: "node-a", UpdatedAt: time.Now()})
@@ -175,9 +184,8 @@ func TestHeartbeat_RequestsFullReport(t *testing.T) {
 	node, err := h.deps.FSM.GetNode("node-a")
 	require.NoError(t, err)
 	assert.Equal(t, fsm.NodeStatusAlive, node.Status)
-
-	resp = heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-a"})
-	assert.False(t, resp.GetRequestFullReport())
+	assert.True(t, heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-a"}).GetRequestFullReport(), "still asked")
+	assert.False(t, fullReport("node-a").GetRequestFullReport())
 
 	// Reports pile up faster than they are applied: the queue overflows.
 	overflowed := false
@@ -186,6 +194,8 @@ func TestHeartbeat_RequestsFullReport(t *testing.T) {
 		overflowed = resp.GetRequestFullReport()
 	}
 	assert.True(t, overflowed, "an overflowing report queue asks for a full report")
+	assert.True(t, heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-b"}).GetRequestFullReport(), "still asked")
+	assert.False(t, fullReport("node-b").GetRequestFullReport())
 }
 
 func TestRegisterNode_ReportIsAppliedInTheBackground(t *testing.T) {
@@ -221,7 +231,7 @@ func TestHeartbeat_NewTermDropsLeaderLocalState(t *testing.T) {
 	h.mu.Lock()
 	assert.Equal(t, map[string]int{"node-a": 1}, h.heartbeatsCount, "counts restart in the new term")
 	h.mu.Unlock()
-	assert.False(t, heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-a"}).GetRequestFullReport(), "asked once")
+	assert.True(t, heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-a"}).GetRequestFullReport(), "asked until received")
 }
 
 func TestRegisterNode_PendingDeleteIsRecheckedAgainstCurrentState(t *testing.T) {

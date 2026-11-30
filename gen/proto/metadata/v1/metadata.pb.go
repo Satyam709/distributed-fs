@@ -1284,8 +1284,10 @@ type HeartbeatResponse struct {
 	// Chunks of deleted files the node should delete from its disk. A batch is
 	// capped; the rest follow on later heartbeats. Repeats are harmless.
 	DeleteChunkIds []string `protobuf:"bytes,2,rep,name=delete_chunk_ids,json=deleteChunkIds,proto3" json:"delete_chunk_ids,omitempty"`
-	// Set when the node should send a full block report on its next heartbeat,
-	// e.g. after it was revived from dead.
+	// Set when the node should send a full block report on its next heartbeat:
+	// none was received from it under the current leader, it was revived from
+	// dead, or its reports overflowed. Repeated on every response until a full
+	// report arrives.
 	RequestFullReport bool `protobuf:"varint,3,opt,name=request_full_report,json=requestFullReport,proto3" json:"request_full_report,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
