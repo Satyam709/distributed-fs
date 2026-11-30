@@ -25,25 +25,31 @@ type Replicator interface {
 	ReplicatorToNodes(ctx context.Context, chunkId string, targets []string, async bool) ([]string, error)
 }
 
-// MetadataCommitter is the interface for communicating with the metadata node.
-// Used to commit chunk information after successful storage and replication.
-type MetadataCommitter interface {
+// MetadataClient is the subset of the metadata service the storage handler
+// calls: committing chunks after storage and replication, and reporting
+// corrupt replicas found while serving reads.
+type MetadataClient interface {
 	CommitChunk(ctx context.Context, in *pb_meta.CommitChunkRequest, opts ...grpc.CallOption) (*pb_meta.CommitChunkResponse, error)
+	ReportCorruption(ctx context.Context, in *pb_meta.ReportCorruptionRequest, opts ...grpc.CallOption) (*pb_meta.ReportCorruptionResponse, error)
 }
+
+// corruptionReportTimeout bounds the asynchronous ReportCorruption call made
+// after a read finds a corrupt block.
+const corruptionReportTimeout = 5 * time.Second
 
 // StorageServerHandler implements the StorageServiceServer gRPC interface.
 type StorageServerHandler struct {
 	pb_storage.UnimplementedStorageServiceServer
 	Store      store.Store
 	Replicator Replicator
-	MetaClient MetadataCommitter
+	MetaClient MetadataClient
 	NodeID     string
 	logger     *logging.CLogger
 }
 
 // NewStorageServerHandler creates a StorageServer with a component-scoped logger.
 // Returns an error if s is nil.
-func NewStorageServerHandler(s store.Store, logger *logging.CLogger, metaClient MetadataCommitter, nodeID string, r ...Replicator) (*StorageServerHandler, error) {
+func NewStorageServerHandler(s store.Store, logger *logging.CLogger, metaClient MetadataClient, nodeID string, r ...Replicator) (*StorageServerHandler, error) {
 	if s == nil {
 		return nil, errors.New("StorageServer: Store must not be nil")
 	}
@@ -237,13 +243,19 @@ func (s *StorageServerHandler) PutChunk(stream grpc.ClientStreamingServer[pb_sto
 	}
 }
 
-// GetChunk reads the requested chunk from the store and streams it to the client
-// in 32 KiB frames. Each frame carries its own SHA-256 checksum so the client
-// can detect corruption during transit.
+// GetChunk reads the requested chunk from the store and streams it to the
+// client in frames aligned to the chunk's CRC blocks. Every block is verified
+// against its CRC32C before it is sent, and each frame carries its own
+// SHA-256 checksum so the client can detect corruption during transit.
+//
+// A block that fails verification ends the stream with DataLoss; the replica
+// is quarantined and reported to the metadata service, which re-replicates
+// the chunk from a healthy copy.
 //
 // Error codes:
 //   - InvalidArgument — empty chunk_id
 //   - NotFound        — chunk does not exist in the store
+//   - DataLoss        — the stored chunk is corrupt
 //   - Internal        — I/O error while reading / streaming
 func (s *StorageServerHandler) GetChunk(req *pb_storage.GetChunkRequest, stream grpc.ServerStreamingServer[pb_storage.GetChunkResponse]) error {
 	chunkId := req.GetChunkId()
@@ -260,10 +272,14 @@ func (s *StorageServerHandler) GetChunk(req *pb_storage.GetChunkRequest, stream 
 		return status.Error(codes.NotFound, "chunk not found")
 	}
 
-	reader, err := chunk.NewChunkReader(chunkId, s.Store, 0 /* default 32 KiB */)
+	var corrupt chunk.ErrCorruptBlock
+	reader, err := chunk.NewChunkReader(chunkId, s.Store, 0 /* default frame size */)
 	if err != nil {
 		if errors.Is(err, chunk.ErrChunkNotFound) {
 			return status.Error(codes.NotFound, "chunk not found")
+		}
+		if errors.As(err, &corrupt) {
+			return s.handleCorruptChunk(stream.Context(), chunkId, corrupt)
 		}
 		s.logger.Error("GetChunk: failed to create reader", err,
 			slog.String("chunkId", chunkId))
@@ -278,6 +294,9 @@ func (s *StorageServerHandler) GetChunk(req *pb_storage.GetChunkRequest, stream 
 		if nextErr == io.EOF {
 			// All frames delivered; stream is complete.
 			break
+		}
+		if errors.As(nextErr, &corrupt) {
+			return s.handleCorruptChunk(stream.Context(), chunkId, corrupt)
 		}
 		if nextErr != nil {
 			s.logger.Error("GetChunk: reader.Next failed", nextErr,
@@ -307,11 +326,48 @@ func (s *StorageServerHandler) GetChunk(req *pb_storage.GetChunkRequest, stream 
 	return nil
 }
 
+// handleCorruptChunk takes a replica that failed read verification out of
+// service and returns the DataLoss status for the read. The chunk is
+// quarantined before returning, so no later read is served from it, and
+// reported to the metadata service in the background.
+func (s *StorageServerHandler) handleCorruptChunk(ctx context.Context, chunkId string, cause chunk.ErrCorruptBlock) error {
+	s.logger.Error("GetChunk: corrupt replica detected", cause,
+		slog.String("chunkId", chunkId),
+		slog.Int("block", cause.Index),
+	)
+	if err := s.Store.Quarantine(chunkId); err != nil && !errors.Is(err, dfserrors.ErrChunkNotFound) {
+		s.logger.Error("GetChunk: quarantine failed", err, slog.String("chunkId", chunkId))
+	}
+	if s.MetaClient != nil {
+		// The report must outlive this RPC, so it keeps ctx's values but not
+		// its cancellation.
+		go s.reportCorruption(context.WithoutCancel(ctx), chunkId)
+	}
+	return status.Errorf(codes.DataLoss, "chunk %s is corrupt: %v", chunkId, cause)
+}
+
+// reportCorruption tells the metadata service this node's replica of chunkId
+// is corrupt, so it is evicted and re-replicated from a healthy copy.
+func (s *StorageServerHandler) reportCorruption(ctx context.Context, chunkId string) {
+	ctx, cancel := context.WithTimeout(ctx, corruptionReportTimeout)
+	defer cancel()
+	_, err := s.MetaClient.ReportCorruption(ctx, &pb_meta.ReportCorruptionRequest{
+		ChunkId:    chunkId,
+		ReporterId: s.NodeID,
+	})
+	if err != nil {
+		s.logger.Error("GetChunk: corruption report failed", err, slog.String("chunkId", chunkId))
+		return
+	}
+	s.logger.Info("GetChunk: corruption reported", slog.String("chunkId", chunkId))
+}
+
 // DeleteChunk removes a chunk from the store. The operation is idempotent:
 // deleting a non-existent chunk is treated as success (Success=true).
 //
 // Error codes:
 //   - InvalidArgument — empty chunk_id
+//   - Aborted         — the chunk is being committed; retry later
 //   - Internal        — unexpected I/O error during deletion
 func (s *StorageServerHandler) DeleteChunk(req *pb_storage.DeleteChunkRequest, stream grpc.ServerStreamingServer[pb_storage.DeleteChunkResponse]) error {
 	chunkId := req.GetChunkId()
@@ -323,6 +379,9 @@ func (s *StorageServerHandler) DeleteChunk(req *pb_storage.DeleteChunkRequest, s
 	}
 
 	err := s.Store.Delete(chunkId)
+	if errors.Is(err, dfserrors.ErrCommitInProgress) {
+		return status.Errorf(codes.Aborted, "delete chunk: %v", err)
+	}
 	if err != nil && !errors.Is(err, dfserrors.ErrChunkNotFound) {
 		s.logger.Error("DeleteChunk: delete failed", err,
 			slog.String("chunkId", chunkId))

@@ -23,8 +23,8 @@ type DiskStore struct {
 	rootDir string
 
 	// tempDir holds in-progress chunk files. It must be on the same
-	// filesystem as rootDir (Commit renames across them) and must not be
-	// rootDir itself, because Recover purges it.
+	// filesystem as rootDir (Commit renames across them) and must be neither
+	// rootDir nor an ancestor of it, because Recover purges it.
 	tempDir string
 
 	// splitLevel determines the depth of directory sharding for chunk storage.
@@ -40,14 +40,15 @@ type DiskStore struct {
 	capacityLimit uint64
 
 	// mu guards usedSpace, reserved and committing.
-	// Commit holds it only to reserve and to settle; its file I/O runs
-	// outside the lock.
+	// Commit and Quarantine hold it only to claim a chunk id and to settle;
+	// their file I/O runs outside the lock.
 	mu        sync.RWMutex
 	usedSpace uint64
 	// reserved counts bytes of in-flight commits that passed the capacity
 	// check but are not yet part of usedSpace.
 	reserved uint64
-	// committing holds the ids of chunks with a commit in flight.
+	// committing holds the ids of chunks with a commit or quarantine in
+	// flight.
 	committing map[string]struct{}
 
 	logger *logging.CLogger
@@ -89,7 +90,7 @@ func WithRootDir(dir string) DiskStoreOptions {
 }
 
 // WithTempDir sets the directory for in-progress chunk files. It defaults to
-// <rootDir>/tmp and must differ from rootDir.
+// <rootDir>/tmp and must be neither rootDir nor an ancestor of it.
 func WithTempDir(dir string) DiskStoreOptions {
 	return func(ds *DiskStore) {
 		ds.tempDir = dir
@@ -157,10 +158,10 @@ func NewDiskStore(opts ...DiskStoreOptions) (*DiskStore, error) {
 		slog.Int("splitLevel", int(ds.splitLevel)),
 	)
 
-	if same, err := samePath(ds.rootDir, ds.tempDir); err != nil {
+	if within, err := isWithin(ds.rootDir, ds.tempDir); err != nil {
 		return nil, err
-	} else if same {
-		return nil, errors.New("DiskStore: tempDir must differ from rootDir (Recover purges tempDir)")
+	} else if within {
+		return nil, errors.New("DiskStore: tempDir must be neither rootDir nor an ancestor of it (Recover purges tempDir)")
 	}
 
 	if err := os.MkdirAll(ds.rootDir, 0700); err != nil {
@@ -202,7 +203,9 @@ func (ds *DiskStore) validateChunkId(chunkId string) error {
 
 // Delete removes a chunk from the disk store.
 // It removes the on-disk file, deletes the checksum index entry, and
-// decrements usedSpace. Returns ChunkNotFound if the chunk does not exist.
+// decrements usedSpace. Returns ChunkNotFound if the chunk does not exist
+// and ErrCommitInProgress while chunkId is being committed or quarantined,
+// so an in-flight commit cannot land after its bytes were already freed.
 func (ds *DiskStore) Delete(chunkId string) error {
 	ds.logger.Debug("Delete", slog.String("chunkId", chunkId))
 
@@ -213,6 +216,9 @@ func (ds *DiskStore) Delete(chunkId string) error {
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
 
+	if _, busy := ds.committing[chunkId]; busy {
+		return ErrCommitInProgress
+	}
 	if !ds.Exists(chunkId) {
 		ds.logger.Debug("Delete: chunk not found", slog.String("chunkId", chunkId))
 		return ChunkNotFound
@@ -244,11 +250,7 @@ func (ds *DiskStore) Delete(chunkId string) error {
 			slog.String("chunkId", chunkId))
 	}
 
-	if ds.usedSpace >= fileSize {
-		ds.usedSpace -= fileSize
-	} else {
-		ds.usedSpace = 0
-	}
+	ds.freeLocked(fileSize)
 
 	ds.logger.Info("Delete: chunk removed",
 		slog.String("chunkId", chunkId),
@@ -344,9 +346,9 @@ func (ds *DiskStore) Write(chunkId string, value []byte) error {
 		return err
 	}
 
-	// Calculate and store checksum
-	checksum := sha256.Sum256(value)
-	if err := ds.checksumStore.Put(chunkId, checksum[:]); err != nil {
+	meta := NewMetaBuilder()
+	_, _ = meta.Write(value)
+	if err := ds.checksumStore.Put(chunkId, EncodeChunkMeta(meta.Meta())); err != nil {
 		ds.logger.Error("Write: checksum put failed", err, slog.String("chunkId", chunkId))
 		return err
 	}
@@ -402,7 +404,7 @@ func (ds *DiskStore) Verify(chunkId string) ([]byte, error) {
 		return nil, err
 	}
 
-	val, err := ds.checksumStore.Get(chunkId)
+	meta, err := ds.lookupMeta(chunkId)
 	if err != nil {
 		return nil, err
 	}
@@ -412,14 +414,40 @@ func (ds *DiskStore) Verify(chunkId string) ([]byte, error) {
 	}
 	calculatedHash := sha256.Sum256(data)
 
-	if !bytes.Equal(calculatedHash[:], val) {
+	if !bytes.Equal(calculatedHash[:], meta.SHA256) {
 		ds.logger.Error("Verify: checksum mismatch", dfserrors.ErrVerifyFailed,
 			slog.String("chunkId", chunkId))
 		return nil, VerifyFailed
 	}
 
 	ds.logger.Debug("Verify: ok", slog.String("chunkId", chunkId))
-	return val, nil
+	return meta.SHA256, nil
+}
+
+// Meta returns the metadata recorded for chunkId when it was committed, or
+// ChunkNotFound. Chunks indexed before block CRCs existed have only SHA256.
+func (ds *DiskStore) Meta(chunkId string) (ChunkMeta, error) {
+	if err := ds.validateChunkId(chunkId); err != nil {
+		return ChunkMeta{}, err
+	}
+	return ds.lookupMeta(chunkId)
+}
+
+// lookupMeta reads and decodes chunkId's index entry, mapping a missing
+// entry to ChunkNotFound.
+func (ds *DiskStore) lookupMeta(chunkId string) (ChunkMeta, error) {
+	raw, err := ds.checksumStore.Get(chunkId)
+	if errors.Is(err, ErrKeyNotFound) {
+		return ChunkMeta{}, ChunkNotFound
+	}
+	if err != nil {
+		return ChunkMeta{}, err
+	}
+	meta, err := DecodeChunkMeta(raw)
+	if err != nil {
+		return ChunkMeta{}, fmt.Errorf("index entry for %s: %w", chunkId, err)
+	}
+	return meta, nil
 }
 
 // TempPath returns a fresh path <tempDir>/<chunkId>.<uuid>.tmp for staging
@@ -469,6 +497,12 @@ func (ds *DiskStore) FreeSpace() (uint64, error) {
 		return 0, err
 	}
 	return min(headroom, diskFree), nil
+}
+
+// freeLocked deducts freed bytes from usedSpace, clamping at zero. The
+// caller must hold mu.
+func (ds *DiskStore) freeLocked(freed uint64) {
+	ds.usedSpace -= min(ds.usedSpace, freed)
 }
 
 // capacityHeadroomLocked returns how many more bytes the capacity limit
@@ -524,16 +558,21 @@ func getDirForChunkId(chunkId string, shardLvl uint16) (string, error) {
 	return pathBuilder.String(), nil
 }
 
-// samePath reports whether a and b name the same directory path once made
-// absolute and cleaned.
-func samePath(a, b string) (bool, error) {
-	absA, err := filepath.Abs(a)
+// isWithin reports whether path is base itself or lies beneath it, comparing
+// absolute, cleaned paths.
+func isWithin(path, base string) (bool, error) {
+	absPath, err := filepath.Abs(path)
 	if err != nil {
 		return false, err
 	}
-	absB, err := filepath.Abs(b)
+	absBase, err := filepath.Abs(base)
 	if err != nil {
 		return false, err
 	}
-	return absA == absB, nil
+	rel, err := filepath.Rel(absBase, absPath)
+	if err != nil {
+		return false, err
+	}
+	outside := rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	return !outside, nil
 }

@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"net"
+	"os"
 	"testing"
+	"time"
 
 	pb_meta "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	pb_storage "github.com/satyam709/distributed-fs/gen/proto/storage/v1"
@@ -33,7 +35,7 @@ func newTestServer(t *testing.T) (pb_storage.StorageServiceClient, store.Store) 
 
 // newTestServerWith is newTestServer with an optional metadata committer and
 // replicator wired into the handler.
-func newTestServerWith(t *testing.T, meta MetadataCommitter, r ...Replicator) (pb_storage.StorageServiceClient, store.Store) {
+func newTestServerWith(t *testing.T, meta MetadataClient, r ...Replicator) (pb_storage.StorageServiceClient, store.Store) {
 	t.Helper()
 
 	dir := t.TempDir()
@@ -624,20 +626,39 @@ func TestPutChunk_NoFanoutWithoutReplicator(t *testing.T) {
 // Metadata commit tests
 // ---------------------------------------------------------------------------
 
-// fakeCommitter records every CommitChunk request it receives.
-type fakeCommitter struct {
-	reqs []*pb_meta.CommitChunkRequest
+// fakeMeta records the CommitChunk and ReportCorruption requests it receives.
+type fakeMeta struct {
+	reqs        []*pb_meta.CommitChunkRequest
+	corruptions chan corruptionReport
 }
 
-func (f *fakeCommitter) CommitChunk(_ context.Context, in *pb_meta.CommitChunkRequest, _ ...grpc.CallOption) (*pb_meta.CommitChunkResponse, error) {
+// corruptionReport is one ReportCorruption call and the state of its context
+// at call time.
+type corruptionReport struct {
+	req         *pb_meta.ReportCorruptionRequest
+	ctxErr      error
+	hasDeadline bool
+}
+
+func newFakeMeta() *fakeMeta {
+	return &fakeMeta{corruptions: make(chan corruptionReport, 8)}
+}
+
+func (f *fakeMeta) CommitChunk(_ context.Context, in *pb_meta.CommitChunkRequest, _ ...grpc.CallOption) (*pb_meta.CommitChunkResponse, error) {
 	f.reqs = append(f.reqs, in)
 	return &pb_meta.CommitChunkResponse{Success: true}, nil
+}
+
+func (f *fakeMeta) ReportCorruption(ctx context.Context, in *pb_meta.ReportCorruptionRequest, _ ...grpc.CallOption) (*pb_meta.ReportCorruptionResponse, error) {
+	_, hasDeadline := ctx.Deadline()
+	f.corruptions <- corruptionReport{req: in, ctxErr: ctx.Err(), hasDeadline: hasDeadline}
+	return &pb_meta.ReportCorruptionResponse{Success: true}, nil
 }
 
 // TestPutChunk_CommitsFileIDAndSize verifies that the metadata commit carries
 // the chunk's file ID (from the first frame) and the number of bytes written.
 func TestPutChunk_CommitsFileIDAndSize(t *testing.T) {
-	meta := &fakeCommitter{}
+	meta := newFakeMeta()
 	client, _ := newTestServerWith(t, meta)
 
 	payload := make([]byte, 2500)
@@ -652,4 +673,49 @@ func TestPutChunk_CommitsFileIDAndSize(t *testing.T) {
 	assert.Equal(t, "file-42", got.FileId)
 	assert.Equal(t, int64(len(payload)), got.Size)
 	assert.Equal(t, []string{"test-node"}, got.ConfirmedNodes)
+}
+
+// ---------------------------------------------------------------------------
+// Corruption handling
+// ---------------------------------------------------------------------------
+
+// TestGetChunk_CorruptBlockQuarantinesAndReports flips one byte of a stored
+// chunk: the read fails with DataLoss, the replica is quarantined, and the
+// corruption is reported to metadata.
+func TestGetChunk_CorruptBlockQuarantinesAndReports(t *testing.T) {
+	meta := newFakeMeta()
+	client, s := newTestServerWith(t, meta)
+
+	payload := make([]byte, 150*1024)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	putChunk(t, client, serverTestChunkId, payload)
+
+	path, err := s.PathForChunk(serverTestChunkId)
+	require.NoError(t, err)
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	raw[70*1024] ^= 0xFF
+	require.NoError(t, os.WriteFile(path, raw, 0o644))
+
+	stream, err := client.GetChunk(context.Background(), &pb_storage.GetChunkRequest{ChunkId: serverTestChunkId})
+	require.NoError(t, err)
+	var recvErr error
+	for recvErr == nil {
+		_, recvErr = stream.Recv()
+	}
+	assert.Equal(t, codes.DataLoss, status.Code(recvErr))
+
+	assert.False(t, s.Exists(serverTestChunkId), "the corrupt replica must be quarantined")
+
+	select {
+	case got := <-meta.corruptions:
+		assert.Equal(t, serverTestChunkId, got.req.ChunkId)
+		assert.Equal(t, "test-node", got.req.ReporterId)
+		assert.NoError(t, got.ctxErr, "the report must not inherit the finished RPC's context")
+		assert.True(t, got.hasDeadline, "the report must be bounded by a timeout")
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReportCorruption was not called within 2s")
+	}
 }

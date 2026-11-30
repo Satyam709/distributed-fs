@@ -1,8 +1,11 @@
 package chunk
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
+	"fmt"
+	"hash"
 	"io"
 	"log/slog"
 	"os"
@@ -17,6 +20,26 @@ const DefaultFrameSize = 32 * 1024 // 32 KiB — one frame over the stream
 // ErrChunkNotFound is returned by NewChunkReader when the chunk does not exist.
 var ErrChunkNotFound = errordfs.ErrChunkNotFound
 
+// WholeChunk is the ErrCorruptBlock index reported when a chunk without
+// block CRCs fails its whole-chunk SHA-256 check.
+const WholeChunk = -1
+
+// ErrCorruptBlock reports that a stored chunk's bytes do not match the
+// metadata recorded when it was committed.
+type ErrCorruptBlock struct {
+	// Index is the first block that failed verification: its CRC32C did not
+	// match, or the file ended before it was complete. It is WholeChunk for
+	// a chunk without block CRCs.
+	Index int
+}
+
+func (e ErrCorruptBlock) Error() string {
+	if e.Index == WholeChunk {
+		return "chunk failed its SHA-256 check"
+	}
+	return fmt.Sprintf("chunk block %d is corrupt", e.Index)
+}
+
 // Frame is one unit of streaming data returned by ChunkReader.Next.
 //
 // Checksum is the SHA-256 of this frame's Data only (not cumulative across
@@ -29,7 +52,15 @@ type Frame struct {
 	IsLast   bool
 }
 
-// ChunkReader streams a committed chunk from disk in fixed-size frames.
+// ChunkReader streams a committed chunk from disk in fixed-size frames,
+// verifying the bytes against the chunk's recorded metadata as it goes:
+//
+//   - With block CRCs, frames hold whole blocks and every block's CRC32C is
+//     checked before its frame is returned.
+//   - Without (legacy chunks), the whole-chunk SHA-256 is checked before the
+//     last frame is returned.
+//
+// Either way, corrupt data yields ErrCorruptBlock instead of a frame.
 //
 // Usage:
 //
@@ -45,13 +76,23 @@ type ChunkReader struct {
 	chunkId   string
 	file      *os.File
 	frameSize int
-	logger    *logging.CLogger
+	meta      store.ChunkMeta
+	// size is the number of bytes to stream and offset how many have been
+	// returned so far.
+	size   int64
+	offset int64
+	// sha accumulates the legacy whole-chunk hash; nil with block CRCs.
+	sha    hash.Hash
+	logger *logging.CLogger
 }
 
 // NewChunkReader opens the chunk identified by chunkId from s for reading.
 //
-//   - Returns ErrChunkNotFound when the chunk is absent from the store.
-//   - Pass frameSize=0 to use the default frame size (32 KiB per the design doc).
+//   - Returns ErrChunkNotFound when the chunk is absent from the store and
+//     ErrCorruptBlock when the file's size disagrees with its metadata.
+//   - Pass frameSize=0 to use the default frame size (32 KiB per the design
+//     doc). For a chunk with block CRCs the frame size is rounded up to a
+//     multiple of its block size.
 //   - The caller must call Close when done to release the file descriptor.
 func NewChunkReader(chunkId string, s store.Store, frameSize int) (*ChunkReader, error) {
 	if chunkId == "" {
@@ -61,10 +102,12 @@ func NewChunkReader(chunkId string, s store.Store, frameSize int) (*ChunkReader,
 		return nil, errors.New("ChunkReader: store must not be nil")
 	}
 
-	// Existence check before touching the filesystem — store.Exists is a fast
-	// index lookup (BoltDB) and avoids leaking file descriptors on the hot path.
-	if !s.Exists(chunkId) {
-		return nil, ErrChunkNotFound
+	meta, err := s.Meta(chunkId)
+	if err != nil {
+		if errors.Is(err, errordfs.ErrChunkNotFound) {
+			return nil, ErrChunkNotFound
+		}
+		return nil, err
 	}
 
 	absChunkPath, err := s.PathForChunk(chunkId)
@@ -77,62 +120,74 @@ func NewChunkReader(chunkId string, s store.Store, frameSize int) (*ChunkReader,
 		slog.String("chunkId", chunkId),
 	)
 
-	if frameSize <= 0 {
-		frameSize = DefaultFrameSize
-	}
-
 	f, err := os.Open(absChunkPath)
 	if err != nil {
 		logger.Error("NewChunkReader: failed to open chunk file", err,
 			slog.String("path", absChunkPath))
 		return nil, err
 	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
 
-	logger.Info("ChunkReader ready", slog.String("path", absChunkPath))
-	return &ChunkReader{
+	cr := &ChunkReader{
 		chunkId:   chunkId,
 		file:      f,
 		frameSize: frameSize,
+		meta:      meta,
+		size:      info.Size(),
 		logger:    logger,
-	}, nil
+	}
+	if cr.frameSize <= 0 {
+		cr.frameSize = DefaultFrameSize
+	}
+	if cr.hasBlockCRCs() {
+		bs := int(meta.BlockSize)
+		cr.frameSize = (cr.frameSize + bs - 1) / bs * bs
+		if info.Size() != meta.Size {
+			_ = f.Close()
+			return nil, ErrCorruptBlock{Index: int(min(info.Size(), meta.Size) / int64(bs))}
+		}
+	} else {
+		cr.sha = sha256.New()
+	}
+
+	logger.Info("ChunkReader ready", slog.String("path", absChunkPath))
+	return cr, nil
 }
 
-// Next reads and returns the next frame from the chunk.
+// Next reads, verifies and returns the next frame of the chunk.
 //
 // Return values:
-//   - (frame, nil)       — a valid frame; check frame.IsLast to know if it
-//     is the final one.
-//   - (Frame{}, io.EOF)  — the stream is fully consumed (no bytes left).
-//   - (Frame{}, err)     — an I/O error occurred; the reader should be closed.
+//   - (frame, nil)            — a verified frame; check frame.IsLast to know
+//     if it is the final one.
+//   - (Frame{}, io.EOF)       — the stream is fully consumed.
+//   - (Frame{}, ErrCorruptBlock) — the stored bytes failed verification.
+//   - (Frame{}, err)          — an I/O error occurred; the reader should be
+//     closed.
 func (cr *ChunkReader) Next() (Frame, error) {
-	// Read one extra byte beyond the frame size.  If the file had exactly
-	// frameSize bytes left, the OS returns n==frameSize with err==io.EOF (or
-	// nil, followed by EOF on the next call); either way n < frameSize+1 so
-	// IsLast is true.  If the file has more data, n==frameSize+1 and we seek
-	// the extra byte back before returning.
-	buf := make([]byte, cr.frameSize+1)
-	n, err := cr.file.Read(buf)
-
-	// A genuine I/O error alongside a partial read — propagate immediately.
-	if err != nil && err != io.EOF {
-		return Frame{}, err
+	remaining := cr.size - cr.offset
+	if remaining == 0 {
+		return Frame{}, io.EOF
 	}
 
-	// Nothing read: either the stream is exhausted (io.EOF) or a real error.
-	if n == 0 {
-		return Frame{}, err
-	}
-	// n <= frameSize  →  EOF was reached inside this read (last frame).
-	// n == frameSize+1 →  more data exists; undo the one-byte lookahead.
-	isLast := n <= cr.frameSize
-	data := buf[:min(n, cr.frameSize)]
-
-	if !isLast {
-		if _, seekErr := cr.file.Seek(-1, io.SeekCurrent); seekErr != nil {
-			cr.Close()
-			return Frame{}, seekErr
+	data := make([]byte, min(int64(cr.frameSize), remaining))
+	if _, err := io.ReadFull(cr.file, data); err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+			// The file shrank after it was opened.
+			return Frame{}, cr.corruptAt(cr.offset)
 		}
+		return Frame{}, err
 	}
+	isLast := cr.offset+int64(len(data)) == cr.size
+
+	if err := cr.verify(data, isLast); err != nil {
+		cr.logger.Error("Next: verification failed", err, slog.Int64("offset", cr.offset))
+		return Frame{}, err
+	}
+	cr.offset += int64(len(data))
 
 	h := sha256.Sum256(data)
 	cr.logger.Debug("Next: frame dispatched",
@@ -140,6 +195,40 @@ func (cr *ChunkReader) Next() (Frame, error) {
 		slog.Bool("isLast", isLast),
 	)
 	return Frame{Data: data, Checksum: h[:], IsLast: isLast}, nil
+}
+
+// verify checks the frame data read at the current offset.
+func (cr *ChunkReader) verify(data []byte, isLast bool) error {
+	if !cr.hasBlockCRCs() {
+		cr.sha.Write(data)
+		if isLast && !bytes.Equal(cr.sha.Sum(nil), cr.meta.SHA256) {
+			return ErrCorruptBlock{Index: WholeChunk}
+		}
+		return nil
+	}
+
+	bs := int(cr.meta.BlockSize)
+	first := int(cr.offset / int64(bs))
+	for i := 0; i*bs < len(data); i++ {
+		block := data[i*bs : min((i+1)*bs, len(data))]
+		if store.BlockCRC(block) != cr.meta.BlockCRCs[first+i] {
+			return ErrCorruptBlock{Index: first + i}
+		}
+	}
+	return nil
+}
+
+// corruptAt returns the ErrCorruptBlock for a failure at byte offset.
+func (cr *ChunkReader) corruptAt(offset int64) error {
+	if !cr.hasBlockCRCs() {
+		return ErrCorruptBlock{Index: WholeChunk}
+	}
+	return ErrCorruptBlock{Index: int(offset / int64(cr.meta.BlockSize))}
+}
+
+// hasBlockCRCs reports whether the chunk was committed with block CRCs.
+func (cr *ChunkReader) hasBlockCRCs() bool {
+	return cr.meta.BlockSize > 0
 }
 
 // Close releases the underlying file descriptor.  Safe to call multiple times.

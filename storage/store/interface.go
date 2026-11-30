@@ -3,17 +3,33 @@ package store
 type Store interface {
 	Write(string, []byte) error
 	// Commit atomically moves the fully written temp file at sourcePath into
-	// the store as chunkId. Committing content identical to an already stored
-	// chunk removes the source and succeeds; different content fails with
-	// ErrChunkExists.
+	// the store as chunkId, recording meta in the index.
+	//
+	// Committing content identical to an already stored chunk removes the
+	// source and succeeds; if the stored copy turns out to be missing or of
+	// the wrong size it is quarantined and replaced by the source. Different
+	// content fails with ErrChunkExists. While another Commit or a
+	// Quarantine of chunkId is in flight, Commit fails with
+	// ErrCommitInProgress; the caller still owns the source and may retry.
 	Commit(sourcePath string, chunkId string, meta ChunkMeta) error
 	Read(string) ([]byte, error)
+	// Delete removes chunkId. It fails with ChunkNotFound if the chunk is not
+	// stored and with ErrCommitInProgress while chunkId is being committed.
 	Delete(string) error
 	Exists(string) bool
 	// TempPath returns a fresh, unique path in the store's temp directory
 	// for staging chunkId before Commit.
 	TempPath(chunkId string) (string, error)
+	// Verify re-hashes the stored chunk and returns its SHA-256, or
+	// VerifyFailed if the content no longer matches the index.
 	Verify(string) ([]byte, error)
+	// Meta returns the metadata recorded for chunkId at commit, or
+	// ChunkNotFound.
+	Meta(chunkId string) (ChunkMeta, error)
+	// Quarantine takes a corrupt chunk out of service: its file is moved
+	// aside for inspection and the chunk is forgotten as if deleted. It
+	// fails with ChunkNotFound or ErrCommitInProgress like Delete.
+	Quarantine(chunkId string) error
 	List() ([]string, error)
 	FreeSpace() (uint64, error)
 	PathForChunk(string) (string, error)
@@ -23,10 +39,11 @@ type Store interface {
 	Recover() (RecoveryReport, error)
 }
 
-// ChunkMeta describes a chunk being committed.
+// ChunkMeta describes a stored chunk's content.
 //
-// Only SHA256 and Size are populated today; BlockSize and BlockCRCs are
-// reserved for per-block checksums.
+// BlockCRCs holds the CRC32C of each consecutive BlockSize-byte block, the
+// last of which may be partial. A chunk indexed with only a SHA-256 (legacy)
+// has zero BlockSize and no BlockCRCs.
 type ChunkMeta struct {
 	SHA256    []byte
 	Size      int64

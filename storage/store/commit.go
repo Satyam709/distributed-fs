@@ -12,16 +12,18 @@ import (
 )
 
 // Commit moves the fully written temp file at source into the store as
-// chunkId. The store owns the shard layout, so the destination is derived
-// from chunkId alone:
+// chunkId and records meta in the index. The store owns the shard layout, so
+// the destination is derived from chunkId alone:
 //
 //	source = <tempDir>/<chunkId>.<uuid>.tmp  →  <rootDir>/ab/cd/<chunkId>.chunk
 //
-// Commit is idempotent: if chunkId is already stored with meta.SHA256, the
-// source is removed and nil is returned. If it is stored with different
-// content, ErrChunkExists is returned and the stored chunk is untouched.
-// While another commit of chunkId is in flight, ErrCommitInProgress is
-// returned. On any error other than the idempotent case the caller still
+// Commit is idempotent: if chunkId is already stored with meta.SHA256 and its
+// file is present with meta.Size bytes, the source is removed and nil is
+// returned. A stored copy that is missing or has the wrong size is
+// quarantined and replaced by the source. If chunkId is stored with
+// different content, ErrChunkExists is returned and the stored chunk is
+// untouched. While another commit or a quarantine of chunkId is in
+// flight, ErrCommitInProgress is returned. On any error the caller still
 // owns source.
 //
 // Only the capacity reservation and the final accounting run under mu; the
@@ -34,6 +36,9 @@ func (ds *DiskStore) Commit(source, chunkId string, meta ChunkMeta) error {
 	if len(meta.SHA256) != sha256.Size {
 		return fmt.Errorf("commit %s: SHA256 must be %d bytes, got %d", chunkId, sha256.Size, len(meta.SHA256))
 	}
+	if err := checkBlockLayout(meta); err != nil {
+		return fmt.Errorf("commit %s: %w", chunkId, err)
+	}
 	info, err := os.Stat(source)
 	if err != nil {
 		return fmt.Errorf("commit %s: %w", chunkId, err)
@@ -43,19 +48,15 @@ func (ds *DiskStore) Commit(source, chunkId string, meta ChunkMeta) error {
 	}
 	size := uint64(meta.Size)
 
-	duplicate, err := ds.reserve(chunkId, meta.SHA256, size)
+	stored, err := ds.reserve(chunkId, meta.SHA256, size)
 	if err != nil {
 		return err
 	}
-	if duplicate {
-		if err := os.Remove(source); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			ds.logger.Error("Commit: failed to remove duplicate source", err, slog.String("source", source))
-		}
-		ds.logger.Debug("Commit: identical chunk already stored", slog.String("chunkId", chunkId))
-		return nil
+	if stored {
+		return ds.commitDuplicate(source, chunkId, meta)
 	}
 
-	err = ds.install(source, chunkId, meta.SHA256)
+	err = ds.install(source, chunkId, meta)
 	ds.settle(chunkId, size, err == nil)
 	if err != nil {
 		ds.logger.Error("Commit: failed", err, slog.String("chunkId", chunkId))
@@ -69,14 +70,15 @@ func (ds *DiskStore) Commit(source, chunkId string, meta ChunkMeta) error {
 	return nil
 }
 
-// reserve claims chunkId and size bytes of capacity for an in-flight commit.
-// It reports duplicate=true, reserving nothing, when chunkId is already
-// stored with checksum sum.
+// reserve claims chunkId for an in-flight commit. It reports stored=true,
+// reserving no capacity, when the index already holds chunkId with checksum
+// sum; otherwise it also reserves size bytes of capacity. Either way the
+// caller must end the claim with settle or release.
 //
 // The source file already occupies its bytes on the filesystem (tempDir and
 // rootDir share it), so only the configured capacity limit is checked here;
 // statfs headroom is not consumed by a rename.
-func (ds *DiskStore) reserve(chunkId string, sum []byte, size uint64) (duplicate bool, err error) {
+func (ds *DiskStore) reserve(chunkId string, sum []byte, size uint64) (stored bool, err error) {
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
 
@@ -84,13 +86,13 @@ func (ds *DiskStore) reserve(chunkId string, sum []byte, size uint64) (duplicate
 		return false, ErrCommitInProgress
 	}
 
-	stored, err := ds.checksumStore.Get(chunkId)
-	switch {
-	case err == nil && bytes.Equal(stored, sum):
+	switch meta, err := ds.lookupMeta(chunkId); {
+	case err == nil && bytes.Equal(meta.SHA256, sum):
+		ds.committing[chunkId] = struct{}{}
 		return true, nil
 	case err == nil:
 		return false, ErrChunkExists
-	case !errors.Is(err, ErrKeyNotFound):
+	case !errors.Is(err, ChunkNotFound):
 		return false, err
 	}
 
@@ -107,8 +109,50 @@ func (ds *DiskStore) reserve(chunkId string, sum []byte, size uint64) (duplicate
 	return false, nil
 }
 
-// settle releases a reservation taken by reserve, moving its bytes into
-// usedSpace when the commit succeeded.
+// commitDuplicate completes a commit whose content the index already holds,
+// ending the claim taken by reserve. The index alone is not trusted: the
+// stored file must be present with meta.Size bytes. If it is not, the stored
+// copy is corrupt, so it is quarantined and source installed in its place.
+//
+// Identical SHA-256 means identical size, so usedSpace already counts the
+// replacement's bytes and a successful replacement leaves it unchanged.
+func (ds *DiskStore) commitDuplicate(source, chunkId string, meta ChunkMeta) error {
+	dest, err := ds.PathForChunk(chunkId)
+	if err != nil {
+		ds.release(chunkId, 0)
+		return err
+	}
+	if info, err := os.Stat(dest); err == nil && info.Size() == meta.Size {
+		ds.release(chunkId, 0)
+		if err := os.Remove(source); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			ds.logger.Error("Commit: failed to remove duplicate source", err, slog.String("source", source))
+		}
+		ds.logger.Debug("Commit: identical chunk already stored", slog.String("chunkId", chunkId))
+		return nil
+	}
+
+	ds.logger.Warn("Commit: stored copy is missing or truncated, replacing it",
+		slog.String("chunkId", chunkId))
+	if _, err := ds.moveToQuarantine(chunkId); err != nil {
+		ds.release(chunkId, 0)
+		return fmt.Errorf("commit %s: quarantine stored copy: %w", chunkId, err)
+	}
+	if err := ds.install(source, chunkId, meta); err != nil {
+		// The stored copy is gone and its replacement failed: forget the
+		// chunk entirely rather than index a file that does not exist.
+		if delErr := ds.checksumStore.Delete(chunkId); delErr != nil && !errors.Is(delErr, ErrKeyNotFound) {
+			ds.logger.Error("Commit: failed to drop index entry", delErr, slog.String("chunkId", chunkId))
+		}
+		ds.release(chunkId, uint64(meta.Size))
+		return fmt.Errorf("commit %s: replace stored copy: %w", chunkId, err)
+	}
+	ds.release(chunkId, 0)
+	ds.logger.Info("Commit: replaced corrupt stored copy", slog.String("chunkId", chunkId))
+	return nil
+}
+
+// settle ends a claim taken by reserve for a new chunk, moving its reserved
+// bytes into usedSpace when the commit succeeded.
 func (ds *DiskStore) settle(chunkId string, size uint64, committed bool) {
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
@@ -119,15 +163,24 @@ func (ds *DiskStore) settle(chunkId string, size uint64, committed bool) {
 	}
 }
 
-// install durably moves source to chunkId's path and indexes it. It runs
-// without mu; the reservation held by the caller keeps other commits of
+// release ends a claim on chunkId that reserved no capacity, deducting freed
+// bytes that left the store from usedSpace.
+func (ds *DiskStore) release(chunkId string, freed uint64) {
+	ds.mu.Lock()
+	defer ds.mu.Unlock()
+	delete(ds.committing, chunkId)
+	ds.freeLocked(freed)
+}
+
+// install durably moves source to chunkId's path and indexes it with meta.
+// It runs without mu; the claim held by the caller keeps other operations on
 // chunkId out.
 //
 // The index entry is written last: a crash before it leaves an unindexed
 // chunk file that Recover re-indexes. If install itself fails after the
 // rename, the placed file is removed so a commit reported as failed is not
 // resurrected by a later Recover.
-func (ds *DiskStore) install(source, chunkId string, sum []byte) error {
+func (ds *DiskStore) install(source, chunkId string, meta ChunkMeta) error {
 	if err := syncFile(source); err != nil {
 		return err
 	}
@@ -143,7 +196,7 @@ func (ds *DiskStore) install(source, chunkId string, sum []byte) error {
 		_ = os.Remove(dest)
 		return err
 	}
-	if err := ds.checksumStore.Put(chunkId, sum); err != nil {
+	if err := ds.checksumStore.Put(chunkId, EncodeChunkMeta(meta)); err != nil {
 		_ = os.Remove(dest)
 		return err
 	}
@@ -151,23 +204,29 @@ func (ds *DiskStore) install(source, chunkId string, sum []byte) error {
 }
 
 // ensureShardDirs creates the shard directories for chunkId under rootDir
-// and returns the innermost one. The parent of every directory it creates is
-// fsynced so the new entry survives a crash.
+// and returns the innermost one.
 func (ds *DiskStore) ensureShardDirs(chunkId string) (string, error) {
 	dir := ds.rootDir
 	for i := range int(ds.splitLevel) {
-		child := filepath.Join(dir, chunkId[2*i:2*i+2])
-		switch err := os.Mkdir(child, 0o755); {
-		case err == nil:
-			if err := syncDir(dir); err != nil {
-				return "", err
-			}
-		case !errors.Is(err, fs.ErrExist):
+		dir = filepath.Join(dir, chunkId[2*i:2*i+2])
+		if err := mkdirDurable(dir); err != nil {
 			return "", err
 		}
-		dir = child
 	}
 	return dir, nil
+}
+
+// mkdirDurable creates dir if it does not exist, fsyncing its parent so the
+// new entry survives a crash. The parent must already exist.
+func mkdirDurable(dir string) error {
+	switch err := os.Mkdir(dir, 0o755); {
+	case err == nil:
+		return syncDir(filepath.Dir(dir))
+	case errors.Is(err, fs.ErrExist):
+		return nil
+	default:
+		return err
+	}
 }
 
 // syncFile flushes the file at path to stable storage.

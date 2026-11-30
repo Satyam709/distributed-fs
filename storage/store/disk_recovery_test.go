@@ -267,3 +267,152 @@ func TestNewDiskStore_RejectsTempDirEqualToRoot(t *testing.T) {
 	_, err = NewDiskStore(WithRootDir(dir), WithTempDir(dir), WithChecksumStore(cs))
 	assert.Error(t, err, "Recover purges tempDir, so it must not be the root")
 }
+
+func TestNewDiskStore_RejectsTempDirAncestorOfRoot(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "data")
+	cs, err := NewChecksumIndexBoltDB[[]byte](ByteCodec{}, WithDbPath[[]byte](parent))
+	require.NoError(t, err)
+	require.NoError(t, cs.Open())
+	t.Cleanup(cs.CleanUp)
+
+	_, err = NewDiskStore(WithRootDir(root), WithTempDir(parent), WithChecksumStore(cs))
+	assert.Error(t, err, "purging an ancestor of rootDir would wipe the chunks")
+
+	_, err = NewDiskStore(WithRootDir(root), WithTempDir(filepath.Join(parent, "data-tmp")), WithChecksumStore(cs))
+	assert.NoError(t, err, "a sibling directory is a valid tempDir")
+}
+
+// ---------------------------------------------------------------------------
+// Commit in progress
+// ---------------------------------------------------------------------------
+
+func TestCommit_SameIdInFlightReturnsInProgress(t *testing.T) {
+	ds, _ := openStoreAt(t, t.TempDir())
+	holdCommitClaim(t, ds, minChunkId)
+
+	path, meta := stageTemp(t, ds, minChunkId, makeChunk(10, 'p'))
+	assert.ErrorIs(t, ds.Commit(path, minChunkId, meta), ErrCommitInProgress)
+	assert.FileExists(t, path, "on ErrCommitInProgress the caller still owns the source")
+	assert.False(t, ds.Exists(minChunkId))
+}
+
+// Racing commits of identical content: each either succeeds or backs off
+// with ErrCommitInProgress, and the chunk is stored and counted exactly once.
+func TestCommit_ConcurrentSameId(t *testing.T) {
+	const n = 8
+	ds, _ := openStoreAt(t, t.TempDir())
+	data := makeChunk(4096, 'r')
+
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		path, meta := stageTemp(t, ds, minChunkId, data)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = ds.Commit(path, minChunkId, meta)
+		}()
+	}
+	wg.Wait()
+
+	succeeded := 0
+	for _, err := range errs {
+		if err == nil {
+			succeeded++
+			continue
+		}
+		assert.ErrorIs(t, err, ErrCommitInProgress)
+	}
+	assert.Positive(t, succeeded)
+	size, _ := ds.Size()
+	assert.Equal(t, uint64(len(data)), size)
+	got, err := ds.Read(minChunkId)
+	require.NoError(t, err)
+	assert.Equal(t, data, got)
+}
+
+func TestDelete_DuringCommitInProgress(t *testing.T) {
+	ds, _ := openStoreAt(t, t.TempDir())
+	require.NoError(t, commitData(t, ds, minChunkId, makeChunk(10, 'x')))
+	holdCommitClaim(t, ds, minChunkId)
+
+	assert.ErrorIs(t, ds.Delete(minChunkId), ErrCommitInProgress)
+	assert.True(t, ds.Exists(minChunkId))
+	size, _ := ds.Size()
+	assert.Equal(t, uint64(10), size)
+}
+
+// ---------------------------------------------------------------------------
+// Chunk metadata
+// ---------------------------------------------------------------------------
+
+func TestMeta_ReturnsCommittedMeta(t *testing.T) {
+	ds, _ := openStoreAt(t, t.TempDir())
+	data := makeChunk(BlockSize+1, 'm')
+	path, err := ds.TempPath(minChunkId)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, data, 0o644))
+	want := metaOf(data)
+	require.NoError(t, ds.Commit(path, minChunkId, want))
+
+	got, err := ds.Meta(minChunkId)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+
+	sum, err := ds.Verify(minChunkId)
+	require.NoError(t, err)
+	assert.Equal(t, want.SHA256, sum, "Verify still returns the SHA-256")
+}
+
+func TestMeta_UnknownChunk(t *testing.T) {
+	ds, _ := openStoreAt(t, t.TempDir())
+	_, err := ds.Meta(minChunkId)
+	assert.ErrorIs(t, err, ChunkNotFound)
+}
+
+func TestCommit_RejectsInconsistentBlockLayout(t *testing.T) {
+	ds, _ := openStoreAt(t, t.TempDir())
+	data := makeChunk(BlockSize+1, 'l')
+	path, err := ds.TempPath(minChunkId)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, data, 0o644))
+	meta := metaOf(data)
+	meta.BlockCRCs = meta.BlockCRCs[:1]
+
+	assert.Error(t, ds.Commit(path, minChunkId, meta))
+	assert.False(t, ds.Exists(minChunkId))
+}
+
+func TestRecover_ReindexRecordsBlockCRCs(t *testing.T) {
+	ds, _ := openStoreAt(t, t.TempDir())
+	data := makeChunk(2*BlockSize+7, 'o')
+	path, err := ds.PathForChunk(minChunkId)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, data, 0o644))
+
+	_, err = ds.Recover()
+	require.NoError(t, err)
+
+	got, err := ds.Meta(minChunkId)
+	require.NoError(t, err)
+	assert.Equal(t, metaOf(data), got)
+}
+
+func TestWrite_RecordsBlockCRCs(t *testing.T) {
+	ds, _ := openStoreAt(t, t.TempDir())
+	data := makeChunk(BlockSize+3, 'w')
+	require.NoError(t, ds.Write(minChunkId, data))
+
+	got, err := ds.Meta(minChunkId)
+	require.NoError(t, err)
+	assert.Equal(t, metaOf(data), got)
+}
+
+// metaOf returns the full ChunkMeta (SHA-256 and block CRCs) of data.
+func metaOf(data []byte) ChunkMeta {
+	b := NewMetaBuilder()
+	_, _ = b.Write(data)
+	return b.Meta()
+}

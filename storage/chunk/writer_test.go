@@ -2,6 +2,7 @@ package chunk
 
 import (
 	"crypto/sha256"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 	"testing"
@@ -275,4 +276,44 @@ func TestWriter_FinalizeIdenticalRetry(t *testing.T) {
 	require.NoError(t, w.Write(other))
 	assert.ErrorIs(t, w.Finalize(otherSum[:]), store.ErrChunkExists)
 	assert.NoFileExists(t, w.filepath, "a failed finalize must clean up its temp file")
+}
+
+// TestWriter_RecordsBlockCRCs ensures the committed metadata carries one
+// CRC32C per 64 KiB block, the last one covering the partial tail.
+func TestWriter_RecordsBlockCRCs(t *testing.T) {
+	const kib = 1024
+	s := newTestStore(t)
+	payload := patterned(150 * kib)
+
+	w, err := NewChunkWriter(testChunkId, s)
+	require.NoError(t, err)
+	// Frames that straddle block boundaries.
+	for start := 0; start < len(payload); start += 40 * kib {
+		require.NoError(t, w.Write(payload[start:min(start+40*kib, len(payload))]))
+	}
+	sum := sha256.Sum256(payload)
+	require.NoError(t, w.Finalize(sum[:]))
+
+	meta, err := s.Meta(testChunkId)
+	require.NoError(t, err)
+	assert.Equal(t, int32(64*kib), meta.BlockSize)
+	assert.Equal(t, int64(len(payload)), meta.Size)
+	assert.Equal(t, sum[:], meta.SHA256)
+	assert.Equal(t, []uint32{
+		crc32.Checksum(payload[:64*kib], castagnoliTable),
+		crc32.Checksum(payload[64*kib:128*kib], castagnoliTable),
+		crc32.Checksum(payload[128*kib:], castagnoliTable),
+	}, meta.BlockCRCs)
+}
+
+var castagnoliTable = crc32.MakeTable(crc32.Castagnoli)
+
+// patterned returns n bytes that differ from block to block, so a CRC
+// computed over the wrong range would not match.
+func patterned(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(i % 251)
+	}
+	return b
 }

@@ -1,7 +1,6 @@
 package store
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -18,7 +17,7 @@ import (
 //   - everything in tempDir is deleted: those are writes that never
 //     committed;
 //   - a chunk file with no index entry (crash between rename and index put)
-//     is hashed and re-indexed;
+//     is hashed and re-indexed with its SHA-256 and block CRCs;
 //   - an index entry whose chunk file is missing is dropped;
 //   - usedSpace is reset to the total size of the chunk files.
 func (ds *DiskStore) Recover() (RecoveryReport, error) {
@@ -91,22 +90,26 @@ func (ds *DiskStore) purgeTemp() (int, error) {
 }
 
 // scanChunkFiles walks rootDir and returns the size of every chunk file that
-// sits at its canonical shard path, keyed by chunk id. tempDir and any file
-// that is not a correctly placed .chunk file (index DB, node id, strays) are
-// skipped.
+// sits at its canonical shard path, keyed by chunk id. tempDir, the
+// quarantine directory and any file that is not a correctly placed .chunk
+// file (index DB, node id, strays) are skipped.
 func (ds *DiskStore) scanChunkFiles() (map[string]uint64, error) {
-	tempDir, err := filepath.Abs(ds.tempDir)
-	if err != nil {
-		return nil, err
+	skipDirs := make(map[string]bool, 2)
+	for _, dir := range []string{ds.tempDir, ds.quarantineDir()} {
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return nil, err
+		}
+		skipDirs[abs] = true
 	}
 
 	sizes := make(map[string]uint64)
-	err = filepath.WalkDir(ds.rootDir, func(path string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(ds.rootDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
-			if abs, err := filepath.Abs(path); err == nil && abs == tempDir {
+			if abs, err := filepath.Abs(path); err == nil && skipDirs[abs] {
 				return filepath.SkipDir
 			}
 			return nil
@@ -129,33 +132,35 @@ func (ds *DiskStore) scanChunkFiles() (map[string]uint64, error) {
 	return sizes, err
 }
 
-// reindex hashes the chunk file for chunkId and records it in the index.
+// reindex computes the full ChunkMeta of chunkId's file and records it in
+// the index.
 func (ds *DiskStore) reindex(chunkId string) error {
 	path, err := ds.PathForChunk(chunkId)
 	if err != nil {
 		return err
 	}
-	sum, err := hashFile(path)
+	meta, err := metaOfFile(path)
 	if err != nil {
 		return err
 	}
-	if err := ds.checksumStore.Put(chunkId, sum); err != nil {
+	if err := ds.checksumStore.Put(chunkId, EncodeChunkMeta(meta)); err != nil {
 		return err
 	}
 	ds.logger.Info("Recover: re-indexed chunk file without index entry", slog.String("chunkId", chunkId))
 	return nil
 }
 
-// hashFile returns the SHA-256 of the file at path, streaming its contents.
-func hashFile(path string) ([]byte, error) {
+// metaOfFile returns the ChunkMeta of the file at path, streaming its
+// contents.
+func metaOfFile(path string) (ChunkMeta, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return ChunkMeta{}, err
 	}
 	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return nil, err
+	b := NewMetaBuilder()
+	if _, err := io.Copy(b, f); err != nil {
+		return ChunkMeta{}, err
 	}
-	return h.Sum(nil), nil
+	return b.Meta(), nil
 }

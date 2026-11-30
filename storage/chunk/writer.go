@@ -2,10 +2,8 @@ package chunk
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"hash"
 	"log/slog"
 	"os"
 
@@ -26,8 +24,9 @@ var (
 	ErrChunkTooLarge    = dfserrors.ErrChunkTooLarge
 )
 
-// ChunkWriter streams a chunk into a unique temp file, hashing it as it goes,
-// and commits it to the store on Finalize.
+// ChunkWriter streams a chunk into a unique temp file, computing its SHA-256
+// and per-block CRC32Cs (store.BlockSize blocks) as it goes, and commits it
+// to the store with that metadata on Finalize.
 type ChunkWriter struct {
 	// MaxSize caps the chunk size in bytes; a Write that would exceed it
 	// fails with ErrChunkTooLarge. Defaults to MaxChunkBytes.
@@ -38,16 +37,15 @@ type ChunkWriter struct {
 	chunkId  string
 	store    store.Store
 	isDone   bool
-	hasher   hash.Hash
-	written  int64
+	meta     *store.MetaBuilder
 	logger   *logging.CLogger
 }
 
-func NewChunkWriter(chunkId string, store store.Store) (*ChunkWriter, error) {
+func NewChunkWriter(chunkId string, s store.Store) (*ChunkWriter, error) {
 	if chunkId == "" {
 		return nil, dfserrors.ErrInvalidChunkId
 	}
-	if store == nil {
+	if s == nil {
 		return nil, errors.New("ChunkWriter: store must not be nil")
 	}
 	logger := logging.NewCLogger().With(
@@ -55,7 +53,7 @@ func NewChunkWriter(chunkId string, store store.Store) (*ChunkWriter, error) {
 		slog.String("chunkId", chunkId),
 	)
 
-	tmpPath, err := store.TempPath(chunkId)
+	tmpPath, err := s.TempPath(chunkId)
 	if err != nil {
 		return nil, err
 	}
@@ -63,9 +61,9 @@ func NewChunkWriter(chunkId string, store store.Store) (*ChunkWriter, error) {
 	cw := &ChunkWriter{
 		MaxSize:  MaxChunkBytes,
 		chunkId:  chunkId,
-		store:    store,
+		store:    s,
 		filepath: tmpPath,
-		hasher:   sha256.New(),
+		meta:     store.NewMetaBuilder(),
 		logger:   logger,
 	}
 
@@ -89,9 +87,9 @@ func (cw *ChunkWriter) Write(data []byte) error {
 		cw.logger.Debug("Write called on closed writer")
 		return ErrWriterClosed
 	}
-	if cw.written+int64(len(data)) > cw.MaxSize {
+	if cw.Written()+int64(len(data)) > cw.MaxSize {
 		cw.logger.Error("Write: chunk too large", ErrChunkTooLarge,
-			slog.Int64("written", cw.written),
+			slog.Int64("written", cw.Written()),
 			slog.Int("frameBytes", len(data)),
 			slog.Int64("maxSize", cw.MaxSize),
 		)
@@ -103,12 +101,11 @@ func (cw *ChunkWriter) Write(data []byte) error {
 		cw.logger.Error("Write: file write failed", err, slog.Int("attempted", len(data)))
 		return err
 	}
-	cw.hasher.Write(data[:n])
-	cw.written += int64(n)
+	_, _ = cw.meta.Write(data[:n])
 
 	cw.logger.Debug("Write: frame written",
 		slog.Int("frameBytes", n),
-		slog.Int64("totalWritten", cw.written),
+		slog.Int64("totalWritten", cw.Written()),
 	)
 	return nil
 }
@@ -123,7 +120,8 @@ func (cw *ChunkWriter) Finalize(expectedChecksum []byte) (err error) {
 		return ErrOperationAborted
 	}
 
-	computed := cw.hasher.Sum(nil)
+	meta := cw.meta.Meta()
+	computed := meta.SHA256
 
 	if !bytes.Equal(computed, expectedChecksum) {
 		cw.logger.Error("Finalize: checksum mismatch", dfserrors.ErrChecksumMismatch,
@@ -150,11 +148,7 @@ func (cw *ChunkWriter) Finalize(expectedChecksum []byte) (err error) {
 	}
 	cw.isDone = true
 
-	err = cw.store.Commit(cw.filepath, cw.chunkId, store.ChunkMeta{
-		SHA256: computed,
-		Size:   cw.written,
-	})
-	if err != nil {
+	if err = cw.store.Commit(cw.filepath, cw.chunkId, meta); err != nil {
 		return err
 	}
 
@@ -165,12 +159,12 @@ func (cw *ChunkWriter) Finalize(expectedChecksum []byte) (err error) {
 // ComputedChecksum returns the running SHA-256 checksum accumulated so far.
 // Safe to call at any point; does not finalise the writer.
 func (cw *ChunkWriter) ComputedChecksum() []byte {
-	return cw.hasher.Sum(nil)
+	return cw.meta.SHA256()
 }
 
 // Written returns the number of bytes written so far.
 func (cw *ChunkWriter) Written() int64 {
-	return cw.written
+	return cw.meta.Size()
 }
 
 // Abort cleans up the partial temp file when the stream dies mid-transfer.
