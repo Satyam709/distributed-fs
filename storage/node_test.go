@@ -24,9 +24,8 @@ func makeNode(t *testing.T, addr string) *StorageNode {
 
 	ds, err := store.NewDiskStore(
 		store.WithRootDir(dir),
-		store.WithTempDir(dir),
 		store.WithSplitLevel(2),
-		store.WithTotalSpace(64*1024*1024),
+		store.WithCapacityLimit(64*1024*1024),
 		store.WithChecksumStore(cs),
 	)
 	require.NoError(t, err)
@@ -104,9 +103,8 @@ func TestStorageNode_AdvertiseAddr_GetGrpcAddr(t *testing.T) {
 
 	ds, err := store.NewDiskStore(
 		store.WithRootDir(dir),
-		store.WithTempDir(dir),
 		store.WithSplitLevel(2),
-		store.WithTotalSpace(64*1024*1024),
+		store.WithCapacityLimit(64*1024*1024),
 		store.WithChecksumStore(cs),
 	)
 	require.NoError(t, err)

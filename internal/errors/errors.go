@@ -29,4 +29,17 @@ var (
 	// ErrVerifyFailed is returned by Verify when the stored checksum does not
 	// match the recomputed hash of the chunk data.
 	ErrVerifyFailed = errors.New("chunk mismatch checksum verification failed")
+
+	// ErrChunkExists is returned when committing a chunk whose id is already
+	// stored with different content. Committing identical content is not an
+	// error (commits are idempotent).
+	ErrChunkExists = errors.New("chunk already exists with different content")
+
+	// ErrCommitInProgress is returned when another commit of the same chunk is
+	// still in flight. The caller may retry.
+	ErrCommitInProgress = errors.New("chunk commit already in progress")
+
+	// ErrChunkTooLarge is returned when a chunk grows past the maximum chunk
+	// size accepted by a storage node.
+	ErrChunkTooLarge = errors.New("chunk exceeds maximum size")
 )

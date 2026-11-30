@@ -41,6 +41,7 @@ const (
 	EnvStorageRetryBaseBackoff  string = "STORAGE_RETRY_BASE_BACKOFF"
 	EnvStorageRetryMaxBackoff   string = "STORAGE_RETRY_MAX_BACKOFF"
 	EnvStorageAdvertiseAddr     string = "STORAGE_ADVERTISE_ADDR"
+	EnvStorageCapacityBytes     string = "STORAGE_CAPACITY_BYTES"
 	EnvStorageJsonConfigPath    string = "STORAGE_CONFIG"
 )
 
@@ -55,6 +56,11 @@ type StorageNodeConfig struct {
 	HeartbeatInterval time.Duration `json:"heartbeat_interval"`
 
 	DataDir string `json:"data_dir"`
+
+	// CapacityBytes caps how many bytes of chunk data the node stores.
+	// 0 (the default) means the node is limited only by the free space of
+	// the filesystem holding DataDir.
+	CapacityBytes uint64 `json:"capacity_bytes"`
 
 	ReplicationFactor int `json:"replication_factor"`
 
@@ -112,6 +118,7 @@ func (c *StorageNodeConfig) ApplyJSON(path string) error {
 		Timeout           *string   `json:"timeout"`
 		HeartbeatInterval *string   `json:"heartbeat_interval"`
 		DataDir           *string   `json:"data_dir"`
+		CapacityBytes     *uint64   `json:"capacity_bytes"`
 		ReplicationFactor *int      `json:"replication_factor"`
 		RPCTimeout        *string   `json:"rpc_timeout"`
 		RetryMaxAttempts  *int      `json:"retry_max_attempts"`
@@ -137,6 +144,9 @@ func (c *StorageNodeConfig) ApplyJSON(path string) error {
 	}
 	if raw.DataDir != nil {
 		c.DataDir = *raw.DataDir
+	}
+	if raw.CapacityBytes != nil {
+		c.CapacityBytes = *raw.CapacityBytes
 	}
 	if raw.ReplicationFactor != nil {
 		c.ReplicationFactor = *raw.ReplicationFactor
@@ -189,6 +199,13 @@ func (c *StorageNodeConfig) ApplyEnv() error {
 	}
 	if v := os.Getenv(EnvStorageDataDir); v != "" {
 		c.DataDir = v
+	}
+	if v := os.Getenv(EnvStorageCapacityBytes); v != "" {
+		parsed, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid env var %s: %w", EnvStorageCapacityBytes, err)
+		}
+		c.CapacityBytes = parsed
 	}
 	if v := os.Getenv(EnvStorageReplicationFactor); v != "" {
 		if parsed, err := strconv.Atoi(v); err == nil {

@@ -435,13 +435,17 @@ func startStorageNode(t TB, i int, metaAddrs []string, logger *logging.CLogger, 
 	ds, err := store.NewDiskStore(
 		store.WithChecksumStore(cs),
 		store.WithRootDir(dir),
-		store.WithTempDir(dir),
 		store.WithSplitLevel(2),
-		store.WithTotalSpace(256*1024*1024),
+		store.WithCapacityLimit(256*1024*1024),
 	)
 	if err != nil {
 		t.Fatalf("disk store %d: %v", i, err)
 	}
+	report, err := ds.Recover()
+	if err != nil {
+		t.Fatalf("disk store %d recover: %v", i, err)
+	}
+	t.Logf("storage node %d recovery: %+v", i, report)
 
 	rp := retry.Policy{MaxAttempts: 3, Base: 100 * time.Millisecond, Max: 5 * time.Second, Multiplier: 2.0}
 	mc, err := metaclient.NewMetadataClient(metaAddrs, rp, 10*time.Second)

@@ -73,10 +73,16 @@ func NewStorageServerHandler(s store.Store, logger *logging.CLogger, metaClient 
 //     to a temporary file, then on EOF atomically renames it to the final
 //     chunk path after verifying the cumulative checksum.
 //
+// Re-uploading a chunk the node already holds with identical content
+// succeeds (commits are idempotent), so a client may safely retry.
+//
 // Error codes:
-//   - InvalidArgument — empty stream, stream closed before is_last, or
-//     chunk_id mismatch across frames.
-//   - Internal        — writer initialisation, frame write, or finalize failure.
+//   - InvalidArgument   — empty stream, stream closed before is_last,
+//     chunk_id mismatch across frames, or chunk larger than MaxChunkBytes.
+//   - AlreadyExists     — chunk_id is already stored with different content.
+//   - Aborted           — another upload of the same chunk is committing.
+//   - ResourceExhausted — the node's capacity limit would be exceeded.
+//   - Internal          — writer initialisation, frame write, or finalize failure.
 func (s *StorageServerHandler) PutChunk(stream grpc.ClientStreamingServer[pb_storage.PutChunkRequest, pb_storage.PutChunkResponse]) error {
 	var writer *chunk.ChunkWriter
 	var registeredChunkId string
@@ -112,7 +118,7 @@ func (s *StorageServerHandler) PutChunk(stream grpc.ClientStreamingServer[pb_sto
 			if finalizeErr := writer.Finalize(lastFrame.Checksum); finalizeErr != nil {
 				s.logger.Error("PutChunk: finalize failed", finalizeErr,
 					slog.String("chunkId", lastFrame.ChunkId))
-				return status.Error(codes.Internal, "failed to finalize chunk")
+				return chunkWriteStatus(finalizeErr, "failed to finalize chunk")
 			}
 
 			s.logger.Info("PutChunk: chunk stored", slog.String("chunkId", lastFrame.ChunkId))
@@ -224,7 +230,7 @@ func (s *StorageServerHandler) PutChunk(stream grpc.ClientStreamingServer[pb_sto
 			s.logger.Error("PutChunk: frame write failed", writeErr,
 				slog.String("chunkId", frame.ChunkId))
 			writer.Abort()
-			return status.Error(codes.Internal, "failed to write chunk frame")
+			return chunkWriteStatus(writeErr, "failed to write chunk frame")
 		}
 
 		lastFrame = frame

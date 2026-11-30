@@ -1,6 +1,7 @@
 package store
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,7 +19,7 @@ import (
 
 // newDiskStore creates a fully-wired DiskStore backed by a fresh temp directory
 // and an opened BoltChecksumIndex. Both are cleaned up after the test.
-func newTestDiskStore(t *testing.T, totalSpace uint64) *DiskStore {
+func newTestDiskStore(t *testing.T, capacity uint64) *DiskStore {
 	t.Helper()
 	dir := t.TempDir()
 
@@ -33,10 +34,20 @@ func newTestDiskStore(t *testing.T, totalSpace uint64) *DiskStore {
 	ds, _ := NewDiskStore(
 		WithRootDir(dir),
 		WithSplitLevel(2),
-		WithTotalSpace(totalSpace),
+		WithCapacityLimit(capacity),
 		WithChecksumStore(cs),
 	)
 	return ds
+}
+
+// commitFile commits the file at path as chunkId, deriving ChunkMeta from
+// the file's contents.
+func commitFile(t *testing.T, ds *DiskStore, path, chunkId string) error {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	sum := sha256.Sum256(data)
+	return ds.Commit(path, chunkId, ChunkMeta{SHA256: sum[:], Size: int64(len(data))})
 }
 
 // validChunkId returns a chunk id long enough for the default split level (2)
@@ -62,11 +73,13 @@ func TestNewDiskStore_Defaults(t *testing.T) {
 	require.NoError(t, cs.Open())
 	t.Cleanup(cs.CleanUp)
 
+	t.Chdir(t.TempDir()) // the default rootDir is "."; keep the tmp/ dir out of the source tree
 	ds, err := NewDiskStore(WithChecksumStore(cs))
 	require.NoError(t, err)
 	assert.Equal(t, ".", ds.rootDir, "default rootDir should be '.'")
+	assert.Equal(t, "tmp", ds.tempDir, "default tempDir should be <rootDir>/tmp")
 	assert.Equal(t, uint16(DIR_SHARD_LEVEL), ds.splitLevel, "default splitLevel")
-	assert.Equal(t, uint64(DEFAULT_STORE_SIZE), ds.totalSpace, "default totalSpace")
+	assert.Zero(t, ds.capacityLimit, "default is no capacity limit")
 }
 
 func TestNewDiskStore_WithOptions(t *testing.T) {
@@ -75,16 +88,17 @@ func TestNewDiskStore_WithOptions(t *testing.T) {
 	require.NoError(t, cs.Open())
 	t.Cleanup(cs.CleanUp)
 
+	root := filepath.Join(t.TempDir(), "mystore")
 	ds, err := NewDiskStore(
-		WithRootDir("/tmp/mystore"),
+		WithRootDir(root),
 		WithSplitLevel(3),
-		WithTotalSpace(1024),
+		WithCapacityLimit(1024),
 		WithChecksumStore(cs),
 	)
 	require.NoError(t, err)
-	assert.Equal(t, "/tmp/mystore", ds.rootDir)
+	assert.Equal(t, root, ds.rootDir)
 	assert.Equal(t, uint16(3), ds.splitLevel)
-	assert.Equal(t, uint64(1024), ds.totalSpace)
+	assert.Equal(t, uint64(1024), ds.capacityLimit)
 }
 
 func TestNewDiskStore_NilChecksumStore_ReturnsError(t *testing.T) {
@@ -99,54 +113,54 @@ func TestNewDiskStore_NilChecksumStore_ReturnsError(t *testing.T) {
 
 func TestWrite(t *testing.T) {
 	type tc struct {
-		name       string
-		chunkId    string
-		data       []byte
-		totalSpace uint64
-		wantErr    error
+		name     string
+		chunkId  string
+		data     []byte
+		capacity uint64
+		wantErr  error
 	}
 
 	cases := []tc{
 		{
-			name:       "valid write",
-			chunkId:    minChunkId,
-			data:       makeChunk(64, 'a'),
-			totalSpace: 1024,
-			wantErr:    nil,
+			name:     "valid write",
+			chunkId:  minChunkId,
+			data:     makeChunk(64, 'a'),
+			capacity: 1024,
+			wantErr:  nil,
 		},
 		{
-			name:       "empty chunkId returns InvalidChunkId",
-			chunkId:    "",
-			data:       []byte("hello"),
-			totalSpace: 1024,
-			wantErr:    InvalidChunkId,
+			name:     "empty chunkId returns InvalidChunkId",
+			chunkId:  "",
+			data:     []byte("hello"),
+			capacity: 1024,
+			wantErr:  InvalidChunkId,
 		},
 		{
-			name:       "too-short chunkId (fewer than 2*splitLevel bytes)",
-			chunkId:    "ab",
-			data:       []byte("hello"),
-			totalSpace: 1024,
-			wantErr:    InvalidChunkId,
+			name:     "too-short chunkId (fewer than 2*splitLevel bytes)",
+			chunkId:  "ab",
+			data:     []byte("hello"),
+			capacity: 1024,
+			wantErr:  InvalidChunkId,
 		},
 		{
-			name:       "data larger than free space returns InsufficientSpace",
-			chunkId:    minChunkId,
-			data:       makeChunk(512, 'b'),
-			totalSpace: 100,
-			wantErr:    InsufficientSpace,
+			name:     "data larger than free space returns InsufficientSpace",
+			chunkId:  minChunkId,
+			data:     makeChunk(512, 'b'),
+			capacity: 100,
+			wantErr:  InsufficientSpace,
 		},
 		{
-			name:       "zero-length data is allowed",
-			chunkId:    minChunkId,
-			data:       []byte{},
-			totalSpace: 1024,
-			wantErr:    nil,
+			name:     "zero-length data is allowed",
+			chunkId:  minChunkId,
+			data:     []byte{},
+			capacity: 1024,
+			wantErr:  nil,
 		},
 	}
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			ds := newTestDiskStore(t, c.totalSpace)
+			ds := newTestDiskStore(t, c.capacity)
 			err := ds.Write(c.chunkId, c.data)
 			if c.wantErr != nil {
 				assert.ErrorIs(t, err, c.wantErr)
@@ -350,24 +364,24 @@ func TestDelete_RemovesFileFromDisk(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Rename
+// Commit
 // ---------------------------------------------------------------------------
 
-func TestRename(t *testing.T) {
+func TestCommit(t *testing.T) {
 	ds := newTestDiskStore(t, 1024*1024)
 	data := makeChunk(128, 'n')
 
 	// Create a temp source file
-	tmpFile, err := os.CreateTemp(ds.rootDir, "*.tmp")
+	tmpFile, err := os.CreateTemp(ds.tempDir, "*.tmp")
 	require.NoError(t, err)
 	_, err = tmpFile.Write(data)
 	require.NoError(t, err)
 	require.NoError(t, tmpFile.Close())
 
-	require.NoError(t, ds.Rename(tmpFile.Name(), minChunkId))
+	require.NoError(t, commitFile(t, ds, tmpFile.Name(), minChunkId))
 
 	// File should now be tracked
-	assert.True(t, ds.Exists(minChunkId), "chunk should exist after Rename")
+	assert.True(t, ds.Exists(minChunkId), "chunk should exist after Commit")
 
 	// Checksum should be correct
 	_, err = ds.Verify(minChunkId)
@@ -378,29 +392,30 @@ func TestRename(t *testing.T) {
 	assert.Equal(t, uint64(len(data)), size)
 }
 
-func TestRename_MissingSource_ReturnsError(t *testing.T) {
+func TestCommit_MissingSource_ReturnsError(t *testing.T) {
 	ds := newTestDiskStore(t, 1024*1024)
-	err := ds.Rename("/nonexistent/path/file.tmp", minChunkId)
+	sum := sha256.Sum256(nil)
+	err := ds.Commit("/nonexistent/path/file.tmp", minChunkId, ChunkMeta{SHA256: sum[:]})
 	assert.Error(t, err)
 }
 
-func TestRename_EmptyChunkId_ReturnsInvalidChunkId(t *testing.T) {
+func TestCommit_EmptyChunkId_ReturnsInvalidChunkId(t *testing.T) {
 	ds := newTestDiskStore(t, 1024*1024)
-	tmpFile, err := os.CreateTemp(ds.rootDir, "*.tmp")
+	tmpFile, err := os.CreateTemp(ds.tempDir, "*.tmp")
 	require.NoError(t, err)
 	require.NoError(t, tmpFile.Close())
 
-	err = ds.Rename(tmpFile.Name(), "")
+	err = commitFile(t, ds, tmpFile.Name(), "")
 	assert.ErrorIs(t, err, InvalidChunkId)
 }
 
-func TestRename_TooShortChunkId_ReturnsInvalidChunkId(t *testing.T) {
+func TestCommit_TooShortChunkId_ReturnsInvalidChunkId(t *testing.T) {
 	ds := newTestDiskStore(t, 1024*1024)
-	tmpFile, err := os.CreateTemp(ds.rootDir, "*.tmp")
+	tmpFile, err := os.CreateTemp(ds.tempDir, "*.tmp")
 	require.NoError(t, err)
 	require.NoError(t, tmpFile.Close())
 
-	err = ds.Rename(tmpFile.Name(), "ab") // needs >= 4 chars for splitLevel=2
+	err = commitFile(t, ds, tmpFile.Name(), "ab") // needs >= 4 chars for splitLevel=2
 	assert.ErrorIs(t, err, InvalidChunkId)
 }
 
@@ -706,9 +721,10 @@ func TestChecksumIndex_Delete_KeyGoneFromGetAll(t *testing.T) {
 // Helper — tempDir same filesystem as rootDir (required for os.Rename)
 // ---------------------------------------------------------------------------
 
-// newTestDiskStoreWithTemp is like newTestDiskStore but sets tempDir == rootDir
-// so that os.Rename works without cross-device link errors.
-func newTestDiskStoreWithTemp(t *testing.T, totalSpace uint64) *DiskStore {
+// newTestDiskStoreWithTemp is like newTestDiskStore but requires construction
+// to succeed. tempDir is the default <rootDir>/tmp, on the same filesystem as
+// rootDir so os.Rename works without cross-device link errors.
+func newTestDiskStoreWithTemp(t *testing.T, capacity uint64) *DiskStore {
 	t.Helper()
 	dir := t.TempDir()
 	cs, err := NewChecksumIndexBoltDB[[]byte](ByteCodec{},
@@ -719,9 +735,8 @@ func newTestDiskStoreWithTemp(t *testing.T, totalSpace uint64) *DiskStore {
 	t.Cleanup(cs.CleanUp)
 	ds, err := NewDiskStore(
 		WithRootDir(dir),
-		WithTempDir(dir),
 		WithSplitLevel(2),
-		WithTotalSpace(totalSpace),
+		WithCapacityLimit(capacity),
 		WithChecksumStore(cs),
 	)
 	require.NoError(t, err)
@@ -729,27 +744,27 @@ func newTestDiskStoreWithTemp(t *testing.T, totalSpace uint64) *DiskStore {
 }
 
 // ---------------------------------------------------------------------------
-// TempDir
+// TempPath
 // ---------------------------------------------------------------------------
 
-// TestTempDir_PathFormat verifies TempDir returns a path inside ds.tempDir
+// TestTempPath_PathFormat verifies TempPath returns a path inside ds.tempDir
 // that includes the chunkId.
-func TestTempDir_PathFormat(t *testing.T) {
+func TestTempPath_PathFormat(t *testing.T) {
 	ds := newTestDiskStoreWithTemp(t, 1<<20)
-	path, err := ds.TempDir(minChunkId)
+	path, err := ds.TempPath(minChunkId)
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(filepath.Clean(path), filepath.Clean(ds.tempDir)),
-		"TempDir path %q should be under ds.tempDir %q", path, ds.tempDir)
+		"TempPath %q should be under ds.tempDir %q", path, ds.tempDir)
 	assert.Contains(t, path, minChunkId)
 }
 
-// TestTempDir_DifferentChunksGetDifferentPaths ensures two distinct chunkIds
+// TestTempPath_DifferentChunksGetDifferentPaths ensures two distinct chunkIds
 // produce distinct temp paths (concurrent writes must not collide).
-func TestTempDir_DifferentChunksGetDifferentPaths(t *testing.T) {
+func TestTempPath_DifferentChunksGetDifferentPaths(t *testing.T) {
 	ds := newTestDiskStoreWithTemp(t, 1<<20)
-	p1, err := ds.TempDir("aabbccddeeff")
+	p1, err := ds.TempPath("aabbccddeeff")
 	require.NoError(t, err)
-	p2, err := ds.TempDir("bbccddeeff00")
+	p2, err := ds.TempPath("bbccddeeff00")
 	require.NoError(t, err)
 	assert.NotEqual(t, p1, p2)
 }
@@ -780,9 +795,9 @@ func TestPathForChunk_TooShortChunkId_ReturnsError(t *testing.T) {
 	assert.ErrorIs(t, err, InvalidChunkId)
 }
 
-// TestRename_ChunkAvailableForRead ensures a Rename-committed chunk reads back
-// with the original bytes.
-func TestRename_ChunkAvailableForRead(t *testing.T) {
+// TestCommit_ChunkAvailableForRead ensures a committed chunk reads back with
+// the original bytes.
+func TestCommit_ChunkAvailableForRead(t *testing.T) {
 	ds := newTestDiskStoreWithTemp(t, 1<<20)
 	data := makeChunk(64, 'r')
 	tmp, err := os.CreateTemp(ds.tempDir, "*.tmp")
@@ -790,15 +805,15 @@ func TestRename_ChunkAvailableForRead(t *testing.T) {
 	_, err = tmp.Write(data)
 	require.NoError(t, err)
 	require.NoError(t, tmp.Close())
-	require.NoError(t, ds.Rename(tmp.Name(), minChunkId))
+	require.NoError(t, commitFile(t, ds, tmp.Name(), minChunkId))
 	got, err := ds.Read(minChunkId)
 	require.NoError(t, err)
 	assert.Equal(t, data, got)
 }
 
-// TestRename_SourceGoneAfterRename confirms the temp file is gone after a
-// successful rename (os.Rename moves, not copies).
-func TestRename_SourceGoneAfterRename(t *testing.T) {
+// TestCommit_SourceGoneAfterCommit confirms the temp file is gone after a
+// successful commit (the store moves it, not copies).
+func TestCommit_SourceGoneAfterCommit(t *testing.T) {
 	ds := newTestDiskStoreWithTemp(t, 1<<20)
 	tmp, err := os.CreateTemp(ds.tempDir, "*.tmp")
 	require.NoError(t, err)
@@ -806,9 +821,9 @@ func TestRename_SourceGoneAfterRename(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, tmp.Close())
 	tmpName := tmp.Name()
-	require.NoError(t, ds.Rename(tmpName, minChunkId))
+	require.NoError(t, commitFile(t, ds, tmpName, minChunkId))
 	_, statErr := os.Stat(tmpName)
-	assert.True(t, os.IsNotExist(statErr), "source temp file should be gone after Rename")
+	assert.True(t, os.IsNotExist(statErr), "source temp file should be gone after Commit")
 }
 
 // TestDelete_UsedSpaceDoesNotUnderflow checks the clamp in Delete: if
@@ -864,60 +879,24 @@ func TestWrite_Overwrite_InsufficientSpace(t *testing.T) {
 	require.NoError(t, ds.Write(minChunkId, makeChunk(150, 'c')))
 }
 
-// TestRename_OverwriteAccountsDelta commits a chunk via Rename, then re-renames
-// into the same chunkId with a different size and verifies usedSpace is the
-// size of the *current* file, not an accumulated sum.
-func TestRename_OverwriteAccountsDelta(t *testing.T) {
-	ds := newTestDiskStoreWithTemp(t, 1<<20)
-
-	// Helper: write payload to a temp file and return its path.
-	writeTmp := func(data []byte) string {
-		tmp, err := os.CreateTemp(ds.tempDir, "*.tmp")
-		require.NoError(t, err)
-		_, err = tmp.Write(data)
-		require.NoError(t, err)
-		require.NoError(t, tmp.Close())
-		return tmp.Name()
-	}
-
-	// First Rename: 256 bytes.
-	require.NoError(t, ds.Rename(writeTmp(makeChunk(256, 'a')), minChunkId))
-	size, _ := ds.Size()
-	assert.Equal(t, uint64(256), size)
-
-	// Second Rename (overwrite) with 128 bytes — usedSpace must NOT be 384.
-	require.NoError(t, ds.Rename(writeTmp(makeChunk(128, 'b')), minChunkId))
-	size, err := ds.Size()
-	require.NoError(t, err)
-	assert.Equal(t, uint64(128), size, "usedSpace should equal new file size after shrinking Rename overwrite")
-
-	// Third Rename (overwrite) with 512 bytes.
-	require.NoError(t, ds.Rename(writeTmp(makeChunk(512, 'c')), minChunkId))
-	size, err = ds.Size()
-	require.NoError(t, err)
-	assert.Equal(t, uint64(512), size, "usedSpace should equal new file size after growing Rename overwrite")
-}
-
-// TestRename_InsufficientSpace checks that Rename returns InsufficientSpace
-// when the net increase would exceed totalSpace.
-func TestRename_InsufficientSpace(t *testing.T) {
-	// Total = 200 bytes. Write a 100-byte chunk.
+// TestCommit_InsufficientSpace checks that Commit returns InsufficientSpace
+// when the chunk would exceed the capacity limit, and leaves the source for
+// the caller to clean up.
+func TestCommit_InsufficientSpace(t *testing.T) {
+	// Limit = 200 bytes. Write a 100-byte chunk.
 	ds := newTestDiskStoreWithTemp(t, 200)
 	require.NoError(t, ds.Write(minChunkId, makeChunk(100, 'a')))
 
-	// Now try to Rename a 201-byte file into the same chunkId.
-	// net delta = 201 - 100 = 101 > 100 free.
+	// A 101-byte chunk exceeds the remaining 100 bytes.
 	tmp, err := os.CreateTemp(ds.tempDir, "*.tmp")
 	require.NoError(t, err)
-	_, err = tmp.Write(makeChunk(201, 'z'))
+	_, err = tmp.Write(makeChunk(101, 'z'))
 	require.NoError(t, err)
 	require.NoError(t, tmp.Close())
 
-	err = ds.Rename(tmp.Name(), minChunkId)
-	// Temp file cleanup: it may or may not exist depending on when the check fires.
-	_ = os.Remove(tmp.Name())
-
+	err = commitFile(t, ds, tmp.Name(), "zzzz0001")
 	assert.ErrorIs(t, err, InsufficientSpace)
+	assert.FileExists(t, tmp.Name(), "a rejected commit leaves the source to the caller")
 }
 
 // TestChunkId_PathTraversal_Write ensures Write rejects chunkIds that contain
@@ -941,8 +920,8 @@ func TestChunkId_PathTraversal_Write(t *testing.T) {
 	}
 }
 
-// TestChunkId_PathTraversal_Rename ensures Rename rejects traversal chunkIds.
-func TestChunkId_PathTraversal_Rename(t *testing.T) {
+// TestChunkId_PathTraversal_Commit ensures Commit rejects traversal chunkIds.
+func TestChunkId_PathTraversal_Commit(t *testing.T) {
 	ds := newTestDiskStoreWithTemp(t, 1024*1024)
 
 	tmp, err := os.CreateTemp(ds.tempDir, "*.tmp")
@@ -959,14 +938,14 @@ func TestChunkId_PathTraversal_Rename(t *testing.T) {
 
 	for _, id := range traversalIds {
 		t.Run(id, func(t *testing.T) {
-			// Re-create the temp file for each iteration since Rename may move it.
+			// Re-create the temp file for each iteration since Commit may move it.
 			tmp2, err := os.CreateTemp(ds.tempDir, "*.tmp")
 			require.NoError(t, err)
 			_, err = tmp2.Write([]byte("data"))
 			require.NoError(t, err)
 			require.NoError(t, tmp2.Close())
 
-			err = ds.Rename(tmp2.Name(), id)
+			err = commitFile(t, ds, tmp2.Name(), id)
 			_ = os.Remove(tmp2.Name()) // cleanup if not moved
 			assert.ErrorIs(t, err, InvalidChunkId, "chunkId %q should be rejected as invalid", id)
 		})
@@ -993,9 +972,9 @@ func TestChunkId_PathTraversal_Read(t *testing.T) {
 	}
 }
 
-// TestChunkId_PathTraversal_TempDir ensures TempDir returns an error instead
-// of constructing an escaped path.
-func TestChunkId_PathTraversal_TempDir(t *testing.T) {
+// TestChunkId_PathTraversal_TempPath ensures TempPath returns an error
+// instead of constructing an escaped path.
+func TestChunkId_PathTraversal_TempPath(t *testing.T) {
 	ds := newTestDiskStoreWithTemp(t, 1024*1024)
 
 	traversalIds := []string{
@@ -1006,10 +985,10 @@ func TestChunkId_PathTraversal_TempDir(t *testing.T) {
 
 	for _, id := range traversalIds {
 		t.Run(id, func(t *testing.T) {
-			path, err := ds.TempDir(id)
+			path, err := ds.TempPath(id)
 			assert.Empty(t, path)
 			assert.ErrorIs(t, err, InvalidChunkId,
-				"TempDir with traversal chunkId should return InvalidChunkId")
+				"TempPath with traversal chunkId should return InvalidChunkId")
 		})
 	}
 }
@@ -1020,7 +999,7 @@ func TestChunkId_PathTraversal_TempDir(t *testing.T) {
 func TestConcurrent_Write_UsedSpace(t *testing.T) {
 	const n = 50
 	const chunkSize = 256
-	// totalSpace must accommodate all concurrent writes.
+	// capacity must accommodate all concurrent writes.
 	ds := newTestDiskStore(t, n*chunkSize*2)
 
 	ids := make([]string, n)

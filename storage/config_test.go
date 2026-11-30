@@ -214,3 +214,41 @@ func TestAdvertiseAddr_EmptyByDefault(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, cfg.AdvertiseAddr)
 }
+
+func TestCapacityBytes_DefaultIsDiskLimited(t *testing.T) {
+	t.Setenv(EnvStorageJsonConfigPath, "")
+	cfg, err := LoadConfigDefaultFlow()
+	require.NoError(t, err)
+	assert.Zero(t, cfg.CapacityBytes, "0 means limited only by filesystem free space")
+}
+
+func TestCapacityBytes_JSONAndEnv(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	require.NoError(t, os.WriteFile(configPath, []byte(`{"capacity_bytes": 1048576}`), 0o644))
+
+	t.Setenv(EnvStorageJsonConfigPath, configPath)
+	cfg, err := LoadConfigDefaultFlow()
+	require.NoError(t, err)
+	assert.Equal(t, uint64(1<<20), cfg.CapacityBytes)
+
+	t.Setenv(EnvStorageCapacityBytes, "2048")
+	cfg, err = LoadConfigDefaultFlow()
+	require.NoError(t, err)
+	assert.Equal(t, uint64(2048), cfg.CapacityBytes, "env overrides JSON")
+}
+
+func TestCapacityBytes_RejectsInvalid(t *testing.T) {
+	for _, v := range []string{"-1", "lots", "1.5"} {
+		t.Run(v, func(t *testing.T) {
+			t.Setenv(EnvStorageCapacityBytes, v)
+			err := DefaultStorageNodeConfig().ApplyEnv()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "invalid env var STORAGE_CAPACITY_BYTES")
+		})
+	}
+
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	require.NoError(t, os.WriteFile(configPath, []byte(`{"capacity_bytes": -5}`), 0o644))
+	_, err := LoadFromJSON(configPath)
+	assert.Error(t, err, "negative capacity_bytes must be rejected")
+}

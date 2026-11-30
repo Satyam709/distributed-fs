@@ -115,7 +115,7 @@ func (s *ReplicationServerHandler) ReplicateChunk(
 				s.logger.Error("ReplicateChunk: write failed", wErr,
 					slog.String("chunkId", registeredChunkId))
 				writer.Abort()
-				return status.Error(codes.Internal, "failed to write frame")
+				return chunkWriteStatus(wErr, "failed to write frame")
 			}
 		}
 
@@ -127,7 +127,7 @@ func (s *ReplicationServerHandler) ReplicateChunk(
 			if fErr := writer.Finalize(finalChecksum); fErr != nil {
 				s.logger.Error("ReplicateChunk: finalise failed", fErr,
 					slog.String("chunkId", registeredChunkId))
-				return status.Error(codes.Internal, "failed to finalise chunk")
+				return chunkWriteStatus(fErr, "failed to finalise chunk")
 			}
 			s.logger.Info("ReplicateChunk: chunk stored",
 				slog.String("chunkId", registeredChunkId))

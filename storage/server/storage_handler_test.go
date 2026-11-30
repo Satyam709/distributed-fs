@@ -47,9 +47,8 @@ func newTestServerWith(t *testing.T, meta MetadataCommitter, r ...Replicator) (p
 
 	ds, err := store.NewDiskStore(
 		store.WithRootDir(dir),
-		store.WithTempDir(dir),
 		store.WithSplitLevel(2),
-		store.WithTotalSpace(64*1024*1024),
+		store.WithCapacityLimit(64*1024*1024),
 		store.WithChecksumStore(cs),
 	)
 	require.NoError(t, err)
@@ -185,6 +184,38 @@ func TestPutChunk_EmptyStream(t *testing.T) {
 	_, rpcErr := stream.CloseAndRecv()
 	require.Error(t, rpcErr)
 	assert.Equal(t, codes.InvalidArgument, status.Code(rpcErr))
+}
+
+// TestPutChunk_IdenticalRetrySucceeds covers a client retrying an upload
+// whose first attempt already committed: the store must accept it.
+func TestPutChunk_IdenticalRetrySucceeds(t *testing.T) {
+	client, ds := newTestServer(t)
+	payload := []byte("uploaded twice")
+
+	putChunk(t, client, serverTestChunkId, payload)
+	putChunk(t, client, serverTestChunkId, payload)
+
+	got, err := ds.Read(serverTestChunkId)
+	require.NoError(t, err)
+	assert.Equal(t, payload, got)
+	size, _ := ds.Size()
+	assert.Equal(t, uint64(len(payload)), size)
+}
+
+// TestPutChunk_ConflictingContentAlreadyExists rejects different content for
+// an existing chunk id without touching the stored chunk.
+func TestPutChunk_ConflictingContentAlreadyExists(t *testing.T) {
+	client, ds := newTestServer(t)
+	original := []byte("original content")
+	putChunk(t, client, serverTestChunkId, original)
+
+	_, rpcErr := send(t, client, buildFrames(serverTestChunkId, []byte("other content"), 1024))
+	require.Error(t, rpcErr)
+	assert.Equal(t, codes.AlreadyExists, status.Code(rpcErr))
+
+	got, err := ds.Read(serverTestChunkId)
+	require.NoError(t, err)
+	assert.Equal(t, original, got)
 }
 
 // TestPutChunk_ChecksumMismatch expects codes.Internal for a bad checksum.

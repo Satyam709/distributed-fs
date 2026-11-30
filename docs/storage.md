@@ -24,6 +24,7 @@ The Storage Node is the data plane component of the distributed file system. It 
 | `STORAGE_ADVERTISE_ADDR` | string | (empty) | Address advertised to metadata/peers for Docker/NAT |
 | `STORAGE_METADATA_ADDRS` | string | `:3000` | Comma-separated metadata node addresses |
 | `STORAGE_DATA_DIR` | string | `./data` | Root directory for chunk storage |
+| `STORAGE_CAPACITY_BYTES` | uint64 | `0` | Maximum bytes of chunk data to store; `0` = limited only by filesystem free space |
 | `STORAGE_REPLICATION_FACTOR` | int | `3` | Target replica count per chunk |
 | `STORAGE_TIMEOUT` | duration | `120s` | General operation timeout |
 | `STORAGE_HEARTBEAT_INTERVAL` | duration | `3s` | Interval between heartbeat messages |
@@ -43,6 +44,7 @@ The Storage Node is the data plane component of the distributed file system. It 
   "timeout": "120s",
   "heartbeat_interval": "3s",
   "data_dir": "/storage_node/data",
+  "capacity_bytes": 0,
   "replication_factor": 3,
   "rpc_timeout": "10s",
   "retry_max_attempts": 5,
@@ -89,7 +91,7 @@ The Storage Node is the data plane component of the distributed file system. It 
 1. **Load configuration** — defaults → JSON file → environment variables → validate
 2. **Load or generate NodeID** — read from `<DataDir>/node_id`, or generate UUID and persist
 3. **Initialize chunk store** — create directory structure, open BoltDB checksum index
-4. **Scan chunk inventory** — walk data dir, collect chunk IDs and checksums
+4. **Recover chunk store** — purge `<DataDir>/tmp/`, re-index chunk files that have no index entry, drop index entries whose file is missing, and recompute used space from the chunk files (logged as a recovery report)
 5. **Connect to metadata** — dial configured metadata addresses
 6. **Register with metadata** — send `RegisterNode` with address and chunk inventory
 7. **Start heartbeat sender** — periodic heartbeat every 3s
@@ -116,13 +118,19 @@ Two-level prefix sharding to avoid inode limits at scale:
 
 ### Write Strategy
 
-1. Write incoming chunk data to `<DataDir>/tmp/<random>.tmp`
+1. Write incoming chunk data to a unique `<DataDir>/tmp/<chunk_id>.<uuid>.tmp` (chunks over 64 MiB are rejected)
 2. Compute SHA256 checksum simultaneously during write (single pass)
-3. `fsync` the temp file
-4. Atomically `rename` the temp file to its final sharded path
+3. `fsync` the temp file once, after the last frame
+4. Reserve capacity, then atomically `rename` the temp file to its final sharded path and `fsync` the directories involved
 5. Store checksum in BoltDB index
 
-The atomic rename guarantees no reader ever sees a partial chunk.
+The atomic rename guarantees no reader ever sees a partial chunk. A crash
+before step 5 leaves an unindexed chunk file, which startup recovery
+re-indexes.
+
+Commits are idempotent: uploading a chunk the node already holds with the
+same SHA256 succeeds without rewriting it, while different content for an
+existing chunk ID is rejected with `AlreadyExists`.
 
 ### Checksum Index
 

@@ -30,9 +30,8 @@ func newTestStore(t *testing.T) store.Store {
 
 	ds, err := store.NewDiskStore(
 		store.WithRootDir(dir),
-		store.WithTempDir(dir),
 		store.WithSplitLevel(2),
-		store.WithTotalSpace(64*1024*1024), // 64 MiB
+		store.WithCapacityLimit(64*1024*1024), // 64 MiB
 		store.WithChecksumStore(cs),
 	)
 	require.NoError(t, err)
@@ -156,8 +155,8 @@ func TestChunkWriter_TempFileLocation(t *testing.T) {
 	require.NoError(t, err)
 	defer w.Abort()
 
-	// TempDir for this chunk lives directly under the store tmp dir.
-	tmpPath, err := s.TempDir(testChunkId)
+	// TempPath for this chunk lives directly under the store tmp dir.
+	tmpPath, err := s.TempPath(testChunkId)
 	require.NoError(t, err)
 	expectedDir := filepath.Dir(tmpPath)
 	actualDir := filepath.Dir(w.filepath)
@@ -233,4 +232,47 @@ func TestChunkWriter_LargePayload_MultipleFrames(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, full, got)
+}
+
+// TestWriter_RejectsOversize ensures a write that would grow the chunk past
+// MaxSize fails with ErrChunkTooLarge and nothing is committed.
+func TestWriter_RejectsOversize(t *testing.T) {
+	s := newTestStore(t)
+	w, err := NewChunkWriter(testChunkId, s)
+	require.NoError(t, err)
+	assert.Equal(t, int64(MaxChunkBytes), w.MaxSize, "default limit is MaxChunkBytes")
+	w.MaxSize = 8
+
+	require.NoError(t, w.Write([]byte("12345678")))
+	err = w.Write([]byte("9"))
+	assert.ErrorIs(t, err, ErrChunkTooLarge)
+	assert.Equal(t, int64(8), w.Written(), "rejected bytes must not be written")
+
+	w.Abort()
+	assert.False(t, s.Exists(testChunkId))
+}
+
+// TestWriter_FinalizeIdenticalRetry ensures finalizing an identical chunk a
+// second time (e.g. a client retry after a lost response) succeeds and leaves
+// no temp file behind.
+func TestWriter_FinalizeIdenticalRetry(t *testing.T) {
+	s := newTestStore(t)
+	payload := []byte("retried upload")
+	sum := sha256.Sum256(payload)
+
+	for range 2 {
+		w, err := NewChunkWriter(testChunkId, s)
+		require.NoError(t, err)
+		require.NoError(t, w.Write(payload))
+		require.NoError(t, w.Finalize(sum[:]))
+		assert.NoFileExists(t, w.filepath)
+	}
+
+	other := []byte("different body")
+	otherSum := sha256.Sum256(other)
+	w, err := NewChunkWriter(testChunkId, s)
+	require.NoError(t, err)
+	require.NoError(t, w.Write(other))
+	assert.ErrorIs(t, w.Finalize(otherSum[:]), store.ErrChunkExists)
+	assert.NoFileExists(t, w.filepath, "a failed finalize must clean up its temp file")
 }

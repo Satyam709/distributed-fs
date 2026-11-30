@@ -54,12 +54,27 @@ func main() {
 		store.WithChecksumStore(boltDb),
 		store.WithRootDir(rootDataDir),
 		store.WithTempDir(filepath.Join(rootDataDir, "tmp")),
+		store.WithCapacityLimit(cfg.CapacityBytes),
 		store.WithDiskStoreLogger(logger),
 	)
 	if err != nil {
 		logger.FatalError("failed to create disk store", err)
 	}
-	logger.Info("disk store ready", slog.String("rootDir", rootDataDir))
+
+	// Reconcile disk and index before serving: purge half-written temp
+	// files, re-index chunks renamed but never indexed, and restore usedSpace.
+	report, err := diskStore.Recover()
+	if err != nil {
+		logger.FatalError("disk store recovery failed", err)
+	}
+	logger.Info("disk store ready",
+		slog.String("rootDir", rootDataDir),
+		slog.Uint64("capacityBytes", cfg.CapacityBytes),
+		slog.Int("tempRemoved", report.TempRemoved),
+		slog.Int("reindexed", report.Reindexed),
+		slog.Int("danglingIndex", report.DanglingIndex),
+		slog.Uint64("usedBytes", report.UsedBytes),
+	)
 
 	retryPolicy := retry.Policy{
 		MaxAttempts: cfg.RetryMaxAttempts,
