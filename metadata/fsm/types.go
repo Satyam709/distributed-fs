@@ -124,6 +124,11 @@ type RepairJob struct {
 	NextAttemptAt time.Time `json:"next_attempt_at"`
 	// DispatchedAt is when the job was last handed to its source node.
 	DispatchedAt time.Time `json:"dispatched_at"`
+	// Dispatches counts how often the job was handed to its source node;
+	// the FSM increments it whenever the job becomes in-progress. Its
+	// current value identifies the current dispatch: a result report must
+	// echo it to be credited.
+	Dispatches uint64 `json:"dispatches"`
 }
 
 // IsActive reports whether the job is pending or in progress, i.e. still

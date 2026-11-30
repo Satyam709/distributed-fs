@@ -251,10 +251,12 @@ func (hs *HeartbeatSender) enqueueRepairJobs(jobs []*pb_meta.RepairInstruction) 
 	var dropped []*pb_meta.RepairInstruction
 	for _, job := range jobs {
 		enqueued := hs.replicator.EnqueueRepair(replication.RepairJob{
-			JobID:   job.JobId,
-			ChunkID: job.ChunkId,
-			Source:  job.SourceAddr,
-			Target:  job.TargetAddr,
+			JobID:         job.JobId,
+			ChunkID:       job.ChunkId,
+			Source:        job.SourceAddr,
+			Target:        job.TargetAddr,
+			TargetNodeID:  job.TargetNodeId,
+			DispatchToken: job.DispatchToken,
 		})
 		if !enqueued {
 			dropped = append(dropped, job)
@@ -283,10 +285,12 @@ func (hs *HeartbeatSender) reportDropped(ctx context.Context, dropped []*pb_meta
 		}
 		reqCtx, cancel := context.WithTimeout(ctx, droppedJobReportTimeout)
 		_, err := hs.client.ReportRepairResult(reqCtx, &pb_meta.ReportRepairResultRequest{
-			JobId:      job.JobId,
-			JobSucceed: false,
-			Error:      "job dropped: job queue is full",
-			NodeId:     hs.nodeInfo.GetNodeID(),
+			JobId:         job.JobId,
+			JobSucceed:    false,
+			Error:         "job dropped: job queue is full",
+			NodeId:        hs.nodeInfo.GetNodeID(),
+			TargetNodeId:  job.TargetNodeId,
+			DispatchToken: job.DispatchToken,
 		})
 		cancel()
 		if err != nil {

@@ -171,6 +171,9 @@ var (
 	// ErrRepairJobConflict: a conditional CmdUpdateRepairJob found the job
 	// in a status other than its FromStatus.
 	ErrRepairJobConflict = errors.New("repair job is not in the expected status")
+	// ErrEvictUnderReplicates: a conditional CmdEvictChunkFromNode would
+	// leave the chunk with fewer durable replicas than it requires.
+	ErrEvictUnderReplicates = errors.New("eviction would leave the chunk under-replicated")
 )
 
 // NewEmptyMetadataFsm creates a MetadataFSM with empty registries.
@@ -958,6 +961,10 @@ func (mfsm *MetadataFSM) normalizeReplicaNodeIDsLocked(rawIDs []string) []string
 // slice is replaced, never edited in place (copy-on-write). Evicting a
 // node that holds no replica is a no-op, so repeated evictions are safe.
 //
+// A set RequireDurableAtLeast is re-checked here, against the node statuses
+// at apply time, so a decision taken on an older view can never drop the
+// chunk below its replication factor.
+//
 // A deleting chunk left with no replica is purged from the registry, and
 // its file record with it once the file has no chunk left.
 func (mfsm *MetadataFSM) handleCmdEvictChunkFromNode(req CommandEvictChunkFromNode) error {
@@ -973,6 +980,12 @@ func (mfsm *MetadataFSM) handleCmdEvictChunkFromNode(req CommandEvictChunkFromNo
 	if idx == -1 {
 		return nil
 	}
+	if req.RequireDurableAtLeast > 0 {
+		if durable := mfsm.durableReplicasExcept(chunk, req.NodeID); durable < req.RequireDurableAtLeast {
+			return fmt.Errorf("cmdEvictChunk: %w: chunk %s would keep %d durable replicas without %s, needs %d",
+				ErrEvictUnderReplicates, req.ChunkID, durable, req.NodeID, req.RequireDurableAtLeast)
+		}
+	}
 	replicas := make([]string, 0, len(chunk.Replicas)-1)
 	replicas = append(replicas, chunk.Replicas[:idx]...)
 	replicas = append(replicas, chunk.Replicas[idx+1:]...)
@@ -985,6 +998,20 @@ func (mfsm *MetadataFSM) handleCmdEvictChunkFromNode(req CommandEvictChunkFromNo
 		mfsm.fiMutex.Unlock()
 	}
 	return nil
+}
+
+// durableReplicasExcept counts chunk's replicas, other than nodeID, on
+// nodes that may serve (see ReplicaView.Durable). crMutex must be held.
+func (mfsm *MetadataFSM) durableReplicasExcept(chunk *ChunkRecord, nodeID string) int {
+	mfsm.nrMutex.RLock()
+	defer mfsm.nrMutex.RUnlock()
+	durable := 0
+	for _, id := range chunk.Replicas {
+		if node, ok := mfsm.nodeRegistry[id]; ok && id != nodeID && node.Status.Serves() {
+			durable++
+		}
+	}
+	return durable
 }
 
 // handleCmdMarkChunkLost marks a chunk as permanently lost.
@@ -1065,6 +1092,8 @@ func (mfsm *MetadataFSM) handleCmdCreateRepairJob(req CommandCreateRepairJob) er
 // about one job (a dispatch racing a timeout, a late result report) cannot
 // both apply. The attempt counter is derived from the prior state: it is
 // incremented whenever the job becomes failed, unless KeepAttempts is set.
+// Likewise the dispatch counter is incremented whenever it becomes
+// in-progress.
 func (mfsm *MetadataFSM) handleCmdUpdateRepairJob(req CommandUpdateRepairJob) error {
 	mfsm.jrMutex.Lock()
 	defer mfsm.jrMutex.Unlock()
@@ -1078,6 +1107,9 @@ func (mfsm *MetadataFSM) handleCmdUpdateRepairJob(req CommandUpdateRepairJob) er
 	}
 	if req.Status == RepairStatusFailed && job.Status != RepairStatusFailed && !req.KeepAttempts {
 		job.Attempts++
+	}
+	if req.Status == RepairStatusInProgress && job.Status != RepairStatusInProgress {
+		job.Dispatches++
 	}
 	job.Status = req.Status
 	job.UpdatedAt = req.UpdatedAt

@@ -49,6 +49,9 @@ type recordingProposer struct {
 	leader   bool
 	proposed []fsm.MetadataCommand
 	failNext map[fsm.MetadataCmdType]int // proposals of a type to reject unapplied
+	// beforeApply, when set, runs before each proposal is applied: it
+	// stands in for entries committed between a decision and its proposal.
+	beforeApply func(fsm.MetadataCommand)
 }
 
 var errInjected = errors.New("injected proposal failure")
@@ -77,7 +80,11 @@ func (p *recordingProposer) Propose(cmd fsm.MetadataCommand) error {
 		return errInjected
 	}
 	p.proposed = append(p.proposed, cmd)
+	hook := p.beforeApply
 	p.mu.Unlock()
+	if hook != nil {
+		hook(cmd)
+	}
 	return applyCommand(p.fsm, cmd)
 }
 
@@ -226,6 +233,23 @@ func (h *harness) job(jobID string) fsm.RepairJob {
 	j, err := h.fsm.GetRepairJob(jobID)
 	require.NoError(h.t, err)
 	return j
+}
+
+// reportOf is the report a storage node sends for jobID's current dispatch.
+func (h *harness) reportOf(jobID string, success bool, errMsg string) RepairReport {
+	h.t.Helper()
+	return reportFor(h.job(jobID), success, errMsg)
+}
+
+// reportFor is the report a storage node sends for job as dispatched.
+func reportFor(job fsm.RepairJob, success bool, errMsg string) RepairReport {
+	return RepairReport{
+		JobID:         job.JobID,
+		TargetNodeID:  job.TargetNodeID,
+		DispatchToken: job.Dispatches,
+		Success:       success,
+		Error:         errMsg,
+	}
 }
 
 func (h *harness) activeTargets(chunkID string) []string {
@@ -526,7 +550,7 @@ func TestOnJobComplete_SuccessAddsReplica(t *testing.T) {
 	h.rs.DispatchForNode("a")
 	h.prop.reset()
 
-	require.NoError(t, h.rs.OnJobComplete("j1", true, ""))
+	require.NoError(t, h.rs.OnJobComplete(h.reportOf("j1", true, "")))
 
 	updates := h.prop.ofType(fsm.CmdUpdateRepairJob)
 	require.Len(t, updates, 1)
@@ -548,7 +572,7 @@ func TestOnJobComplete_FailureSchedulesBackoff(t *testing.T) {
 
 	now := t0.Add(10 * time.Second)
 	h.clock.Set(now)
-	require.NoError(t, h.rs.OnJobComplete("j1", false, "disk full"))
+	require.NoError(t, h.rs.OnJobComplete(h.reportOf("j1", false, "disk full")))
 
 	job := h.job("j1")
 	assert.Equal(t, fsm.RepairStatusFailed, job.Status)
@@ -562,11 +586,11 @@ func TestOnJobComplete_StaleReportsAreIgnored(t *testing.T) {
 	h.completeChunk("c1", "a", "b")
 	h.createJob("j1", "c1", "a", "c")
 	h.rs.DispatchForNode("a")
-	require.NoError(t, h.rs.OnJobComplete("j1", true, ""))
+	require.NoError(t, h.rs.OnJobComplete(h.reportOf("j1", true, "")))
 	h.prop.reset()
 
-	require.NoError(t, h.rs.OnJobComplete("j1", true, ""), "duplicate success")
-	require.NoError(t, h.rs.OnJobComplete("j1", false, "late failure"))
+	require.NoError(t, h.rs.OnJobComplete(h.reportOf("j1", true, "")), "duplicate success")
+	require.NoError(t, h.rs.OnJobComplete(h.reportOf("j1", false, "late failure")))
 
 	assert.Zero(t, h.prop.count())
 	assert.Equal(t, fsm.RepairStatusDone, h.job("j1").Status)
@@ -574,7 +598,78 @@ func TestOnJobComplete_StaleReportsAreIgnored(t *testing.T) {
 
 func TestOnJobComplete_UnknownJob(t *testing.T) {
 	h := newHarness(t)
-	assert.ErrorIs(t, h.rs.OnJobComplete("ghost", true, ""), fsm.ErrJobNotFound)
+	assert.ErrorIs(t, h.rs.OnJobComplete(RepairReport{JobID: "ghost", Success: true}), fsm.ErrJobNotFound)
+}
+
+// redispatchAfterTimeout dispatches j1 from a, lets it time out, retries it
+// and dispatches it again. It returns the report of the first dispatch.
+func (h *harness) redispatchAfterTimeout() RepairReport {
+	h.t.Helper()
+	// Run the initial rescan now and no other, so that only j1's retry
+	// covers the chunk's deficit.
+	h.rs.cfg.RescanInterval = time.Hour
+	h.rs.Tick()
+	first := h.rs.DispatchForNode("a")
+	require.Len(h.t, first, 1)
+	h.clock.Set(t0.Add(2*time.Minute + time.Second))
+	h.rs.Tick() // times out
+	require.Equal(h.t, fsm.RepairStatusFailed, h.job("j1").Status)
+	h.clock.Set(t0.Add(3 * time.Minute))
+	h.rs.Tick() // retries: back to pending
+	require.Equal(h.t, fsm.RepairStatusPending, h.job("j1").Status)
+	require.Len(h.t, h.rs.DispatchForNode("a"), 1)
+	return reportFor(first[0], true, "")
+}
+
+func TestOnJobComplete_LateSuccessForEarlierTargetIsIgnored(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b")
+	h.createJob("j1", "c1", "a", "c")
+	late := h.redispatchAfterTimeout()
+	require.Equal(t, "d", h.job("j1").TargetNodeID, "the retry picked a new target")
+	h.prop.reset()
+
+	// The copy from the first dispatch landed on c, not on the job's
+	// current target d.
+	require.NoError(t, h.rs.OnJobComplete(late))
+
+	assert.Empty(t, h.prop.ofType(fsm.CmdAddChunkReplica), "no phantom replica on d")
+	assert.Equal(t, []string{"a", "b"}, h.replicas("c1"))
+	assert.Equal(t, fsm.RepairStatusInProgress, h.job("j1").Status, "the current dispatch stays open")
+}
+
+func TestOnJobComplete_LateReportForEarlierDispatchIsIgnored(t *testing.T) {
+	h := newHarness(t)
+	h.killNode("d") // leaves c the only eligible target, so the retry keeps it
+	h.completeChunk("c1", "a", "b")
+	h.createJob("j1", "c1", "a", "c")
+	late := h.redispatchAfterTimeout()
+	require.Equal(t, "c", h.job("j1").TargetNodeID)
+	h.prop.reset()
+
+	late.Success, late.Error = false, "late failure"
+	require.NoError(t, h.rs.OnJobComplete(late))
+	assert.Zero(t, h.prop.count(), "a late failure does not fail the new dispatch")
+	assert.Equal(t, fsm.RepairStatusInProgress, h.job("j1").Status)
+
+	require.NoError(t, h.rs.OnJobComplete(h.reportOf("j1", true, "")))
+	assert.Equal(t, fsm.RepairStatusDone, h.job("j1").Status, "the current dispatch is credited")
+	assert.Equal(t, []string{"a", "b", "c"}, h.replicas("c1"))
+}
+
+func TestOnJobComplete_SuccessAfterTimeoutIsCredited(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b")
+	h.createJob("j1", "c1", "a", "c")
+	h.rs.DispatchForNode("a")
+	h.clock.Set(t0.Add(2*time.Minute + time.Second))
+	h.rs.Tick() // times out, but keeps its target until retried
+	require.Equal(t, fsm.RepairStatusFailed, h.job("j1").Status)
+
+	require.NoError(t, h.rs.OnJobComplete(h.reportOf("j1", true, "")))
+
+	assert.Equal(t, fsm.RepairStatusDone, h.job("j1").Status)
+	assert.Equal(t, []string{"a", "b", "c"}, h.replicas("c1"))
 }
 
 func TestOnJobComplete_ReplicaRegisteredEvenIfClosingFails(t *testing.T) {
@@ -584,7 +679,7 @@ func TestOnJobComplete_ReplicaRegisteredEvenIfClosingFails(t *testing.T) {
 	h.rs.DispatchForNode("a")
 	h.prop.failOnce(fsm.CmdUpdateRepairJob)
 
-	require.Error(t, h.rs.OnJobComplete("j1", true, ""))
+	require.Error(t, h.rs.OnJobComplete(h.reportOf("j1", true, "")))
 
 	ck, err := h.fsm.GetChunk("c1")
 	require.NoError(t, err)
@@ -765,7 +860,7 @@ func TestDrain_EvictAfterRF(t *testing.T) {
 	require.Len(t, jobs, 3)
 
 	for i, job := range jobs {
-		require.NoError(t, h.rs.OnJobComplete(job.JobID, true, ""))
+		require.NoError(t, h.rs.OnJobComplete(h.reportOf(job.JobID, true, "")))
 		if i < len(jobs)-1 {
 			assert.Empty(t, h.prop.ofType(fsm.CmdEvictChunkFromNode), "d stays listed until RF is met without it")
 		}
@@ -789,6 +884,26 @@ func TestDrain_EvictsAtOnceWhenAlreadyAtRF(t *testing.T) {
 	assert.Empty(t, h.prop.ofType(fsm.CmdCreateRepairJob))
 	require.Len(t, h.prop.ofType(fsm.CmdEvictChunkFromNode), 1)
 	assert.Equal(t, []string{"a", "b", "c"}, h.replicas("c1"))
+}
+
+func TestDrain_EvictNeverDropsBelowRF(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b", "c", "d")
+	h.drainNode("d")
+	// c dies between the scheduler's read and its evict proposal.
+	h.prop.beforeApply = func(cmd fsm.MetadataCommand) {
+		if cmd.Type == fsm.CmdEvictChunkFromNode {
+			h.prop.beforeApply = nil
+			h.killNode("c")
+		}
+	}
+
+	h.rs.TriggerRepair("d")
+
+	evicts := h.prop.ofType(fsm.CmdEvictChunkFromNode)
+	require.Len(t, evicts, 1)
+	assert.Equal(t, 3, decode[fsm.CommandEvictChunkFromNode](t, evicts[0]).RequireDurableAtLeast)
+	assert.Equal(t, []string{"a", "b", "c", "d"}, h.replicas("c1"), "d is kept: without it only a and b remain")
 }
 
 func TestDrain_PrefersStayingSource(t *testing.T) {
@@ -991,7 +1106,7 @@ func TestOnJobComplete_SuccessOnPurgedChunkClosesJob(t *testing.T) {
 	_, err := h.fsm.GetChunk("c1")
 	require.ErrorIs(t, err, fsm.ErrChunkNotFound, "precondition: the chunk is purged")
 
-	require.NoError(t, h.rs.OnJobComplete("j1", true, ""))
+	require.NoError(t, h.rs.OnJobComplete(h.reportOf("j1", true, "")))
 	assert.Equal(t, fsm.RepairStatusDone, h.job("j1").Status)
 }
 

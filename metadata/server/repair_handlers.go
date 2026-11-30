@@ -6,6 +6,7 @@ import (
 
 	pb "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	"github.com/satyam709/distributed-fs/metadata/fsm"
+	"github.com/satyam709/distributed-fs/metadata/scheduler"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -16,7 +17,14 @@ func (h *MetadataServiceHandler) ReportRepairResult(ctx context.Context, req *pb
 	if !h.isLeader() {
 		return nil, h.leaderRedirect(ctx)
 	}
-	if err := h.deps.Scheduler.OnJobComplete(req.JobId, req.JobSucceed, req.Error); err != nil {
+	err := h.deps.Scheduler.OnJobComplete(scheduler.RepairReport{
+		JobID:         req.JobId,
+		TargetNodeID:  req.TargetNodeId,
+		DispatchToken: req.DispatchToken,
+		Success:       req.JobSucceed,
+		Error:         req.Error,
+	})
+	if err != nil {
 		if errors.Is(err, fsm.ErrJobNotFound) {
 			return nil, status.Errorf(codes.NotFound, "repair job not found: %s", req.JobId)
 		}

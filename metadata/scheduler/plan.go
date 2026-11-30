@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"errors"
 	"slices"
 	"time"
 
@@ -87,14 +88,21 @@ func (rs *RepairScheduler) planChunk(chunkID string, active []fsm.RepairJob) {
 
 // evictDrained removes the chunk's draining replicas from its replica list
 // once its durable replicas alone meet the replication factor: only then
-// is the draining copy no longer needed. The node's on-disk copy is
-// cleaned up later by reconciliation.
+// is the draining copy no longer needed. The FSM re-checks that condition
+// when it applies the eviction, so a node lost since st was read cannot
+// leave the chunk short. The node's on-disk copy is cleaned up later by
+// reconciliation.
 func (rs *RepairScheduler) evictDrained(st repairState) {
 	if st.replicas.Durable < rs.cfg.ReplicationFactor {
 		return
 	}
 	for _, node := range st.replicas.Draining() {
-		if err := rs.proposeEvict(st.chunk.ChunkID, node.NodeID, "drained: replication factor restored"); err != nil {
+		err := rs.proposeEvict(st.chunk.ChunkID, node.NodeID, "drained: replication factor restored", rs.cfg.ReplicationFactor)
+		switch {
+		case errors.Is(err, fsm.ErrEvictUnderReplicates):
+			rs.logger.Debug("keeping drained replica: the chunk is short without it",
+				"chunkID", st.chunk.ChunkID, "nodeID", node.NodeID)
+		case err != nil:
 			rs.logger.Warn("failed to evict drained replica", "chunkID", st.chunk.ChunkID, "nodeID", node.NodeID, "err", err)
 		}
 	}

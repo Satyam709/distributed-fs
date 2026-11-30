@@ -184,6 +184,10 @@ message RepairInstruction {
   string target_node_id = 5; // destination node that should receive the replica
   string target_addr = 6;
   bool delete_source = 7; // true when instruction is to delete local source replica
+  // Identifies this dispatch of the job. The node echoes it, with
+  // target_node_id, in its ReportRepairResultRequest so that a late report
+  // from an earlier attempt is not credited to a later one.
+  uint64 dispatch_token = 8;
 }
 
 message ReportRepairResultRequest {
@@ -191,6 +195,11 @@ message ReportRepairResultRequest {
   bool job_succeed = 3;
   string error = 2; // error in case job_succeed = false
   string node_id = 4;
+  // The target_node_id and dispatch_token of the RepairInstruction being
+  // reported. A report that does not match the job's current target and
+  // dispatch is stale and ignored.
+  string target_node_id = 5;
+  uint64 dispatch_token = 6;
 }
 
 message ReportRepairResultResponse {

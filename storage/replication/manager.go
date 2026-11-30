@@ -23,6 +23,7 @@ const (
 	repairQueueCap       = 256 // buffered repair job channel
 	numRepairWorkers     = 4
 	fanoutTimeout        = 30 * time.Second
+	repairReportTimeout  = 10 * time.Second // bounds one repair result report
 )
 
 // RepairJob is a single repair instruction piggybacked on a heartbeat response.
@@ -31,6 +32,10 @@ type RepairJob struct {
 	ChunkID string
 	Source  string // address of source node (self, normally)
 	Target  string // address of replica to repair
+	// TargetNodeID and DispatchToken identify the dispatch; the result
+	// report echoes them so metadata never credits it to another dispatch.
+	TargetNodeID  string
+	DispatchToken uint64
 }
 
 type Replicator interface {
@@ -300,7 +305,7 @@ func (m *ReplicationManager) replicateToSingleNode(ctx context.Context, chunkId,
 	return nil
 }
 
-// worker drains the repair queue and calls replicateToSingleNode with retry.
+// worker drains the repair queue, running each job (see repair).
 func (m *ReplicationManager) worker(id int) {
 	defer m.wg.Done()
 	m.logger.Info("repair worker started", slog.Int("worker", id))
@@ -314,56 +319,59 @@ func (m *ReplicationManager) worker(id int) {
 			if !ok {
 				return
 			}
-			m.logger.Info("repair worker picked job",
-				slog.Int("worker", id),
-				slog.String("chunkId", job.ChunkID),
-				slog.String("target", job.Target),
-			)
-			err := m.policy.Do(m.ctx, func() error {
-				return m.replicateToSingleNode(m.ctx, job.ChunkID, job.Target)
-			})
-			timedCtx, cancel := context.WithTimeout(m.ctx, 10*time.Second)
-			defer cancel()
-			if err != nil {
-				m.logger.Info("repair worker: job failed after retries",
-					slog.Int("worker", id),
-					slog.String("chunkId", job.ChunkID),
-					slog.String("target", job.Target),
-					slog.String("error", err.Error()),
-				)
-				if _, reportErr := m.metaclient.ReportRepairResult(timedCtx, &pb_meta.ReportRepairResultRequest{
-					JobId:      job.JobID,
-					JobSucceed: false,
-					Error:      err.Error(),
-					NodeId:     m.nodeID,
-				}); reportErr != nil {
-					m.logger.Warn("repair worker: failed to report failed repair",
-						slog.String("jobId", job.JobID),
-						slog.String("chunkId", job.ChunkID),
-						slog.String("error", reportErr.Error()),
-					)
-				}
-			} else {
-				m.logger.Info("repair worker: job succeeded",
-					slog.Int("worker", id),
-					slog.String("chunkId", job.ChunkID),
-				)
-				if _, reportErr := m.metaclient.ReportRepairResult(timedCtx, &pb_meta.ReportRepairResultRequest{
-					JobId:      job.JobID,
-					JobSucceed: true,
-					NodeId:     m.nodeID,
-				}); reportErr != nil {
-					m.logger.Warn("repair worker: failed to report successful repair",
-						slog.String("jobId", job.JobID),
-						slog.String("chunkId", job.ChunkID),
-						slog.String("error", reportErr.Error()),
-					)
-				}
-			}
-			key := job.ChunkID + ":" + job.Target
-			m.inflightMu.Lock()
-			delete(m.inflight, key)
-			m.inflightMu.Unlock()
+			m.repair(job)
 		}
+	}
+}
+
+// repair copies job's chunk to its target, with retry, reports the outcome
+// to metadata and releases the job's in-flight slot.
+func (m *ReplicationManager) repair(job RepairJob) {
+	defer func() {
+		m.inflightMu.Lock()
+		delete(m.inflight, job.ChunkID+":"+job.Target)
+		m.inflightMu.Unlock()
+	}()
+
+	m.logger.Info("repair worker picked job",
+		slog.String("jobId", job.JobID),
+		slog.String("chunkId", job.ChunkID),
+		slog.String("target", job.Target),
+	)
+	err := m.policy.Do(m.ctx, func() error {
+		return m.replicateToSingleNode(m.ctx, job.ChunkID, job.Target)
+	})
+
+	report := &pb_meta.ReportRepairResultRequest{
+		JobId:         job.JobID,
+		JobSucceed:    err == nil,
+		NodeId:        m.nodeID,
+		TargetNodeId:  job.TargetNodeID,
+		DispatchToken: job.DispatchToken,
+	}
+	if err != nil {
+		report.Error = err.Error()
+		m.logger.Info("repair worker: job failed after retries",
+			slog.String("jobId", job.JobID),
+			slog.String("chunkId", job.ChunkID),
+			slog.String("target", job.Target),
+			slog.String("error", err.Error()),
+		)
+	} else {
+		m.logger.Info("repair worker: job succeeded",
+			slog.String("jobId", job.JobID),
+			slog.String("chunkId", job.ChunkID),
+		)
+	}
+
+	ctx, cancel := context.WithTimeout(m.ctx, repairReportTimeout)
+	defer cancel()
+	if _, reportErr := m.metaclient.ReportRepairResult(ctx, report); reportErr != nil {
+		m.logger.Warn("repair worker: failed to report repair result",
+			slog.String("jobId", job.JobID),
+			slog.String("chunkId", job.ChunkID),
+			slog.Bool("succeeded", report.JobSucceed),
+			slog.String("error", reportErr.Error()),
+		)
 	}
 }

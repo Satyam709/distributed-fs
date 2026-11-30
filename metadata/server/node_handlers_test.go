@@ -272,6 +272,7 @@ func TestBuildRepairInstructions_IncludesSourceAndTargetAddresses(t *testing.T) 
 		DeleteSource: true,
 		SourceNodeID: "node-src",
 		TargetNodeID: "node-dst",
+		Dispatches:   2,
 	}
 
 	ins := buildRepairInstructions(m, []fsm.RepairJob{job}, logging.NewCLogger())
@@ -283,6 +284,7 @@ func TestBuildRepairInstructions_IncludesSourceAndTargetAddresses(t *testing.T) 
 	assert.Equal(t, "node-dst", ins[0].GetTargetNodeId())
 	assert.Equal(t, "10.0.0.2:4000", ins[0].GetTargetAddr())
 	assert.True(t, ins[0].GetDeleteSource())
+	assert.Equal(t, uint64(2), ins[0].GetDispatchToken())
 }
 
 func TestBuildRepairInstructions_UnknownNodeLeavesAddressEmpty(t *testing.T) {

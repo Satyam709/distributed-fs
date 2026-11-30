@@ -196,12 +196,17 @@ type CommandCommitChunk struct {
 }
 
 // CommandEvictChunkFromNode removes a node from a chunk's replica list.
-// Used during reconciliation, corruption reporting, or node death.
+// Used during reconciliation, corruption reporting, node death, or once a
+// draining node's copy is no longer needed.
 type CommandEvictChunkFromNode struct {
 	ChunkID   string    `json:"chunk_id"`
 	NodeID    string    `json:"node_id"`
 	EvictedAt time.Time `json:"evicted_at"`
 	Reason    string    `json:"reason"` // human-readable eviction reason for audit
+	// RequireDurableAtLeast, when positive, makes the eviction conditional:
+	// it is rejected with ErrEvictUnderReplicates unless at least this many
+	// of the chunk's other replicas are on alive or suspect nodes.
+	RequireDurableAtLeast int `json:"require_durable_at_least,omitempty"`
 }
 
 // CommandMarkChunkLost marks a chunk as permanently lost when repair
@@ -232,8 +237,8 @@ type CommandCreateRepairJob struct {
 }
 
 // CommandUpdateRepairJob moves an existing repair job to Status. The
-// attempt counter is owned by the FSM: it is incremented whenever the job
-// becomes failed. NextAttemptAt, DispatchedAt and Error replace the job's
+// attempt and dispatch counters are owned by the FSM: they are incremented
+// whenever the job becomes failed and in-progress respectively. NextAttemptAt, DispatchedAt and Error replace the job's
 // values; SourceNode and TargetNode replace them only when non-empty.
 type CommandUpdateRepairJob struct {
 	JobID string `json:"job_id"`

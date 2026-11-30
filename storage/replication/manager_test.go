@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	pb_meta "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	pb_storage "github.com/satyam709/distributed-fs/gen/proto/storage/v1"
 	"github.com/satyam709/distributed-fs/storage/metaclient"
 	"github.com/satyam709/distributed-fs/storage/replication"
@@ -67,6 +68,36 @@ func startFakePeer(t *testing.T) (*fakeReplicationServer, string) {
 // makeManager creates a ReplicationManager backed by a real DiskStore.
 func makeManager(t *testing.T) (*replication.ReplicationManager, store.Store) {
 	t.Helper()
+	return makeManagerWith(t, &metaclient.MockMetaForNode{})
+}
+
+// recordingMeta records the reports a ReplicationManager sends to metadata.
+type recordingMeta struct {
+	metaclient.MockMetaForNode
+	repairs     chan *pb_meta.ReportRepairResultRequest
+	corruptions chan *pb_meta.ReportCorruptionRequest
+}
+
+func newRecordingMeta() *recordingMeta {
+	return &recordingMeta{
+		repairs:     make(chan *pb_meta.ReportRepairResultRequest, 16),
+		corruptions: make(chan *pb_meta.ReportCorruptionRequest, 16),
+	}
+}
+
+func (m *recordingMeta) ReportRepairResult(_ context.Context, in *pb_meta.ReportRepairResultRequest, _ ...grpc.CallOption) (*pb_meta.ReportRepairResultResponse, error) {
+	m.repairs <- in
+	return &pb_meta.ReportRepairResultResponse{Success: true}, nil
+}
+
+func (m *recordingMeta) ReportCorruption(_ context.Context, in *pb_meta.ReportCorruptionRequest, _ ...grpc.CallOption) (*pb_meta.ReportCorruptionResponse, error) {
+	m.corruptions <- in
+	return &pb_meta.ReportCorruptionResponse{Success: true}, nil
+}
+
+// makeManagerWith is makeManager reporting to client.
+func makeManagerWith(t *testing.T, client metaclient.StorageMetadataClientInterface) (*replication.ReplicationManager, store.Store) {
+	t.Helper()
 	dir := t.TempDir()
 	cs, err := store.NewChecksumIndexBoltDB[[]byte](store.ByteCodec{},
 		store.WithDbPath[[]byte](dir),
@@ -84,7 +115,7 @@ func makeManager(t *testing.T) (*replication.ReplicationManager, store.Store) {
 	require.NoError(t, err)
 
 	dialer := replication.NewPeerDialer(grpc.WithTransportCredentials(insecure.NewCredentials()))
-	mgr := replication.NewReplicationManager(dialer, ds, &metaclient.MockMetaForNode{}, "test-node")
+	mgr := replication.NewReplicationManager(dialer, ds, client, "test-node")
 	mgr.Start()
 	t.Cleanup(mgr.Stop)
 	t.Cleanup(dialer.CloseAll)
@@ -196,4 +227,29 @@ func TestReplicationManager_Stop_DrainsWorkers(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Stop() timed out — possible deadlock")
 	}
+}
+
+// TestReplicationManager_RepairReportEchoesDispatch verifies that a repair
+// result names the target and dispatch it answers.
+func TestReplicationManager_RepairReportEchoesDispatch(t *testing.T) {
+	meta := newRecordingMeta()
+	mgr, ds := makeManagerWith(t, meta)
+	writeChunk(t, ds, mgr_chunkId, []byte("payload 0123456789ab"))
+	fake, addr := startFakePeer(t)
+
+	require.True(t, mgr.EnqueueRepair(replication.RepairJob{
+		JobID: "job-1", ChunkID: mgr_chunkId, Target: addr, TargetNodeID: "node-t", DispatchToken: 4,
+	}))
+
+	select {
+	case rep := <-meta.repairs:
+		assert.Equal(t, "job-1", rep.JobId)
+		assert.True(t, rep.JobSucceed)
+		assert.Equal(t, "node-t", rep.TargetNodeId)
+		assert.Equal(t, uint64(4), rep.DispatchToken)
+		assert.Equal(t, "test-node", rep.NodeId)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no repair report")
+	}
+	assert.Equal(t, []byte("payload 0123456789ab"), fake.received[mgr_chunkId])
 }

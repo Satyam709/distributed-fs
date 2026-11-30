@@ -227,13 +227,14 @@ func buildRepairInstructions(m nodeLookup, jobs []fsm.RepairJob, logger interfac
 	ins := make([]*pb.RepairInstruction, 0, len(jobs))
 	for _, job := range jobs {
 		ins = append(ins, &pb.RepairInstruction{
-			JobId:        job.JobID,
-			ChunkId:      job.ChunkID,
-			SourceNodeId: job.SourceNodeID,
-			SourceAddr:   addrOf(job.JobID, "source", job.SourceNodeID),
-			TargetNodeId: job.TargetNodeID,
-			TargetAddr:   addrOf(job.JobID, "target", job.TargetNodeID),
-			DeleteSource: job.DeleteSource,
+			JobId:         job.JobID,
+			ChunkId:       job.ChunkID,
+			SourceNodeId:  job.SourceNodeID,
+			SourceAddr:    addrOf(job.JobID, "source", job.SourceNodeID),
+			TargetNodeId:  job.TargetNodeID,
+			TargetAddr:    addrOf(job.JobID, "target", job.TargetNodeID),
+			DeleteSource:  job.DeleteSource,
+			DispatchToken: job.Dispatches,
 		})
 	}
 	return ins

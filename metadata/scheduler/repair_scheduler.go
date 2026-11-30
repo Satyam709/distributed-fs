@@ -304,7 +304,7 @@ func (rs *RepairScheduler) repairNode(ctx context.Context, nodeID string) {
 			return
 		}
 		if evict {
-			if err := rs.proposeEvict(chunkID, nodeID, "node is dead"); err != nil {
+			if err := rs.proposeEvict(chunkID, nodeID, "node is dead", 0); err != nil {
 				rs.logger.Warn("failed to evict node from chunk", "chunkID", chunkID, "nodeID", nodeID, "err", err)
 			}
 		}
@@ -342,37 +342,57 @@ func (rs *RepairScheduler) DispatchForNode(nodeID string) []fsm.RepairJob {
 			continue
 		}
 		job.Status, job.DispatchedAt, job.UpdatedAt = fsm.RepairStatusInProgress, now, now
+		job.Dispatches++ // as the FSM did
 		dispatched = append(dispatched, job)
 	}
 	return dispatched
 }
 
-// OnJobComplete records a storage node's report for jobID. Success
+// RepairReport is a storage node's report on one dispatch of a repair job.
+type RepairReport struct {
+	JobID string
+	// TargetNodeID and DispatchToken echo the dispatched instruction: the
+	// job's target and its fsm.RepairJob.Dispatches at dispatch time. They
+	// tie the report to that dispatch.
+	TargetNodeID  string
+	DispatchToken uint64
+	Success       bool
+	Error         string // why the repair failed; empty on success
+}
+
+// OnJobComplete records a storage node's report on a repair job. Success
 // registers the target as a replica, evicts draining replicas the chunk no
 // longer needs (see evictDrained), and then marks the job done; failure
 // marks it failed with a retry backoff. Reports that no longer match the
-// job's state (duplicates, or late reports for a job that has moved on)
-// are ignored, and so is a success for a chunk already purged with its
-// deleted file (the job is closed). It returns fsm.ErrJobNotFound for an
+// job's state are ignored: duplicates, reports for a job that has moved
+// on, and reports for an earlier dispatch, whose copy went to a target
+// the job may no longer have. A success for a chunk already purged with
+// its deleted file closes the job. It returns fsm.ErrJobNotFound for an
 // unknown job.
-func (rs *RepairScheduler) OnJobComplete(jobID string, success bool, errMsg string) error {
-	job, err := rs.fsm.GetRepairJob(jobID)
+func (rs *RepairScheduler) OnJobComplete(r RepairReport) error {
+	job, err := rs.fsm.GetRepairJob(r.JobID)
 	if err != nil {
 		return err
 	}
 	now := rs.cfg.Now()
 
+	if r.TargetNodeID != job.TargetNodeID || r.DispatchToken != job.Dispatches {
+		rs.logger.Debug("ignoring repair report for an earlier dispatch", "jobID", r.JobID,
+			"target", r.TargetNodeID, "dispatch", r.DispatchToken,
+			"currentTarget", job.TargetNodeID, "currentDispatch", job.Dispatches)
+		return nil
+	}
 	// A success is still credible for a job that timed out: it keeps its
-	// target until a retry re-plans it.
+	// target and dispatch until a retry re-plans it.
 	accepted := job.Status == fsm.RepairStatusInProgress ||
-		(success && job.Status == fsm.RepairStatusFailed)
+		(r.Success && job.Status == fsm.RepairStatusFailed)
 	if !accepted {
-		rs.logger.Info("ignoring stale repair report", "jobID", jobID, "status", job.Status, "success", success)
+		rs.logger.Info("ignoring stale repair report", "jobID", r.JobID, "status", job.Status, "success", r.Success)
 		return nil
 	}
 
-	if !success {
-		return ignoreConflict(rs.fail(job, now, errMsg))
+	if !r.Success {
+		return ignoreConflict(rs.fail(job, now, r.Error))
 	}
 	// Register the replica before closing the job. AddChunkReplica is
 	// idempotent, and if closing fails the still-open job is resolved by a
@@ -539,12 +559,16 @@ func (rs *RepairScheduler) createJob(chunkID, source, target string, now time.Ti
 	})
 }
 
-func (rs *RepairScheduler) proposeEvict(chunkID, nodeID, reason string) error {
+// proposeEvict removes nodeID from chunkID's replica list. A positive
+// requireDurable makes the FSM refuse the eviction
+// (fsm.ErrEvictUnderReplicates) unless that many durable replicas remain.
+func (rs *RepairScheduler) proposeEvict(chunkID, nodeID, reason string, requireDurable int) error {
 	return rs.propose(fsm.CmdEvictChunkFromNode, fsm.CommandEvictChunkFromNode{
-		ChunkID:   chunkID,
-		NodeID:    nodeID,
-		EvictedAt: rs.cfg.Now(),
-		Reason:    reason,
+		ChunkID:               chunkID,
+		NodeID:                nodeID,
+		EvictedAt:             rs.cfg.Now(),
+		Reason:                reason,
+		RequireDurableAtLeast: requireDurable,
 	})
 }
 

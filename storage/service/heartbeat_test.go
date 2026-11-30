@@ -247,7 +247,7 @@ func TestHeartbeatSender_ProcessRepairJobs(t *testing.T) {
 	h.client.heartbeatFunc = func(int, *pb_meta.HeartbeatRequest) (*pb_meta.HeartbeatResponse, error) {
 		return &pb_meta.HeartbeatResponse{
 			RepairJobs: []*pb_meta.RepairInstruction{
-				{JobId: "job1", ChunkId: "chunk1", SourceAddr: "localhost:8001", TargetAddr: "localhost:8002"},
+				{JobId: "job1", ChunkId: "chunk1", SourceAddr: "localhost:8001", TargetNodeId: "n2", TargetAddr: "localhost:8002", DispatchToken: 3},
 				{JobId: "job2", ChunkId: "chunk2", SourceAddr: "localhost:8001", TargetAddr: "localhost:8003"},
 			},
 		}, nil
@@ -256,7 +256,7 @@ func TestHeartbeatSender_ProcessRepairJobs(t *testing.T) {
 
 	require.Len(t, h.rep.enqueued, 2)
 	assert.Equal(t, replication.RepairJob{
-		JobID: "job1", ChunkID: "chunk1", Source: "localhost:8001", Target: "localhost:8002",
+		JobID: "job1", ChunkID: "chunk1", Source: "localhost:8001", Target: "localhost:8002", TargetNodeID: "n2", DispatchToken: 3,
 	}, h.rep.enqueued[0])
 	assert.Equal(t, "job2", h.rep.enqueued[1].JobID)
 	assert.Empty(t, h.client.reported(), "accepted jobs are not reported")
@@ -267,7 +267,7 @@ func TestHeartbeatSender_RepairJobDroppedIsReported(t *testing.T) {
 	h.rep.shouldFail, h.rep.failCounter = true, 1
 	h.client.heartbeatFunc = func(int, *pb_meta.HeartbeatRequest) (*pb_meta.HeartbeatResponse, error) {
 		return &pb_meta.HeartbeatResponse{
-			RepairJobs: []*pb_meta.RepairInstruction{{JobId: "job1", ChunkId: "chunk1"}},
+			RepairJobs: []*pb_meta.RepairInstruction{{JobId: "job1", ChunkId: "chunk1", TargetNodeId: "n2", DispatchToken: 3}},
 		}, nil
 	}
 	beats(h.sender(), 1)
@@ -278,6 +278,8 @@ func TestHeartbeatSender_RepairJobDroppedIsReported(t *testing.T) {
 	assert.Equal(t, "job1", reports[0].JobId)
 	assert.False(t, reports[0].JobSucceed)
 	assert.Equal(t, "test-node", reports[0].NodeId)
+	assert.Equal(t, "n2", reports[0].TargetNodeId, "the report names the dispatch it answers")
+	assert.Equal(t, uint64(3), reports[0].DispatchToken)
 }
 
 func TestHeartbeatSender_DroppedJobReportsAreSequentialAndCapped(t *testing.T) {

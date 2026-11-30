@@ -1345,14 +1345,18 @@ func (x *HeartbeatResponse) GetRequestFullReport() bool {
 // HeartbeatResponse carries RepairInstruction — repair jobs are piggybacked on heartbeats,
 // exactly as the plan describes. Storage nodes don't need a separate "poll for work" RPC.
 type RepairInstruction struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	JobId         string                 `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
-	ChunkId       string                 `protobuf:"bytes,2,opt,name=chunk_id,json=chunkId,proto3" json:"chunk_id,omitempty"`
-	SourceNodeId  string                 `protobuf:"bytes,3,opt,name=source_node_id,json=sourceNodeId,proto3" json:"source_node_id,omitempty"` // source node currently holding a healthy replica
-	SourceAddr    string                 `protobuf:"bytes,4,opt,name=source_addr,json=sourceAddr,proto3" json:"source_addr,omitempty"`
-	TargetNodeId  string                 `protobuf:"bytes,5,opt,name=target_node_id,json=targetNodeId,proto3" json:"target_node_id,omitempty"` // destination node that should receive the replica
-	TargetAddr    string                 `protobuf:"bytes,6,opt,name=target_addr,json=targetAddr,proto3" json:"target_addr,omitempty"`
-	DeleteSource  bool                   `protobuf:"varint,7,opt,name=delete_source,json=deleteSource,proto3" json:"delete_source,omitempty"` // true when instruction is to delete local source replica
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	JobId        string                 `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
+	ChunkId      string                 `protobuf:"bytes,2,opt,name=chunk_id,json=chunkId,proto3" json:"chunk_id,omitempty"`
+	SourceNodeId string                 `protobuf:"bytes,3,opt,name=source_node_id,json=sourceNodeId,proto3" json:"source_node_id,omitempty"` // source node currently holding a healthy replica
+	SourceAddr   string                 `protobuf:"bytes,4,opt,name=source_addr,json=sourceAddr,proto3" json:"source_addr,omitempty"`
+	TargetNodeId string                 `protobuf:"bytes,5,opt,name=target_node_id,json=targetNodeId,proto3" json:"target_node_id,omitempty"` // destination node that should receive the replica
+	TargetAddr   string                 `protobuf:"bytes,6,opt,name=target_addr,json=targetAddr,proto3" json:"target_addr,omitempty"`
+	DeleteSource bool                   `protobuf:"varint,7,opt,name=delete_source,json=deleteSource,proto3" json:"delete_source,omitempty"` // true when instruction is to delete local source replica
+	// Identifies this dispatch of the job. The node echoes it, with
+	// target_node_id, in its ReportRepairResultRequest so that a late report
+	// from an earlier attempt is not credited to a later one.
+	DispatchToken uint64 `protobuf:"varint,8,opt,name=dispatch_token,json=dispatchToken,proto3" json:"dispatch_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1436,12 +1440,24 @@ func (x *RepairInstruction) GetDeleteSource() bool {
 	return false
 }
 
+func (x *RepairInstruction) GetDispatchToken() uint64 {
+	if x != nil {
+		return x.DispatchToken
+	}
+	return 0
+}
+
 type ReportRepairResultRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	JobId         string                 `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
-	JobSucceed    bool                   `protobuf:"varint,3,opt,name=job_succeed,json=jobSucceed,proto3" json:"job_succeed,omitempty"`
-	Error         string                 `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"` // error in case job_succeed = false
-	NodeId        string                 `protobuf:"bytes,4,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	JobId      string                 `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
+	JobSucceed bool                   `protobuf:"varint,3,opt,name=job_succeed,json=jobSucceed,proto3" json:"job_succeed,omitempty"`
+	Error      string                 `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"` // error in case job_succeed = false
+	NodeId     string                 `protobuf:"bytes,4,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	// The target_node_id and dispatch_token of the RepairInstruction being
+	// reported. A report that does not match the job's current target and
+	// dispatch is stale and ignored.
+	TargetNodeId  string `protobuf:"bytes,5,opt,name=target_node_id,json=targetNodeId,proto3" json:"target_node_id,omitempty"`
+	DispatchToken uint64 `protobuf:"varint,6,opt,name=dispatch_token,json=dispatchToken,proto3" json:"dispatch_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1502,6 +1518,20 @@ func (x *ReportRepairResultRequest) GetNodeId() string {
 		return x.NodeId
 	}
 	return ""
+}
+
+func (x *ReportRepairResultRequest) GetTargetNodeId() string {
+	if x != nil {
+		return x.TargetNodeId
+	}
+	return ""
+}
+
+func (x *ReportRepairResultRequest) GetDispatchToken() uint64 {
+	if x != nil {
+		return x.DispatchToken
+	}
+	return 0
 }
 
 type ReportRepairResultResponse struct {
@@ -1893,7 +1923,7 @@ const file_proto_metadata_v1_metadata_proto_rawDesc = "" +
 	"\vrepair_jobs\x18\x01 \x03(\v2$.proto.metadata.v1.RepairInstructionR\n" +
 	"repairJobs\x12(\n" +
 	"\x10delete_chunk_ids\x18\x02 \x03(\tR\x0edeleteChunkIds\x12.\n" +
-	"\x13request_full_report\x18\x03 \x01(\bR\x11requestFullReport\"\xf8\x01\n" +
+	"\x13request_full_report\x18\x03 \x01(\bR\x11requestFullReport\"\x9f\x02\n" +
 	"\x11RepairInstruction\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12\x19\n" +
 	"\bchunk_id\x18\x02 \x01(\tR\achunkId\x12$\n" +
@@ -1903,13 +1933,16 @@ const file_proto_metadata_v1_metadata_proto_rawDesc = "" +
 	"\x0etarget_node_id\x18\x05 \x01(\tR\ftargetNodeId\x12\x1f\n" +
 	"\vtarget_addr\x18\x06 \x01(\tR\n" +
 	"targetAddr\x12#\n" +
-	"\rdelete_source\x18\a \x01(\bR\fdeleteSource\"\x82\x01\n" +
+	"\rdelete_source\x18\a \x01(\bR\fdeleteSource\x12%\n" +
+	"\x0edispatch_token\x18\b \x01(\x04R\rdispatchToken\"\xcf\x01\n" +
 	"\x19ReportRepairResultRequest\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12\x1f\n" +
 	"\vjob_succeed\x18\x03 \x01(\bR\n" +
 	"jobSucceed\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\x12\x17\n" +
-	"\anode_id\x18\x04 \x01(\tR\x06nodeId\"6\n" +
+	"\anode_id\x18\x04 \x01(\tR\x06nodeId\x12$\n" +
+	"\x0etarget_node_id\x18\x05 \x01(\tR\ftargetNodeId\x12%\n" +
+	"\x0edispatch_token\x18\x06 \x01(\x04R\rdispatchToken\"6\n" +
 	"\x1aReportRepairResultResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\"\xef\x01\n" +
 	"\bFileInfo\x12\x17\n" +
