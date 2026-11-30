@@ -107,5 +107,5 @@ func holdCommitClaim(t *testing.T, ds *DiskStore, chunkId string) {
 	ds.mu.Lock()
 	ds.committing[chunkId] = struct{}{}
 	ds.mu.Unlock()
-	t.Cleanup(func() { ds.release(chunkId, 0) })
+	t.Cleanup(func() { ds.release(chunkId, 0, noChange) })
 }

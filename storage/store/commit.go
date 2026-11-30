@@ -119,11 +119,11 @@ func (ds *DiskStore) reserve(chunkId string, sum []byte, size uint64) (stored bo
 func (ds *DiskStore) commitDuplicate(source, chunkId string, meta ChunkMeta) error {
 	dest, err := ds.PathForChunk(chunkId)
 	if err != nil {
-		ds.release(chunkId, 0)
+		ds.release(chunkId, 0, noChange)
 		return err
 	}
 	if info, err := os.Stat(dest); err == nil && info.Size() == meta.Size {
-		ds.release(chunkId, 0)
+		ds.release(chunkId, 0, chunkAdded)
 		if err := os.Remove(source); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			ds.logger.Error("Commit: failed to remove duplicate source", err, slog.String("source", source))
 		}
@@ -134,7 +134,7 @@ func (ds *DiskStore) commitDuplicate(source, chunkId string, meta ChunkMeta) err
 	ds.logger.Warn("Commit: stored copy is missing or truncated, replacing it",
 		slog.String("chunkId", chunkId))
 	if _, err := ds.moveToQuarantine(chunkId); err != nil {
-		ds.release(chunkId, 0)
+		ds.release(chunkId, 0, noChange)
 		return fmt.Errorf("commit %s: quarantine stored copy: %w", chunkId, err)
 	}
 	if err := ds.install(source, chunkId, meta); err != nil {
@@ -143,16 +143,16 @@ func (ds *DiskStore) commitDuplicate(source, chunkId string, meta ChunkMeta) err
 		if delErr := ds.checksumStore.Delete(chunkId); delErr != nil && !errors.Is(delErr, ErrKeyNotFound) {
 			ds.logger.Error("Commit: failed to drop index entry", delErr, slog.String("chunkId", chunkId))
 		}
-		ds.release(chunkId, uint64(meta.Size))
+		ds.release(chunkId, uint64(meta.Size), chunkRemoved)
 		return fmt.Errorf("commit %s: replace stored copy: %w", chunkId, err)
 	}
-	ds.release(chunkId, 0)
+	ds.release(chunkId, 0, chunkAdded)
 	ds.logger.Info("Commit: replaced corrupt stored copy", slog.String("chunkId", chunkId))
 	return nil
 }
 
 // settle ends a claim taken by reserve for a new chunk, moving its reserved
-// bytes into usedSpace when the commit succeeded.
+// bytes into usedSpace and telling the listener when the commit succeeded.
 func (ds *DiskStore) settle(chunkId string, size uint64, committed bool) {
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
@@ -160,16 +160,18 @@ func (ds *DiskStore) settle(chunkId string, size uint64, committed bool) {
 	delete(ds.committing, chunkId)
 	if committed {
 		ds.usedSpace += size
+		ds.notifyLocked(chunkId, chunkAdded)
 	}
 }
 
 // release ends a claim on chunkId that reserved no capacity, deducting freed
-// bytes that left the store from usedSpace.
-func (ds *DiskStore) release(chunkId string, freed uint64) {
+// bytes that left the store from usedSpace and telling the listener about c.
+func (ds *DiskStore) release(chunkId string, freed uint64, c change) {
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
 	delete(ds.committing, chunkId)
 	ds.freeLocked(freed)
+	ds.notifyLocked(chunkId, c)
 }
 
 // install durably moves source to chunkId's path and indexes it with meta.

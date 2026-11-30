@@ -14,3 +14,10 @@ type NodeRegisterer interface {
 	RegisterWithMetadata(ctx context.Context) error
 	DeregisterFromMetadata(ctx context.Context) error
 }
+
+// ChunkDeleter removes stored chunks; store.Store satisfies it. Delete
+// fails with ChunkNotFound if the chunk is not stored and with
+// ErrCommitInProgress while it is being committed.
+type ChunkDeleter interface {
+	Delete(id string) error
+}

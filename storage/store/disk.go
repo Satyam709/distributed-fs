@@ -51,6 +51,9 @@ type DiskStore struct {
 	// flight.
 	committing map[string]struct{}
 
+	// listener is told about added and removed chunks, under mu.
+	listener ChangeListener
+
 	logger *logging.CLogger
 }
 
@@ -140,6 +143,7 @@ func NewDiskStore(opts ...DiskStoreOptions) (*DiskStore, error) {
 		rootDir:    ".",
 		splitLevel: DIR_SHARD_LEVEL,
 		committing: make(map[string]struct{}),
+		listener:   noopListener{},
 		logger:     logging.NewCLogger(),
 	}
 	ds.logger = ds.logger.With(slog.String("component", "DiskStore"))
@@ -251,6 +255,7 @@ func (ds *DiskStore) Delete(chunkId string) error {
 	}
 
 	ds.freeLocked(fileSize)
+	ds.notifyLocked(chunkId, chunkRemoved)
 
 	ds.logger.Info("Delete: chunk removed",
 		slog.String("chunkId", chunkId),
@@ -359,6 +364,7 @@ func (ds *DiskStore) Write(chunkId string, value []byte) error {
 	} else {
 		ds.usedSpace -= (existingSize - newSize)
 	}
+	ds.notifyLocked(chunkId, chunkAdded)
 
 	ds.logger.Info("Write: chunk stored",
 		slog.String("chunkId", chunkId),

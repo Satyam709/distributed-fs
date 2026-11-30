@@ -11,6 +11,7 @@ import (
 	"github.com/satyam709/distributed-fs/internal/retry"
 	"github.com/satyam709/distributed-fs/storage"
 	"github.com/satyam709/distributed-fs/storage/metaclient"
+	"github.com/satyam709/distributed-fs/storage/service"
 	"github.com/satyam709/distributed-fs/storage/store"
 )
 
@@ -49,6 +50,10 @@ func main() {
 	}
 	logger.Info("checksum index opened")
 
+	// The journal records every chunk the store adds or removes, so
+	// heartbeats can report them. It must be attached before Recover.
+	journal := service.NewJournal()
+
 	logger.Info("creating disk store")
 	diskStore, err := store.NewDiskStore(
 		store.WithChecksumStore(boltDb),
@@ -56,6 +61,7 @@ func main() {
 		store.WithTempDir(filepath.Join(rootDataDir, "tmp")),
 		store.WithCapacityLimit(cfg.CapacityBytes),
 		store.WithDiskStoreLogger(logger),
+		store.WithChangeListener(journal),
 	)
 	if err != nil {
 		logger.FatalError("failed to create disk store", err)
@@ -88,7 +94,7 @@ func main() {
 	}
 	logger.Info("metadata client ready", slog.Any("metadataAddrs", cfg.MetadataAddrs))
 
-	node, err := storage.NewStorageNode(*cfg, logger, diskStore, metaClient)
+	node, err := storage.NewStorageNode(*cfg, logger, diskStore, metaClient, journal)
 	if err != nil {
 		logger.FatalError("failed to create storage node", err)
 	}

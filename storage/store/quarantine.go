@@ -21,7 +21,8 @@ const quarantineDirName = "quarantine"
 //
 // It returns ChunkNotFound if chunkId is not stored and ErrCommitInProgress
 // while another operation holds chunkId. Like Commit it claims chunkId and
-// does its file I/O outside mu.
+// does its file I/O outside mu. Once the file is out of service the listener
+// is told the chunk was removed, even if dropping its index entry fails.
 func (ds *DiskStore) Quarantine(chunkId string) error {
 	if err := ds.validateChunkId(chunkId); err != nil {
 		return err
@@ -32,12 +33,12 @@ func (ds *DiskStore) Quarantine(chunkId string) error {
 
 	size, err := ds.moveToQuarantine(chunkId)
 	if err != nil {
-		ds.release(chunkId, 0)
+		ds.release(chunkId, 0, noChange)
 		return fmt.Errorf("quarantine %s: %w", chunkId, err)
 	}
 	// The file is already out of service, so its bytes are freed even if the
 	// index update fails; Recover drops a dangling entry on restart.
-	defer ds.release(chunkId, uint64(size))
+	defer ds.release(chunkId, uint64(size), chunkRemoved)
 
 	if err := ds.checksumStore.Delete(chunkId); err != nil && !errors.Is(err, ErrKeyNotFound) {
 		return fmt.Errorf("quarantine %s: drop index entry: %w", chunkId, err)

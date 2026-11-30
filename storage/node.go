@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"sync"
 	"time"
 
 	pb_storage "github.com/satyam709/distributed-fs/gen/proto/storage/v1"
@@ -20,6 +21,10 @@ import (
 
 var _ service.NodeInfo = (*StorageNode)(nil)
 
+// maxRecvMsgSize caps an inbound gRPC message. Chunk data is streamed in
+// frames well below it.
+const maxRecvMsgSize = 8 << 20
+
 // StorageNode is the top-level runtime for a storage service instance.
 // It owns the gRPC server lifecycle and wires the StorageService,
 // ReplicationService, PeerDialer, and Replication Manager together.
@@ -33,12 +38,16 @@ type StorageNode struct {
 	peerDialer         *replication.PeerDialer
 	replicationManager *replication.ReplicationManager
 	registerer         service.NodeRegisterer
+	journal            *service.Journal
 	heartbeatSender    *service.HeartbeatSender
+	stopOnce           sync.Once
 }
 
-// NewStorageNode constructs a StorageNode. Returns an error if store or logger
-// is nil. Call Start to bind and begin serving.
-func NewStorageNode(cfg StorageNodeConfig, logger *logging.CLogger, store store.Store, metaClient metaclient.StorageMetadataClientInterface) (*StorageNode, error) {
+// NewStorageNode constructs a StorageNode. journal must be the change
+// listener of store (see store.WithChangeListener), registered before
+// Recover, so that heartbeats report every chunk added or removed. Returns an
+// error if any argument is nil. Call Start to bind and begin serving.
+func NewStorageNode(cfg StorageNodeConfig, logger *logging.CLogger, store store.Store, metaClient metaclient.StorageMetadataClientInterface, journal *service.Journal) (*StorageNode, error) {
 	if store == nil {
 		return nil, errors.New("StorageNode: store must not be nil")
 	}
@@ -47,6 +56,9 @@ func NewStorageNode(cfg StorageNodeConfig, logger *logging.CLogger, store store.
 	}
 	if metaClient == nil {
 		return nil, errors.New("StorageNode: metaClient must not be nil")
+	}
+	if journal == nil {
+		return nil, errors.New("StorageNode: journal must not be nil")
 	}
 
 	dialer := replication.NewPeerDialer()
@@ -57,6 +69,7 @@ func NewStorageNode(cfg StorageNodeConfig, logger *logging.CLogger, store store.
 		store:              store,
 		logger:             logger,
 		metaClient:         metaClient,
+		journal:            journal,
 		peerDialer:         dialer,
 		replicationManager: manager,
 	}, nil
@@ -122,11 +135,12 @@ func (s *StorageNode) BoundAddr() string {
 
 // Start binds the TCP listener, wires gRPC services, registers with metadata,
 // and launches the server in a goroutine. It returns immediately; use Stop to
-// initiate graceful shutdown.
+// initiate graceful shutdown. If Start fails after binding, the listener is
+// closed.
 //
 // The listener is bound BEFORE registration so that GetGrpcAddr() returns the
 // real address — critical when the config uses ":0" for OS-assigned ports.
-func (s *StorageNode) Start() error {
+func (s *StorageNode) Start() (err error) {
 	if err := s.config.Validate(); err != nil {
 		return err
 	}
@@ -141,15 +155,15 @@ func (s *StorageNode) Start() error {
 		return err
 	}
 	s.grpcLis = listener
+	defer func() {
+		if err != nil {
+			_ = listener.Close()
+			s.grpcLis, s.grpcServer = nil, nil
+		}
+	}()
 
 	// 2. Wire gRPC services.
-	s.grpcServer = grpc.NewServer(
-		grpc.ConnectionTimeout(s.config.Timeout),
-		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
-			MinTime:             10 * time.Second,
-			PermitWithoutStream: true,
-		}),
-	)
+	s.grpcServer = grpc.NewServer(serverOptions(s.config)...)
 
 	storageServer, err := server.NewStorageServerHandler(s.store, s.logger, s.metaClient, s.config.NodeID, s.replicationManager)
 	if err != nil {
@@ -188,11 +202,16 @@ func (s *StorageNode) Start() error {
 
 	// 4. Start heartbeat loop.
 	s.heartbeatSender = service.NewHeartbeatSender(
-		s.config.HeartbeatInterval,
+		service.HeartbeatConfig{
+			Interval:           s.config.HeartbeatInterval,
+			FullReportInterval: s.config.FullBlockReportInterval,
+		},
 		s.metaClient,
 		s,
 		s.replicationManager,
 		s.registerer,
+		s.journal,
+		s.store,
 	)
 	s.heartbeatSender.Start(ctx)
 
@@ -202,33 +221,80 @@ func (s *StorageNode) Start() error {
 	return nil
 }
 
-// Stop initiates a graceful shutdown of the gRPC server, repair workers,
-// heartbeat sender, and peer connections.
+// serverOptions returns the gRPC server options: bounded inbound messages,
+// server-side keepalive pings that close dead and idle connections, and the
+// client keepalive enforcement policy.
+func serverOptions(cfg StorageNodeConfig) []grpc.ServerOption {
+	return []grpc.ServerOption{
+		grpc.ConnectionTimeout(cfg.Timeout),
+		grpc.MaxRecvMsgSize(maxRecvMsgSize),
+		grpc.KeepaliveParams(keepalive.ServerParameters{
+			Time:              30 * time.Second,
+			Timeout:           10 * time.Second,
+			MaxConnectionIdle: 5 * time.Minute,
+		}),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+			MinTime:             10 * time.Second,
+			PermitWithoutStream: true,
+		}),
+	}
+}
+
+// Stop shuts the node down: it stops the heartbeat so no new instructions
+// arrive, drains in-flight RPCs for up to ShutdownTimeout, deregisters from
+// metadata, then stops the repair workers, peer connections and metadata
+// client. Stop before Start is a no-op; repeated calls are safe.
 func (s *StorageNode) Stop() {
 	if s.grpcServer == nil {
 		return
 	}
+	s.stopOnce.Do(s.shutdown)
+}
+
+func (s *StorageNode) shutdown() {
 	s.logger.Info("StorageNode: initiating graceful shutdown")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
 	if s.heartbeatSender != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), s.config.ShutdownTimeout)
 		s.heartbeatSender.StopAndWait(ctx)
+		cancel()
 	}
 
+	s.stopServer()
+
 	if s.registerer != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), s.config.RPCTimeout)
 		if err := s.registerer.DeregisterFromMetadata(ctx); err != nil {
 			s.logger.Warn("StorageNode: failed to deregister from metadata",
 				slog.String("err", err.Error()))
 		}
+		cancel()
 	}
 
-	s.grpcServer.GracefulStop()
 	s.replicationManager.Stop()
 	s.peerDialer.CloseAll()
 	if err := s.metaClient.Close(); err != nil {
 		s.logger.Warn("StorageNode: failed to close metadata client", slog.String("err", err.Error()))
 	}
 	s.logger.Info("StorageNode: stopped")
+}
+
+// stopServer lets in-flight RPCs finish for up to ShutdownTimeout, then
+// cancels the rest.
+func (s *StorageNode) stopServer() {
+	done := make(chan struct{})
+	go func() {
+		s.grpcServer.GracefulStop()
+		close(done)
+	}()
+	timer := time.NewTimer(s.config.ShutdownTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		s.logger.Warn("StorageNode: graceful stop timed out, cancelling in-flight RPCs",
+			slog.Duration("timeout", s.config.ShutdownTimeout))
+		s.grpcServer.Stop()
+		<-done
+	}
 }

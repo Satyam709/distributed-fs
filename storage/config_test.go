@@ -252,3 +252,44 @@ func TestCapacityBytes_RejectsInvalid(t *testing.T) {
 	_, err := LoadFromJSON(configPath)
 	assert.Error(t, err, "negative capacity_bytes must be rejected")
 }
+
+func TestHeartbeatAndShutdownSettings_DefaultsJSONAndEnv(t *testing.T) {
+	t.Setenv(EnvStorageJsonConfigPath, "")
+	cfg, err := LoadConfigDefaultFlow()
+	require.NoError(t, err)
+	assert.Equal(t, DefaultStorageFullBlockReportInterval, cfg.FullBlockReportInterval)
+	assert.Equal(t, DefaultStorageShutdownTimeout, cfg.ShutdownTimeout)
+
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	require.NoError(t, os.WriteFile(configPath,
+		[]byte(`{"full_block_report_interval": "2m", "shutdown_timeout": "7s"}`), 0o644))
+	t.Setenv(EnvStorageJsonConfigPath, configPath)
+	cfg, err = LoadConfigDefaultFlow()
+	require.NoError(t, err)
+	assert.Equal(t, 2*time.Minute, cfg.FullBlockReportInterval)
+	assert.Equal(t, 7*time.Second, cfg.ShutdownTimeout)
+
+	t.Setenv(EnvStorageFullBlockReportInterval, "90s")
+	t.Setenv(EnvStorageShutdownTimeout, "3s")
+	cfg, err = LoadConfigDefaultFlow()
+	require.NoError(t, err)
+	assert.Equal(t, 90*time.Second, cfg.FullBlockReportInterval, "env overrides JSON")
+	assert.Equal(t, 3*time.Second, cfg.ShutdownTimeout)
+}
+
+func TestValidate_RejectsNonPositiveIntervals(t *testing.T) {
+	cases := map[string]func(*StorageNodeConfig){
+		"HeartbeatInterval":       func(c *StorageNodeConfig) { c.HeartbeatInterval = 0 },
+		"FullBlockReportInterval": func(c *StorageNodeConfig) { c.FullBlockReportInterval = -time.Second },
+		"ShutdownTimeout":         func(c *StorageNodeConfig) { c.ShutdownTimeout = 0 },
+	}
+	for field, mutate := range cases {
+		t.Run(field, func(t *testing.T) {
+			cfg := DefaultStorageNodeConfig()
+			mutate(cfg)
+			err := cfg.Validate()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), field)
+		})
+	}
+}

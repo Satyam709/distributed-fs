@@ -57,6 +57,7 @@ import (
 	"github.com/satyam709/distributed-fs/metadata"
 	"github.com/satyam709/distributed-fs/storage"
 	"github.com/satyam709/distributed-fs/storage/metaclient"
+	"github.com/satyam709/distributed-fs/storage/service"
 	"github.com/satyam709/distributed-fs/storage/store"
 
 	"google.golang.org/grpc"
@@ -432,11 +433,13 @@ func startStorageNode(t TB, i int, metaAddrs []string, logger *logging.CLogger, 
 	}
 	*cleanups = append(*cleanups, cs.CleanUp)
 
+	journal := service.NewJournal()
 	ds, err := store.NewDiskStore(
 		store.WithChecksumStore(cs),
 		store.WithRootDir(dir),
 		store.WithSplitLevel(2),
 		store.WithCapacityLimit(256*1024*1024),
+		store.WithChangeListener(journal),
 	)
 	if err != nil {
 		t.Fatalf("disk store %d: %v", i, err)
@@ -466,9 +469,12 @@ func startStorageNode(t TB, i int, metaAddrs []string, logger *logging.CLogger, 
 		RetryMaxAttempts:  3,
 		RetryBaseBackoff:  100 * time.Millisecond,
 		RetryMaxBackoff:   5 * time.Second,
+
+		FullBlockReportInterval: storage.DefaultStorageFullBlockReportInterval,
+		ShutdownTimeout:         5 * time.Second,
 	}
 
-	node, err := storage.NewStorageNode(cfg, logger, ds, mc)
+	node, err := storage.NewStorageNode(cfg, logger, ds, mc, journal)
 	if err != nil {
 		t.Fatalf("NewStorageNode %d: %v", i, err)
 	}

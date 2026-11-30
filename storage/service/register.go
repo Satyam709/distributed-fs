@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"log/slog"
+	"time"
 
 	pb_meta "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	"github.com/satyam709/distributed-fs/internal/logging"
@@ -23,11 +24,15 @@ func NewStorageNodeRegisterer(ni NodeInfo, mc metaclient.StorageMetadataClientIn
 	}
 }
 
-// registerWithMetadata registers this storage node with the metadata cluster.
-// It scans the local store for existing chunks and reports them as part of
-// the registration. Called during startup. If registration fails, the node
-// will retry via heartbeat.
+// RegisterWithMetadata registers this storage node with the metadata cluster.
+// The registration carries a full block report: every stored chunk id and
+// the time the list was taken, read before the list so that a chunk
+// committed on metadata afterwards is never judged missing. Changes made
+// after the list stay in the heartbeat journal and follow incrementally.
+// Called during startup. If registration fails, the node will retry via
+// heartbeat.
 func (s *StorageNodeRegisterer) RegisterWithMetadata(ctx context.Context) error {
+	reportTime := time.Now()
 	chunkIDs, err := s.nodeinfo.GetChunkList()
 	if err != nil {
 		return err
@@ -39,10 +44,11 @@ func (s *StorageNodeRegisterer) RegisterWithMetadata(ctx context.Context) error 
 		slog.Int("chunkCount", len(chunkIDs)))
 
 	resp, err := s.metaClient.RegisterNode(ctx, &pb_meta.RegisterNodeRequest{
-		NodeId:    s.nodeinfo.GetNodeID(),
-		Address:   s.nodeinfo.GetGrpcAddr(),
-		FreeSpace: int64(s.nodeinfo.GetFreeSpace()),
-		ChunkIds:  chunkIDs,
+		NodeId:           s.nodeinfo.GetNodeID(),
+		Address:          s.nodeinfo.GetGrpcAddr(),
+		FreeSpace:        int64(s.nodeinfo.GetFreeSpace()),
+		ChunkIds:         chunkIDs,
+		ReportTimeUnixMs: reportTime.UnixMilli(),
 	})
 	if err != nil {
 		return err

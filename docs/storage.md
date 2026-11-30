@@ -28,6 +28,8 @@ The Storage Node is the data plane component of the distributed file system. It 
 | `STORAGE_REPLICATION_FACTOR` | int | `3` | Target replica count per chunk |
 | `STORAGE_TIMEOUT` | duration | `120s` | General operation timeout |
 | `STORAGE_HEARTBEAT_INTERVAL` | duration | `3s` | Interval between heartbeat messages |
+| `STORAGE_FULL_BLOCK_REPORT_INTERVAL` | duration | `10m` | How often a heartbeat carries a full block report unprompted |
+| `STORAGE_SHUTDOWN_TIMEOUT` | duration | `15s` | Time in-flight RPCs get to finish on shutdown before they are cancelled |
 | `STORAGE_RPC_TIMEOUT` | duration | `10s` | Per-RPC call timeout |
 | `STORAGE_RETRY_MAX_ATTEMPTS` | int | `5` | Maximum retry attempts |
 | `STORAGE_RETRY_BASE_BACKOFF` | duration | `100ms` | Initial retry backoff |

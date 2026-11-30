@@ -2,11 +2,13 @@ package service
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
 
 	pb_meta "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
+	dfserrors "github.com/satyam709/distributed-fs/internal/errors"
 	"github.com/satyam709/distributed-fs/internal/logging"
 	"github.com/satyam709/distributed-fs/storage/metaclient"
 	"github.com/satyam709/distributed-fs/storage/replication"
@@ -15,30 +17,64 @@ import (
 )
 
 const (
-	REQUEST_TIMEOUT = 10
+	// heartbeatTimeout bounds one Heartbeat RPC.
+	heartbeatTimeout = 10 * time.Second
+	// maxDroppedJobReports caps how many dropped repair jobs one beat
+	// reports back; metadata's job timeout reclaims the rest.
+	maxDroppedJobReports = 32
+	// droppedJobReportTimeout bounds each dropped-job report.
+	droppedJobReportTimeout = 5 * time.Second
 )
 
+// HeartbeatConfig sets how often the node heartbeats and how often a
+// heartbeat carries a full block report.
+type HeartbeatConfig struct {
+	Interval           time.Duration
+	FullReportInterval time.Duration
+}
+
+// HeartbeatSender sends the node's heartbeats, each carrying the chunk
+// changes made since the previous one, and acts on the responses: it
+// deletes the chunks metadata no longer wants and queues repair jobs.
+//
+// A heartbeat carries a full block report (every stored chunk id plus the
+// time the list was taken) on the first beat, on the first beat after a
+// re-registration, when metadata asks for one, and every
+// FullReportInterval.
 type HeartbeatSender struct {
-	gap        time.Duration
+	cfg        HeartbeatConfig
 	client     metaclient.StorageMetadataClientInterface
 	nodeInfo   NodeInfo
 	replicator replication.Replicator
 	registerer NodeRegisterer
+	journal    *Journal
+	deleter    ChunkDeleter
 	logger     *logging.CLogger
-	wg         sync.WaitGroup
-	ctx        context.Context
-	cancel     context.CancelFunc
-	once       sync.Once
+
+	// Owned by the beat loop.
+	fullDue  bool
+	lastFull time.Time
+
+	wg     sync.WaitGroup
+	ctx    context.Context
+	cancel context.CancelFunc
+	once   sync.Once
 }
 
-func NewHeartbeatSender(gap time.Duration, client metaclient.StorageMetadataClientInterface, ni NodeInfo, replicator replication.Replicator, registerer NodeRegisterer) *HeartbeatSender {
+// NewHeartbeatSender returns a sender that reports the changes recorded in
+// j, which must be the store's change listener, and deletes chunks through
+// deleter. registerer may be nil, disabling re-registration.
+func NewHeartbeatSender(cfg HeartbeatConfig, client metaclient.StorageMetadataClientInterface, ni NodeInfo, replicator replication.Replicator, registerer NodeRegisterer, j *Journal, deleter ChunkDeleter) *HeartbeatSender {
 	return &HeartbeatSender{
-		gap:        gap,
+		cfg:        cfg,
 		client:     client,
 		nodeInfo:   ni,
 		replicator: replicator,
 		registerer: registerer,
+		journal:    j,
+		deleter:    deleter,
 		logger:     logging.NewCLogger().With(slog.String("component", "HeartbeatSender")),
+		fullDue:    true,
 	}
 }
 
@@ -48,11 +84,12 @@ func (hs *HeartbeatSender) Start(ctx context.Context) {
 		hs.wg.Add(1)
 		go func() {
 			defer hs.wg.Done()
-			hs.heartbeatTicker(hs.ctx)
+			hs.run(hs.ctx)
 		}()
 	})
 }
 
+// StopAndWait stops the beat loop and waits for it to exit, or for ctx.
 func (hs *HeartbeatSender) StopAndWait(ctx context.Context) {
 	hs.once.Do(func() {})
 	if hs.cancel == nil {
@@ -67,108 +104,169 @@ func (hs *HeartbeatSender) StopAndWait(ctx context.Context) {
 	select {
 	case <-done:
 	case <-ctx.Done():
-		return
 	}
 }
 
-func (hs *HeartbeatSender) heartbeatTicker(ctx context.Context) {
-	ticker := time.NewTicker(hs.gap)
+func (hs *HeartbeatSender) run(ctx context.Context) {
+	ticker := time.NewTicker(hs.cfg.Interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			res, err := hs.sendBeat(ctx)
-			if err != nil {
-				if status.Code(err) == codes.NotFound {
-					hs.logger.Warn("heartbeatTicker: node not registered, retrying registration")
-					if hs.registerer == nil {
-						hs.logger.Warn("heartbeatTicker: registerer is nil, cannot auto-register")
-						continue
-					}
-					if regErr := hs.registerer.RegisterWithMetadata(ctx); regErr != nil {
-						hs.logger.Warn("heartbeatTicker: failed to register on heartbeat", slog.String("err", regErr.Error()))
-					}
-					continue
-				}
-				hs.logger.Warn("heartbeatTicker: failed to send beat", slog.String("err", err.Error()))
-				continue
-			}
-			hs.processHeartbeatResponse(ctx, res)
+			hs.beat(ctx)
 		}
 	}
 }
 
-func (hs *HeartbeatSender) sendBeat(ctx context.Context) (*pb_meta.HeartbeatResponse, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, REQUEST_TIMEOUT*time.Second)
-	defer cancel()
-	req := &pb_meta.HeartbeatRequest{
-		NodeId:     hs.nodeInfo.GetNodeID(),
-		FreeSpace:  int64(hs.nodeInfo.GetFreeSpace()),
-		ChunkCount: int32(hs.nodeInfo.GetChunkCount()),
-	}
+// beat sends one heartbeat and acts on its response.
+func (hs *HeartbeatSender) beat(ctx context.Context) {
+	req := hs.buildRequest(time.Now())
+	reqCtx, cancel := context.WithTimeout(ctx, heartbeatTimeout)
 	res, err := hs.client.Heartbeat(reqCtx, req)
-	hs.logger.Debug("heartbeat sent",
-		"nodeId", req.NodeId,
-		"freeSpace", req.FreeSpace,
-		"chunkCount", req.ChunkCount,
-	)
-
+	cancel()
 	if err != nil {
-		return nil, err
-	}
-	return res, nil
-}
-
-func (hs *HeartbeatSender) processHeartbeatResponse(ctx context.Context, res *pb_meta.HeartbeatResponse) {
-	if res == nil {
+		// Undelivered changes go back to the journal; a full report stays due.
+		hs.journal.Restore(req.AddedChunkIds, req.RemovedChunkIds)
+		hs.handleSendError(ctx, err)
 		return
 	}
-	outConc := make(chan struct{}, 10)
+	hs.logger.Debug("heartbeat sent",
+		slog.Int("added", len(req.AddedChunkIds)),
+		slog.Int("removed", len(req.RemovedChunkIds)),
+		slog.Bool("full", req.FullReport),
+	)
+	if req.FullReport {
+		hs.fullDue = false
+		hs.lastFull = time.Now()
+	}
+	if res.GetRequestFullReport() {
+		hs.fullDue = true
+	}
+	hs.executeDeletes(res.GetDeleteChunkIds())
+	hs.intakeRepairJobs(ctx, res.GetRepairJobs())
+}
 
-	droppedCount := 0
-	for _, val := range res.RepairJobs {
+// buildRequest drains the journal into an incremental report and, when one
+// is due, adds a full report.
+//
+// The journal is drained BEFORE the full snapshot is taken, so no change can
+// fall between the two. A change recorded after the drain stays in the
+// journal for the next beat whether or not the snapshot saw it, and
+// metadata applies incremental reports in order: a chunk the snapshot missed
+// is re-added by the next beat, and one it listed after its removal is
+// removed by the next beat. The report time is taken before the list, so a
+// chunk committed on metadata after it is never judged missing.
+func (hs *HeartbeatSender) buildRequest(now time.Time) *pb_meta.HeartbeatRequest {
+	added, removed := hs.journal.Drain()
+	req := &pb_meta.HeartbeatRequest{
+		NodeId:          hs.nodeInfo.GetNodeID(),
+		FreeSpace:       int64(hs.nodeInfo.GetFreeSpace()),
+		ChunkCount:      int32(hs.nodeInfo.GetChunkCount()),
+		AddedChunkIds:   added,
+		RemovedChunkIds: removed,
+	}
+	if !hs.fullDue && now.Sub(hs.lastFull) < hs.cfg.FullReportInterval {
+		return req
+	}
+	reportTime := time.Now()
+	all, err := hs.nodeInfo.GetChunkList()
+	if err != nil {
+		hs.logger.Warn("heartbeat: cannot list chunks, sending incremental report only",
+			slog.String("err", err.Error()))
+		return req
+	}
+	req.FullReport = true
+	req.AllChunkIds = all
+	req.ReportTimeUnixMs = reportTime.UnixMilli()
+	return req
+}
+
+// handleSendError re-registers the node if metadata does not know it.
+func (hs *HeartbeatSender) handleSendError(ctx context.Context, err error) {
+	if status.Code(err) != codes.NotFound {
+		hs.logger.Warn("heartbeat: send failed", slog.String("err", err.Error()))
+		return
+	}
+	if hs.registerer == nil {
+		hs.logger.Warn("heartbeat: node not registered and no registerer to register it")
+		return
+	}
+	hs.logger.Warn("heartbeat: node not registered, registering")
+	if err := hs.registerer.RegisterWithMetadata(ctx); err != nil {
+		hs.logger.Warn("heartbeat: registration failed", slog.String("err", err.Error()))
+		return
+	}
+	hs.fullDue = true
+}
+
+// executeDeletes deletes the chunks metadata asked to remove. Each removal
+// is reported on a following beat: a successful delete reaches the journal
+// through the store's change listener, in order with any concurrent
+// re-commit of the same chunk. A chunk that is already gone is recorded
+// here. A chunk being committed is left for a later instruction.
+func (hs *HeartbeatSender) executeDeletes(ids []string) {
+	for _, id := range ids {
+		switch err := hs.deleter.Delete(id); {
+		case err == nil:
+		case errors.Is(err, dfserrors.ErrChunkNotFound):
+			hs.journal.ChunkAbsent(id)
+		case errors.Is(err, dfserrors.ErrCommitInProgress):
+			hs.logger.Debug("heartbeat: chunk is being committed, delete deferred", slog.String("chunkId", id))
+		default:
+			hs.logger.Warn("heartbeat: delete failed", slog.String("chunkId", id), slog.String("err", err.Error()))
+		}
+	}
+}
+
+// intakeRepairJobs queues the repair jobs, reporting those the full queue
+// dropped so metadata can reschedule them without waiting for the job
+// timeout.
+func (hs *HeartbeatSender) intakeRepairJobs(ctx context.Context, jobs []*pb_meta.RepairInstruction) {
+	var dropped []*pb_meta.RepairInstruction
+	for _, job := range jobs {
+		enqueued := hs.replicator.EnqueueRepair(replication.RepairJob{
+			JobID:   job.JobId,
+			ChunkID: job.ChunkId,
+			Source:  job.SourceAddr,
+			Target:  job.TargetAddr,
+		})
+		if !enqueued {
+			dropped = append(dropped, job)
+		}
+	}
+	if len(dropped) > 0 {
+		hs.logger.Warn("heartbeat: repair queue full, jobs dropped",
+			slog.Int("dropped", len(dropped)), slog.Int("received", len(jobs)))
+	}
+	hs.reportDropped(ctx, dropped)
+}
+
+// reportDropped tells metadata about dropped jobs one at a time, each under
+// its own timeout, and at most maxDroppedJobReports per beat so a slow
+// metadata cannot stall the beat loop for long.
+func (hs *HeartbeatSender) reportDropped(ctx context.Context, dropped []*pb_meta.RepairInstruction) {
+	for i, job := range dropped {
+		if i == maxDroppedJobReports {
+			hs.logger.Debug("heartbeat: dropped jobs left to metadata's job timeout",
+				slog.Int("count", len(dropped)-i))
+			return
+		}
 		if ctx.Err() != nil {
 			return
 		}
-		enqueued := hs.replicator.EnqueueRepair(replication.RepairJob{
-			JobID:   val.JobId,
-			ChunkID: val.ChunkId,
-			Source:  val.SourceAddr,
-			Target:  val.TargetAddr,
+		reqCtx, cancel := context.WithTimeout(ctx, droppedJobReportTimeout)
+		_, err := hs.client.ReportRepairResult(reqCtx, &pb_meta.ReportRepairResultRequest{
+			JobId:      job.JobId,
+			JobSucceed: false,
+			Error:      "job dropped: job queue is full",
+			NodeId:     hs.nodeInfo.GetNodeID(),
 		})
-		if !enqueued {
-			droppedCount++
-			// tell the metadata node about droped job
-			go func() {
-
-				select {
-				case outConc <- struct{}{}:
-					break
-				case <-ctx.Done():
-					return
-				}
-
-				defer func() {
-					<-outConc
-				}()
-				timedCtx, cancel := context.WithTimeout(ctx, REQUEST_TIMEOUT*time.Second)
-				defer cancel()
-				_, err := hs.client.ReportRepairResult(timedCtx, &pb_meta.ReportRepairResultRequest{
-					JobId:      val.JobId,
-					JobSucceed: false,
-					Error:      "job dropped: job queue is full",
-					NodeId:     hs.nodeInfo.GetNodeID(),
-				})
-				if err != nil {
-					hs.logger.Warn("dropped req metadata acknowledgement failed",
-						slog.String("err", err.Error()),
-						slog.String("job_id", val.JobId))
-				}
-			}()
+		cancel()
+		if err != nil {
+			hs.logger.Warn("heartbeat: dropped job report failed",
+				slog.String("jobId", job.JobId), slog.String("err", err.Error()))
 		}
 	}
-	hs.logger.Debug("dropped_job", slog.Int("count", droppedCount))
-	hs.logger.Debug("enqueued_job", slog.Int("count", len(res.RepairJobs)-droppedCount))
 }

@@ -6,6 +6,7 @@ import (
 
 	"github.com/satyam709/distributed-fs/internal/logging"
 	"github.com/satyam709/distributed-fs/storage/metaclient"
+	"github.com/satyam709/distributed-fs/storage/service"
 	"github.com/satyam709/distributed-fs/storage/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,11 +23,13 @@ func makeNode(t *testing.T, addr string) *StorageNode {
 	require.NoError(t, cs.Open())
 	t.Cleanup(cs.CleanUp)
 
+	journal := service.NewJournal()
 	ds, err := store.NewDiskStore(
 		store.WithRootDir(dir),
 		store.WithSplitLevel(2),
 		store.WithCapacityLimit(64*1024*1024),
 		store.WithChecksumStore(cs),
+		store.WithChangeListener(journal),
 	)
 	require.NoError(t, err)
 
@@ -43,10 +46,14 @@ func makeNode(t *testing.T, addr string) *StorageNode {
 			RetryBaseBackoff:  10 * time.Millisecond,
 			RetryMaxBackoff:   100 * time.Millisecond,
 			RPCTimeout:        5 * time.Second,
+
+			FullBlockReportInterval: time.Minute,
+			ShutdownTimeout:         5 * time.Second,
 		},
 		logging.NewCLogger(),
 		ds,
 		&metaclient.MockMetaForNode{},
+		journal,
 	)
 	require.NoError(t, err)
 	return node
@@ -85,8 +92,7 @@ func TestStorageNode_Stop_Idempotent(t *testing.T) {
 	node := makeNode(t, ":0")
 	require.NoError(t, node.Start())
 	assert.NotPanics(t, node.Stop)
-	// Second Stop: grpcServer is stopped already; the nil-guard in Stop
-	// prevents a second GracefulStop call — should be safe.
+	// Second Stop: the shutdown runs once, so this is a no-op.
 	assert.NotPanics(t, node.Stop)
 }
 
@@ -101,11 +107,13 @@ func TestStorageNode_AdvertiseAddr_GetGrpcAddr(t *testing.T) {
 	require.NoError(t, cs.Open())
 	t.Cleanup(cs.CleanUp)
 
+	journal := service.NewJournal()
 	ds, err := store.NewDiskStore(
 		store.WithRootDir(dir),
 		store.WithSplitLevel(2),
 		store.WithCapacityLimit(64*1024*1024),
 		store.WithChecksumStore(cs),
+		store.WithChangeListener(journal),
 	)
 	require.NoError(t, err)
 
@@ -123,10 +131,14 @@ func TestStorageNode_AdvertiseAddr_GetGrpcAddr(t *testing.T) {
 			RetryBaseBackoff:  10 * time.Millisecond,
 			RetryMaxBackoff:   100 * time.Millisecond,
 			RPCTimeout:        5 * time.Second,
+
+			FullBlockReportInterval: time.Minute,
+			ShutdownTimeout:         5 * time.Second,
 		},
 		logging.NewCLogger(),
 		ds,
 		&metaclient.MockMetaForNode{},
+		journal,
 	)
 	require.NoError(t, err)
 
