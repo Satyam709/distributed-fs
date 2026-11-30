@@ -316,8 +316,12 @@ func (rs *RepairScheduler) repairNode(ctx context.Context, nodeID string) {
 // jobs to it: each is marked in-progress and returned so the heartbeat
 // response can carry it. A job is returned only if this call moved it, so
 // concurrent heartbeats never dispatch a job twice. Jobs for chunks of
-// deleted files are held back for the tick loop to close.
+// deleted files are held back for the tick loop to close. Nothing is
+// dispatched while this node is not the leader (see Proposer.IsLeader).
 func (rs *RepairScheduler) DispatchForNode(nodeID string) []fsm.RepairJob {
+	if !rs.proposer.IsLeader() {
+		return nil
+	}
 	pending, err := rs.fsm.GetPendingJobsForNode(nodeID)
 	if err != nil {
 		rs.logger.Error("cannot list pending repair jobs", err, "nodeID", nodeID)

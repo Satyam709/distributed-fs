@@ -15,6 +15,7 @@ import (
 	"github.com/satyam709/distributed-fs/internal/raftutil"
 	"github.com/satyam709/distributed-fs/metadata/fsm"
 	"github.com/satyam709/distributed-fs/metadata/gc"
+	"github.com/satyam709/distributed-fs/metadata/leadership"
 	"github.com/satyam709/distributed-fs/metadata/placement"
 	"github.com/satyam709/distributed-fs/metadata/reconcile"
 	"github.com/satyam709/distributed-fs/metadata/scheduler"
@@ -27,6 +28,10 @@ import (
 // before forcing the gRPC server to stop.
 const gracefulStopTimeout = 10 * time.Second
 
+// leaderBarrierTimeout bounds how long a new leader's catch-up barrier may
+// wait to be enqueued; a timed-out barrier is retried.
+const leaderBarrierTimeout = 10 * time.Second
+
 type MetadataApp struct {
 	Config *NodeConfig
 
@@ -34,6 +39,14 @@ type MetadataApp struct {
 	FSM    *fsm.MetadataFSM
 	raft   *raft.Raft
 	store  *raftboltdb.BoltStore
+
+	// ready gates the leader-local components below: they act only once a
+	// new leader's FSM has caught up (see leadership.Readiness).
+	ready *leadership.Readiness
+	// stopLeadership ends the leadership loop started by Run, which
+	// leadershipDone then reports finished.
+	stopLeadership context.CancelFunc
+	leadershipDone chan struct{}
 
 	watcher   *watcher.NodeWatcher
 	Scheduler *scheduler.RepairScheduler
@@ -141,7 +154,8 @@ func (a *MetadataApp) initRaft() error {
 }
 
 func (a *MetadataApp) initWorkers() {
-	proposer := &raftProposer{raft: a.raft}
+	a.ready = leadership.NewReadiness(a.raft, leaderBarrierTimeout)
+	proposer := &raftProposer{raft: a.raft, ready: a.ready}
 	rf := a.Config.ReplicationCount()
 
 	a.Scheduler = scheduler.NewRepairScheduler(
@@ -218,40 +232,55 @@ func (a *MetadataApp) Run(ctx context.Context) error {
 		}
 	}()
 
-	// Register metadata node in FSM AFTER gRPC server is bound, so we
-	// capture the correct bound gRPC address for redirect trailers.
-	// If we are already leader, start the liveness grace period first.
+	// Leadership is handled only once the gRPC server is bound, so the
+	// registration captures the bound gRPC address for redirect trailers.
+	// A node that is already leader is handled before Run returns.
+	leaderCtx, stop := context.WithCancel(ctx)
+	a.stopLeadership = stop
+	a.leadershipDone = make(chan struct{})
 	if raftutil.IsLeader(a.raft) {
-		a.watcher.OnLeadershipGained()
+		a.onLeadershipGained(leaderCtx)
 	}
-	a.registerInFSM()
-
-	// Watch for leadership changes and re-register the raft→gRPC mapping
-	// whenever this node becomes leader. This ensures leader redirects
-	// work after a leadership transition.
-	go func() {
-		leaderCh := a.raft.LeaderCh()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case isLeader, ok := <-leaderCh:
-				if !ok {
-					return
-				}
-				if isLeader {
-					a.logger.Info("became leader, re-registering metadata node in FSM")
-					// Start the liveness grace period before anything else so
-					// no node is judged on stale (pre-leadership) heartbeats.
-					a.watcher.OnLeadershipGained()
-					a.registerInFSM()
-				}
-			}
-		}
-	}()
+	go a.watchLeadership(leaderCtx)
 
 	a.logger.Info("metadata app started", "grpcAddr", a.BoundGRPCAddr())
 	return nil
+}
+
+// watchLeadership follows this node's leadership changes until ctx ends.
+func (a *MetadataApp) watchLeadership(ctx context.Context) {
+	defer close(a.leadershipDone)
+	leaderCh := a.raft.LeaderCh()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case isLeader, ok := <-leaderCh:
+			if !ok {
+				return
+			}
+			if isLeader {
+				a.onLeadershipGained(ctx)
+			} else {
+				a.ready.Reset()
+			}
+		}
+	}
+}
+
+// onLeadershipGained prepares a new leader: it starts the liveness grace
+// period, waits for the FSM to catch up so the leader-local components may
+// act, and re-registers the raft→gRPC mapping so leader redirects work.
+func (a *MetadataApp) onLeadershipGained(ctx context.Context) {
+	// Start the grace period before anything else so no node is judged on
+	// stale (pre-leadership) heartbeats.
+	a.watcher.OnLeadershipGained()
+	if !a.ready.CatchUp(ctx) {
+		a.logger.Warn("leadership ended before the FSM caught up")
+		return
+	}
+	a.logger.Info("leader caught up, re-registering metadata node in FSM")
+	a.registerInFSM()
 }
 
 // BoundGRPCAddr returns the actual address the gRPC server is listening on.
@@ -332,6 +361,12 @@ func (a *MetadataApp) registerInFSM() {
 func (a *MetadataApp) Shutdown(ctx context.Context) error {
 	a.logger.Info("stopping metadata app")
 
+	// End the leadership loop; it is waited for once raft is down, which
+	// also ends a catch-up barrier it may be blocked in.
+	if a.stopLeadership != nil {
+		a.stopLeadership()
+	}
+
 	// Stop background workers first so nothing proposes into a dying raft or
 	// holds a handler open while the server drains.
 	a.watcher.Stop()
@@ -359,6 +394,9 @@ func (a *MetadataApp) Shutdown(ctx context.Context) error {
 			a.logger.Error("raft shutdown error", err)
 		}
 	}
+	if a.leadershipDone != nil {
+		<-a.leadershipDone
+	}
 
 	if a.store != nil {
 		if err := a.store.Close(); err != nil {
@@ -371,13 +409,16 @@ func (a *MetadataApp) Shutdown(ctx context.Context) error {
 }
 
 // raftProposer wraps a *raft.Raft to satisfy watcher.Proposer, which the
-// repair scheduler, garbage collector and reconciler share.
+// node watcher, repair scheduler, garbage collector and reconciler share.
+// It reports leadership only once the leader has caught up (see
+// leadership.Readiness), so none of them acts on a stale FSM.
 type raftProposer struct {
-	raft *raft.Raft
+	raft  *raft.Raft
+	ready *leadership.Readiness
 }
 
 func (rp *raftProposer) IsLeader() bool {
-	return raftutil.IsLeader(rp.raft)
+	return rp.ready.IsLeader()
 }
 
 func (rp *raftProposer) Propose(cmd fsm.MetadataCommand) error {

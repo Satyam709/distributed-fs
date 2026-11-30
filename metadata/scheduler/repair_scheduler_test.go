@@ -512,6 +512,17 @@ func TestTick_NoopWhenNotLeader(t *testing.T) {
 	assert.Zero(t, h.prop.count())
 }
 
+func TestDispatch_NoopWhenNotLeader(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a")
+	h.createJob("j1", "c1", "a", "b")
+	h.prop.leader = false
+
+	assert.Empty(t, h.rs.DispatchForNode("a"))
+	assert.Zero(t, h.prop.count())
+	assert.Equal(t, fsm.RepairStatusPending, h.job("j1").Status)
+}
+
 func TestTick_PrunesOldDoneJobs(t *testing.T) {
 	h := newHarness(t)
 	h.completeChunk("c1", "a", "b", "c")

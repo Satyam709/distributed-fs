@@ -20,7 +20,7 @@ import (
 
 func TestHeartbeat_CarriesDeleteInstructions(t *testing.T) {
 	h := newSingleNodeHandler(t)
-	h.deps.Scheduler = scheduler.NewRepairScheduler(nil, h.deps.FSM, nil, nil, scheduler.SchedulerConfig{})
+	h.deps.Scheduler = scheduler.NewRepairScheduler(raftProposer{r: h.deps.Raft}, h.deps.FSM, nil, nil, scheduler.SchedulerConfig{})
 	h.deps.Watcher = watcher.NewNodeWatcher(h.deps.FSM, nil, nil, watcher.WatcherConfig{})
 	h.deps.Reports = reconcile.NewWorker(reconcile.NewReconciler(h.deps.FSM, nil, nil, 1))
 	h.deps.DeleteBatchLimit = 1
