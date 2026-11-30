@@ -392,3 +392,44 @@ func TestStartAndStop(t *testing.T) {
 		t.Fatal("NodeWatcher did not stop within timeout")
 	}
 }
+
+func TestSweep_DeadProposalExpectsTheStatusSeen(t *testing.T) {
+	h := newHarness(t, true)
+	seedAliveNode(t, h.fsm, "a", h.clock.Now())
+	applyCmd(t, h.fsm, fsm.CmdMarkNodeSuspect, fsm.CommandMarkNodeSuspect{NodeID: "a", UpdatedAt: h.clock.Now()})
+	h.nw.OnLeadershipGained()
+	h.clock.Advance(time.Minute)
+
+	h.nw.Sweep()
+
+	proposed := h.proposer.getProposed()
+	require.Len(t, proposed, 1)
+	require.Equal(t, fsm.CmdMarkNodeDead, proposed[0].Type)
+	var cmd fsm.CommandMarkNodeDead
+	require.NoError(t, json.Unmarshal(proposed[0].Payload, &cmd))
+	assert.Equal(t, fsm.NodeStatusSuspect, cmd.ExpectStatus,
+		"a node revived since the sweep read it is left alone by the FSM")
+}
+
+func TestSweep_HeartbeatDuringSweepSparesNode(t *testing.T) {
+	h := newHarness(t, true)
+	seedAliveNode(t, h.fsm, "a", h.clock.Now())
+	h.nw.OnLeadershipGained()
+	h.clock.Advance(time.Minute)
+	// "a" heartbeats after the sweep judged it silent but before the sweep
+	// proposes: the sweep reads the clock once when it starts and again
+	// just before proposing.
+	calls := 0
+	h.nw.cfg.Now = func() time.Time {
+		calls++
+		if calls == 2 {
+			h.nw.Observe("a")
+		}
+		return h.clock.Now()
+	}
+
+	h.nw.Sweep()
+
+	assert.Empty(t, h.proposer.getProposed(), "the node was heard from just before the proposal")
+	assert.Empty(t, h.repair.getTriggered())
+}

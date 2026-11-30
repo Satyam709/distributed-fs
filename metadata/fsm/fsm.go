@@ -565,13 +565,17 @@ func (mfsm *MetadataFSM) handleCmdDeregisterNode(req CommandDeregisterNode) erro
 // handleCmdMarkNodeDead transitions a node to the "dead" state.
 // Triggered by the NodeWatcher when heartbeat timeout is exceeded.
 // Once dead the node is excluded from placement eligibility and
-// its chunks become candidates for re-replication.
+// its chunks become candidates for re-replication. With ExpectStatus set,
+// a node in any other status is left unchanged.
 func (mfsm *MetadataFSM) handleCmdMarkNodeDead(req CommandMarkNodeDead) error {
 	mfsm.nrMutex.Lock()
 	defer mfsm.nrMutex.Unlock()
 	node, err := mfsm.nodeLocked(req.NodeID)
 	if err != nil {
 		return errors.Join(errors.New("cmdMarkNodeDead failed: "), err)
+	}
+	if req.ExpectStatus != "" && node.Status != req.ExpectStatus {
+		return nil
 	}
 	node.Status = NodeStatusDead
 	if node.UpdatedAt.Before(req.UpdatedAt) {

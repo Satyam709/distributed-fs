@@ -198,10 +198,15 @@ func (nw *NodeWatcher) Sweep() {
 
 		switch {
 		case elapsed > nw.cfg.DeadTimeout:
+			if !nw.stillSilent(node.NodeID, nw.cfg.DeadTimeout) {
+				continue
+			}
 			nw.logger.Warn("NodeWatcher: node exceeded dead timeout, marking dead",
 				"node_id", node.NodeID, "last_seen", seen, "elapsed", elapsed)
+			// Conditional on the status seen here: a node revived since is
+			// left alone.
 			cmd, err := buildNodeCmd(fsm.CmdMarkNodeDead, fsm.CommandMarkNodeDead{
-				NodeID: node.NodeID, UpdatedAt: now,
+				NodeID: node.NodeID, UpdatedAt: now, ExpectStatus: node.Status,
 			})
 			if err != nil {
 				nw.logger.Error("NodeWatcher: failed to build CmdMarkNodeDead", err, "node_id", node.NodeID)
@@ -216,6 +221,9 @@ func (nw *NodeWatcher) Sweep() {
 			}
 
 		case elapsed > nw.cfg.SuspectTimeout && node.Status == fsm.NodeStatusAlive:
+			if !nw.stillSilent(node.NodeID, nw.cfg.SuspectTimeout) {
+				continue
+			}
 			nw.logger.Warn("NodeWatcher: node exceeded suspect timeout, marking suspect",
 				"node_id", node.NodeID, "last_seen", seen, "elapsed", elapsed)
 			cmd, err := buildNodeCmd(fsm.CmdMarkNodeSuspect, fsm.CommandMarkNodeSuspect{
@@ -230,6 +238,13 @@ func (nw *NodeWatcher) Sweep() {
 			}
 		}
 	}
+}
+
+// stillSilent re-checks, just before a proposal, that nodeID has not been
+// heard from for longer than timeout: a heartbeat may have arrived since
+// the sweep judged it.
+func (nw *NodeWatcher) stillSilent(nodeID string, timeout time.Duration) bool {
+	return nw.cfg.Now().Sub(nw.seenAt(nodeID)) > timeout
 }
 
 // buildNodeCmd wraps a node command payload in a MetadataCommand.

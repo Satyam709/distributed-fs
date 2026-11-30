@@ -130,6 +130,10 @@ type CommandDeregisterNode struct {
 type CommandMarkNodeDead struct {
 	NodeID    string    `json:"node_id"`
 	UpdatedAt time.Time `json:"updated_at"`
+	// ExpectStatus, when set, makes the command conditional: a node no
+	// longer in this status (e.g. revived since the decision) is left
+	// untouched and the command succeeds as a no-op.
+	ExpectStatus NodeStatus `json:"expect_status,omitempty"`
 }
 
 // CommandMarkNodeSuspect transitions an alive node to "suspect" after it

@@ -76,6 +76,22 @@ func TestCommitChunk_RenewsUploadActivity(t *testing.T) {
 	assert.Equal(t, gcT0.Add(50*time.Minute), f.UpdatedAt)
 }
 
+func TestMarkNodeDead_ExpectStatus(t *testing.T) {
+	m := newTestFSM(t)
+	seedNode(t, m, "a", "a:4000")
+	applyOK(t, m, CmdMarkNodeSuspect, CommandMarkNodeSuspect{NodeID: "a", UpdatedAt: gcT0})
+	applyOK(t, m, CmdMarkNodeAlive, CommandMarkNodeAlive{NodeID: "a", UpdatedAt: gcT0}) // revived meanwhile
+
+	applyOK(t, m, CmdMarkNodeDead, CommandMarkNodeDead{NodeID: "a", UpdatedAt: gcT0, ExpectStatus: NodeStatusSuspect})
+	n, err := m.GetNode("a")
+	require.NoError(t, err)
+	assert.Equal(t, NodeStatusAlive, n.Status, "the node is no longer in the status the decision saw")
+
+	applyOK(t, m, CmdMarkNodeDead, CommandMarkNodeDead{NodeID: "a", UpdatedAt: gcT0, ExpectStatus: NodeStatusAlive})
+	n, _ = m.GetNode("a")
+	assert.Equal(t, NodeStatusDead, n.Status)
+}
+
 func TestEvict_RequireDurableAtLeast(t *testing.T) {
 	m := newTestFSM(t)
 	gcCompleteFile(t, m, "f1", []string{"c1"}, "a", "b", "c", "d")
