@@ -163,7 +163,7 @@ The Metadata FSM (`fsm/fsm.go`) is the Raft state machine. Every mutation goes t
 5. Start Raft node — leader election if needed
 6. Apply any committed-but-unapplied logs to FSM
 7. Start gRPC server on `GRPCAddr`
-8. If leader: start NodeWatcher goroutine, start RepairScheduler goroutine, run `RecoverStuckJobs()`
+8. Start the leader-local components (NodeWatcher, RepairScheduler, upload garbage collector, block-report worker). They act only while this node is a leader whose FSM has caught up: on every leadership gain a Raft barrier is applied first (`metadata/leadership`), then the node re-registers its gRPC address
 9. Node ready for client requests
 
 ---
@@ -176,7 +176,7 @@ The Metadata FSM (`fsm/fsm.go`) is the Raft state machine. Every mutation goes t
 | Follower timeout | Starts election after `ElectionTimeout` (5s) |
 | Leader failure | New leader elected within ~5-10s |
 | Client redirect | Follower returns leader address in gRPC error detail |
-| Watcher/Scheduler | Run leader-only; stopped on leadership loss |
+| Watcher/Scheduler/GC | Act only on a leader whose FSM has applied every earlier entry (a Raft barrier per term); idle otherwise |
 
 The `raft.LeaderCh()` channel is watched in a goroutine to detect leadership changes.
 
@@ -201,7 +201,7 @@ Runs on the Raft leader only. Triggered when a node is marked dead.
 3. Create RepairJob via Raft command
 4. Piggyback repair instruction on next heartbeat response to the source node
 5. Source node replicates chunk to target node via P2P
-6. Source reports result; metadata updates job status
+6. Source reports the result, echoing the target and dispatch token; metadata credits only a report for the job's current target and dispatch
 
 ### Piggyback Delivery
 
@@ -211,7 +211,7 @@ Repair jobs are piggybacked on heartbeat responses — metadata never opens conn
 
 ## Reconciliation
 
-Storage nodes send block reports: incrementally on every heartbeat (`added_chunk_ids`, `removed_chunk_ids`), and in full (`full_report`, `all_chunk_ids`, `report_time_unix_ms`) periodically, when the heartbeat response sets `request_full_report` (after a dead node is revived, or when the node's queued reports overflowed), and on `RegisterNode` (`chunk_ids`). The RPC handlers only queue a report; a leader-local worker (`metadata/reconcile/`) applies the queued reports in order per node (a full report supersedes the node's older queued ones) with these rules:
+Storage nodes send block reports: incrementally on every heartbeat (`added_chunk_ids`, `removed_chunk_ids`), and in full (`full_report`, `all_chunk_ids`, `report_time_unix_ms`) periodically, when the heartbeat response sets `request_full_report` (no full report from the node has reached the current leader yet, the node was revived from dead, or its queued reports overflowed; set on every response until a full report arrives), and on `RegisterNode` (`chunk_ids`). The RPC handlers only queue a report; a leader-local worker (`metadata/reconcile/`) applies the queued reports in order per node (a full report supersedes the node's older queued ones) with these rules:
 
 | Reported chunk | Action |
 |---|---|
@@ -222,7 +222,7 @@ Storage nodes send block reports: incrementally on every heartbeat (`added_chunk
 
 A chunk the node reports removed, or that a full report lacks while the FSM lists it on the node, is evicted from the node and repaired. A full report only evicts chunks committed before `report_time_unix_ms` (clamped to the time the leader received it, against storage clocks running ahead), so a chunk committed while the report was in flight is kept.
 
-Deletes go back on a later heartbeat response's `delete_chunk_ids`, each checked against the rules again just before it is sent, so a copy that has become needed meanwhile is kept; metadata never dials storage nodes. A node's pending deletes are dropped by its next full report and when it is found dead. Queued reports and deletes are dropped when leadership changes, and each node's first heartbeat to a new leader asks for a full report. The FSM is always the source of truth.
+Deletes go back on a later heartbeat response's `delete_chunk_ids`, each checked against the rules again just before it is sent, so a copy that has become needed meanwhile is kept; metadata never dials storage nodes. A node's pending deletes are dropped by its next full report and when it is found dead. Queued reports and deletes are dropped when leadership changes, and a new leader asks each node for a full report until one arrives. The FSM is always the source of truth.
 
 ---
 
@@ -302,6 +302,7 @@ export METADATA_BOOTSTRAP=false
 | `placement` | `metadata/placement/strategy.go` | Node selection for chunk placement |
 | `reconciler` | `metadata/reconcile/reconciler.go` | Block-report reconciliation |
 | `scheduler` | `metadata/scheduler/repair_scheduler.go` | Repair job creation and dispatch |
+| `leadership` | `metadata/leadership/readiness.go` | Gates leader-local work until a new leader's FSM has caught up |
 | `server` | `metadata/server/server.go` | gRPC server setup |
 | `server` | `metadata/server/handler.go` | Main handler with leader check |
 | `server` | `metadata/server/file_handler.go` | File operations |
