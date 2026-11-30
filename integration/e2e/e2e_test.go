@@ -18,7 +18,7 @@
 //
 //	make integration-test
 //	# or:
-//	go test -tags integration -count=1 -timeout 120s -v ./integration/ -run TestClientE2E
+//	go test -tags integration -race -count=1 -timeout 600s -v ./integration/e2e/ -run TestClientE2E
 //
 // # Cluster Topology
 //
@@ -47,6 +47,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/satyam709/distributed-fs/client/dfsclient"
@@ -482,36 +483,38 @@ func TestClientE2E_ProgressCallback(t *testing.T) {
 	filePath, _ := createTestFile(t, tmpDir, 200*1024)
 	remoteName := "progress-test.bin"
 
-	var uploadCalls int
+	// ProgressFunc must be safe for concurrent use: chunks upload and
+	// download in parallel, so the counters are atomic.
+	var uploadCalls atomic.Int64
 	uploadResult, err := client.Upload(context.Background(), filePath, remoteName, func(info dfsclient.ProgressInfo) {
-		uploadCalls++
+		uploadCalls.Add(1)
 		t.Logf("Upload progress: chunk %d/%d (%d/%d bytes)",
 			info.ChunkIndex, info.ChunksTotal, info.BytesDone, info.BytesTotal)
 	})
 	if err != nil {
 		t.Fatalf("Upload: %v", err)
 	}
-	if uploadCalls == 0 {
+	if uploadCalls.Load() == 0 {
 		t.Error("upload progress callback was never called")
 	}
-	if uploadCalls != uploadResult.ChunksTotal {
-		t.Errorf("upload progress calls: got %d, want %d", uploadCalls, uploadResult.ChunksTotal)
+	if got := uploadCalls.Load(); got != int64(uploadResult.ChunksTotal) {
+		t.Errorf("upload progress calls: got %d, want %d", got, uploadResult.ChunksTotal)
 	}
 
-	var downloadCalls int
+	var downloadCalls atomic.Int64
 	outputPath := filepath.Join(tmpDir, "progress-downloaded.bin")
 	_, err = client.Download(context.Background(), remoteName, outputPath, func(info dfsclient.ProgressInfo) {
-		downloadCalls++
+		downloadCalls.Add(1)
 		t.Logf("Download progress: chunk %d/%d", info.ChunkIndex, info.ChunksTotal)
 	})
 	if err != nil {
 		t.Fatalf("Download: %v", err)
 	}
-	if downloadCalls == 0 {
+	if downloadCalls.Load() == 0 {
 		t.Error("download progress callback was never called")
 	}
-	if downloadCalls != uploadResult.ChunksTotal {
-		t.Errorf("download progress calls: got %d, want %d", downloadCalls, uploadResult.ChunksTotal)
+	if got := downloadCalls.Load(); got != int64(uploadResult.ChunksTotal) {
+		t.Errorf("download progress calls: got %d, want %d", got, uploadResult.ChunksTotal)
 	}
 }
 
