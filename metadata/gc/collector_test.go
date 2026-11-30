@@ -22,6 +22,9 @@ type applyingProposer struct {
 	mu       sync.Mutex
 	leader   bool
 	proposed []fsm.MetadataCommand
+	// beforeApply, when set, runs before each proposal is applied: it
+	// stands in for entries committed between a decision and its proposal.
+	beforeApply func()
 }
 
 func (p *applyingProposer) IsLeader() bool {
@@ -33,7 +36,11 @@ func (p *applyingProposer) IsLeader() bool {
 func (p *applyingProposer) Propose(cmd fsm.MetadataCommand) error {
 	p.mu.Lock()
 	p.proposed = append(p.proposed, cmd)
+	hook := p.beforeApply
 	p.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	return apply(p.fsm, cmd)
 }
 
@@ -93,6 +100,57 @@ func (h *harness) createUpload(t *testing.T, fileID string, createdAt time.Time)
 	})
 	require.NoError(t, err)
 	require.NoError(t, apply(h.fsm, fsm.MetadataCommand{Type: fsm.CmdCreateFile, Payload: payload}))
+}
+
+// applyCmd applies a command to the FSM directly, as another client would.
+func (h *harness) applyCmd(t *testing.T, typ fsm.MetadataCmdType, cmd any) {
+	t.Helper()
+	payload, err := json.Marshal(cmd)
+	require.NoError(t, err)
+	require.NoError(t, apply(h.fsm, fsm.MetadataCommand{Type: typ, Payload: payload}))
+}
+
+// commitChunk commits the upload's chunk at committedAt.
+func (h *harness) commitChunk(t *testing.T, fileID string, committedAt time.Time) {
+	t.Helper()
+	h.applyCmd(t, fsm.CmdRegisterNode, fsm.CommandRegisterNode{NodeID: "n1", Address: "n1:4000", CreatedAt: t0})
+	h.applyCmd(t, fsm.CmdCommitChunk, fsm.CommandCommitChunk{
+		ChunkID: fileID + "-c1", FileID: fileID, NodeIDs: []string{"n1"},
+		Checksum: []byte("sum"), Size: 1, CommittedAt: committedAt,
+	})
+}
+
+func TestTick_CommitRacingCollectionKeepsFile(t *testing.T) {
+	h := newHarness(t)
+	h.createUpload(t, "f1", t0)
+	h.commitChunk(t, "f1", t0)
+	// The client commits the file after the collector read the expired
+	// uploads but before its delete is applied.
+	h.prop.beforeApply = func() {
+		h.applyCmd(t, fsm.CmdCommitFile, fsm.CommandCommitFile{FileID: "f1", FileSize: 1, UpdatedAt: t0.Add(61 * time.Minute)})
+	}
+
+	h.now = t0.Add(61 * time.Minute)
+	h.c.Tick()
+
+	require.Equal(t, []string{"f1"}, h.prop.deletedFileIDs(t), "the collector raced the commit")
+	f, err := h.fsm.GetFile("f1")
+	require.NoError(t, err)
+	assert.Equal(t, fsm.FileStatusComplete, f.Status, "an acknowledged commit is never undone")
+}
+
+func TestTick_LeaseRunsFromLastActivity(t *testing.T) {
+	h := newHarness(t)
+	h.createUpload(t, "f1", t0)
+	h.commitChunk(t, "f1", t0.Add(50*time.Minute))
+
+	h.now = t0.Add(61 * time.Minute)
+	h.c.Tick()
+	assert.Empty(t, h.prop.deletedFileIDs(t), "a committed chunk renews the lease")
+
+	h.now = t0.Add(111 * time.Minute)
+	h.c.Tick()
+	assert.Equal(t, []string{"f1"}, h.prop.deletedFileIDs(t), "idle for longer than the lease")
 }
 
 func TestTick_ExpiresAbandonedUploads(t *testing.T) {

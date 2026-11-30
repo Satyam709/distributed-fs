@@ -2,6 +2,7 @@ package fsm
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,6 +33,47 @@ func TestUpdateRepairJob_CountsDispatches(t *testing.T) {
 	dispatch()
 	j, _ = m.GetRepairJob("j1")
 	assert.Equal(t, uint64(2), j.Dispatches)
+}
+
+func TestDeleteFile_OnlyIfCreating(t *testing.T) {
+	m := newTestFSM(t)
+	gcCompleteFile(t, m, "done", []string{"c1"}, "a")
+	applyOK(t, m, CmdCreateFile, CommandCreateFile{
+		FileID: "up", FileName: "up.bin", ChunkIDs: []string{"c2"}, FileSize: 1, ChunkSize: 1, CreatedAt: gcT0,
+	})
+
+	applyOK(t, m, CmdDeleteFile, CommandDeleteFile{FileID: "done", UpdatedAt: gcT0, OnlyIfCreating: true})
+	f, err := m.GetFile("done")
+	require.NoError(t, err)
+	assert.Equal(t, FileStatusComplete, f.Status, "a complete file is left alone")
+
+	applyOK(t, m, CmdDeleteFile, CommandDeleteFile{FileID: "up", UpdatedAt: gcT0, OnlyIfCreating: true})
+	_, err = m.GetFile("up")
+	assert.ErrorIs(t, err, ErrFileNotFound, "a creating file is deleted")
+}
+
+func TestCommitChunk_RenewsUploadActivity(t *testing.T) {
+	m := newTestFSM(t)
+	seedNode(t, m, "a", "a:4000")
+	applyOK(t, m, CmdCreateFile, CommandCreateFile{
+		FileID: "up", FileName: "up.bin", ChunkIDs: []string{"c1", "c2"}, FileSize: 2, ChunkSize: 1, CreatedAt: gcT0,
+	})
+	commit := func(chunkID string, at time.Time) {
+		applyOK(t, m, CmdCommitChunk, CommandCommitChunk{
+			ChunkID: chunkID, FileID: "up", NodeIDs: []string{"a"}, Checksum: []byte("sum"), Size: 1, CommittedAt: at,
+		})
+	}
+
+	commit("c1", gcT0.Add(50*time.Minute))
+	f, err := m.GetFile("up")
+	require.NoError(t, err)
+	assert.Equal(t, gcT0.Add(50*time.Minute), f.UpdatedAt)
+	assert.Empty(t, m.ExpiredUploads(gcT0.Add(30*time.Minute)), "active since the cutoff")
+	assert.Equal(t, []string{"up"}, m.ExpiredUploads(gcT0.Add(51*time.Minute)))
+
+	commit("c2", gcT0.Add(10*time.Minute)) // an older timestamp never moves it back
+	f, _ = m.GetFile("up")
+	assert.Equal(t, gcT0.Add(50*time.Minute), f.UpdatedAt)
 }
 
 func TestEvict_RequireDurableAtLeast(t *testing.T) {

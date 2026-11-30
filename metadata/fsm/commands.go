@@ -182,6 +182,11 @@ type CommandCommitFile struct {
 type CommandDeleteFile struct {
 	FileID    string    `json:"file_id"`
 	UpdatedAt time.Time `json:"updated_at"`
+	// OnlyIfCreating makes the delete conditional: a file that is no longer
+	// being uploaded (complete, or already deleted) is left untouched and
+	// the command succeeds as a no-op. The garbage collector sets it, so an
+	// upload committed after it was judged abandoned is never deleted.
+	OnlyIfCreating bool `json:"only_if_creating,omitempty"`
 }
 
 // CommandCommitChunk finalises a chunk with the confirmed replica list

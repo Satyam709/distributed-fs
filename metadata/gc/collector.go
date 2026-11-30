@@ -1,9 +1,10 @@
 // Package gc garbage-collects abandoned uploads on the Raft leader.
 //
-// A file that stays in the creating state longer than the upload lease was
-// abandoned by its client. The Collector deletes it with CmdDeleteFile,
-// which frees its name, drops its uncommitted chunks at once and marks its
-// committed ones deleting. Deleting chunks are then removed from storage
+// A file that stays in the creating state with no upload activity (its
+// creation, or a chunk commit) for longer than the upload lease was
+// abandoned by its client. The Collector deletes it with a CmdDeleteFile
+// conditional on the file still being creating, which frees its name, drops
+// its uncommitted chunks at once and marks its committed ones deleting. Deleting chunks are then removed from storage
 // nodes through their heartbeats (see fsm.MetadataFSM.DeletionsForNode) and
 // purged from the FSM once every replica is evicted.
 package gc
@@ -22,8 +23,9 @@ import (
 
 // Config holds the Collector's timing.
 type Config struct {
-	// UploadLeaseTTL is how long a file may stay in the creating state
-	// before its upload is considered abandoned.
+	// UploadLeaseTTL is how long an upload (a file in the creating state)
+	// may stay idle, with no chunk committed, before it is considered
+	// abandoned.
 	UploadLeaseTTL time.Duration
 	// Interval is the collection period. Must be positive.
 	Interval time.Duration
@@ -91,8 +93,8 @@ func (c *Collector) Tick() {
 	c.tick(context.Background())
 }
 
-// tick proposes CmdDeleteFile for every upload created more than
-// UploadLeaseTTL ago. It stops early on shutdown or loss of leadership.
+// tick proposes CmdDeleteFile for every upload idle for more than
+// UploadLeaseTTL. It stops early on shutdown or loss of leadership.
 func (c *Collector) tick(ctx context.Context) {
 	if !c.proposer.IsLeader() {
 		return
@@ -110,8 +112,10 @@ func (c *Collector) tick(ctx context.Context) {
 	}
 }
 
+// deleteFile deletes fileID if it is still being uploaded: a commit applied
+// since ExpiredUploads was read wins over the collection.
 func (c *Collector) deleteFile(fileID string, now time.Time) error {
-	payload, err := json.Marshal(fsm.CommandDeleteFile{FileID: fileID, UpdatedAt: now})
+	payload, err := json.Marshal(fsm.CommandDeleteFile{FileID: fileID, UpdatedAt: now, OnlyIfCreating: true})
 	if err != nil {
 		return err
 	}

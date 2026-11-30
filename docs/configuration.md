@@ -72,7 +72,7 @@ Liveness is tracked by the leader alone, from heartbeats. A newly elected leader
 | `METADATA_MAX_REPAIR_ATTEMPTS` | `8` | Failures after which a repair job is abandoned |
 | `METADATA_REPAIR_RESCAN_INTERVAL` | `60s` | Period of the full scan for under-replicated chunks |
 | `METADATA_DONE_JOB_RETENTION` | `1h` | How long finished and abandoned repair jobs are kept |
-| `METADATA_UPLOAD_LEASE_TTL` | `1h` | How long a file may stay uncommitted before it is deleted as abandoned |
+| `METADATA_UPLOAD_LEASE_TTL` | `1h` | How long an uncommitted file may stay idle (no chunk committed) before it is deleted as abandoned |
 | `METADATA_GC_INTERVAL` | `30s` | Period of the abandoned-upload collector |
 | `METADATA_DELETE_BATCH_LIMIT` | `1000` | Most chunk deletions one heartbeat response carries |
 

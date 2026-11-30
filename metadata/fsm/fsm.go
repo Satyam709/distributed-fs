@@ -789,7 +789,8 @@ func (mfsm *MetadataFSM) handleCmdCommitFile(req CommandCommitFile) error {
 // heartbeats (see DeletionsForNode) and it is purged when its last replica
 // is evicted. A chunk without replicas is purged right away, and the file
 // record goes with its last chunk. Deleting a deleted or unknown file
-// returns ErrFileNotFound.
+// returns ErrFileNotFound. With OnlyIfCreating set, a file that is not
+// creating is left unchanged and nil is returned.
 func (mfsm *MetadataFSM) handleCmdDeleteFile(req CommandDeleteFile) error {
 	mfsm.crMutex.Lock()
 	defer mfsm.crMutex.Unlock()
@@ -799,6 +800,9 @@ func (mfsm *MetadataFSM) handleCmdDeleteFile(req CommandDeleteFile) error {
 	file, err := mfsm.fileLocked(req.FileID)
 	if err != nil {
 		return fmt.Errorf("cmdDeleteFile: %w: %s", err, req.FileID)
+	}
+	if req.OnlyIfCreating && file.Status != FileStatusCreating {
+		return nil
 	}
 	if file.Status == FileStatusDeleted {
 		return fmt.Errorf("cmdDeleteFile: %w: %s is already deleted", ErrFileNotFound, req.FileID)
@@ -852,9 +856,15 @@ func (mfsm *MetadataFSM) purgeDeletedFileLocked(fileID string) {
 //
 // A commit to a deleting chunk returns ErrFileNotFound, but still unions
 // the committers into the replica list so their copies are deleted too.
+//
+// A successful commit is upload activity: it renews the upload lease of
+// the owning file while that file is creating (see ExpiredUploads).
 func (mfsm *MetadataFSM) handleCmdCommitChunk(req CommandCommitChunk) error {
+	// Lock order matches Snapshot: chunks, files, nodes.
 	mfsm.crMutex.Lock()
 	defer mfsm.crMutex.Unlock()
+	mfsm.fiMutex.Lock()
+	defer mfsm.fiMutex.Unlock()
 	mfsm.nrMutex.RLock()
 	defer mfsm.nrMutex.RUnlock()
 
@@ -876,12 +886,14 @@ func (mfsm *MetadataFSM) handleCmdCommitChunk(req CommandCommitChunk) error {
 		chunk.Size = req.Size
 		chunk.CommittedAt = req.CommittedAt
 		chunk.Replicas = replicas
+		mfsm.recordUploadActivityLocked(chunk.FileID, req.CommittedAt)
 		return nil
 	case ChunkStatusComplete:
 		if !bytes.Equal(chunk.Checksum, req.Checksum) {
 			return fmt.Errorf("cmdCommitChunk: %w: chunk %s has a different checksum", ErrCommitConflict, req.ChunkID)
 		}
 		chunk.Replicas = unionReplicas(chunk.Replicas, replicas)
+		mfsm.recordUploadActivityLocked(chunk.FileID, req.CommittedAt)
 		return nil
 	case ChunkStatusDeleting:
 		// A late commit (a retry, or a slow replica) after the file was
@@ -891,6 +903,14 @@ func (mfsm *MetadataFSM) handleCmdCommitChunk(req CommandCommitChunk) error {
 		return fmt.Errorf("cmdCommitChunk: %w: chunk %s belongs to a deleted file", ErrFileNotFound, req.ChunkID)
 	default:
 		return fmt.Errorf("cmdCommitChunk: %w: chunk %s is %s", ErrChunkNotCommittable, req.ChunkID, chunk.Status)
+	}
+}
+
+// recordUploadActivityLocked moves the UpdatedAt of fileID forward to at
+// while the file is creating; it never moves it back. fiMutex must be held.
+func (mfsm *MetadataFSM) recordUploadActivityLocked(fileID string, at time.Time) {
+	if file, ok := mfsm.fileIndex[fileID]; ok && file.Status == FileStatusCreating && file.UpdatedAt.Before(at) {
+		file.UpdatedAt = at
 	}
 }
 
@@ -1224,14 +1244,20 @@ func (mfsm *MetadataFSM) GetFile(fileID string) (*FileRecord, error) {
 }
 
 // ExpiredUploads returns the sorted IDs of the files still being uploaded
-// (status creating) that were created before the given time.
+// (status creating) whose last activity was before the given time. An
+// upload's activity is its creation and every chunk commit since (see
+// handleCmdCommitChunk), so its lease runs from the latest of them.
 func (mfsm *MetadataFSM) ExpiredUploads(before time.Time) []string {
 	mfsm.fiMutex.RLock()
 	defer mfsm.fiMutex.RUnlock()
 
 	var ids []string
 	for id, file := range mfsm.fileIndex {
-		if file.Status == FileStatusCreating && file.CreatedAt.Before(before) {
+		lastActive := file.CreatedAt
+		if file.UpdatedAt.After(lastActive) {
+			lastActive = file.UpdatedAt
+		}
+		if file.Status == FileStatusCreating && lastActive.Before(before) {
 			ids = append(ids, id)
 		}
 	}

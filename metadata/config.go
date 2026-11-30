@@ -104,8 +104,8 @@ type NodeConfig struct {
 	RepairRescanInterval time.Duration `json:"repair_rescan_interval"`
 	DoneJobRetention     time.Duration `json:"done_job_retention"`
 
-	// Garbage collection: how long an upload may stay unfinished before it
-	// is deleted, the collector period, and the most chunk deletions one
+	// Garbage collection: how long an unfinished upload may stay idle (no
+	// chunk committed) before it is deleted, the collector period, and the most chunk deletions one
 	// heartbeat response carries.
 	UploadLeaseTTL   time.Duration `json:"upload_lease_ttl"`
 	GCInterval       time.Duration `json:"gc_interval"`
