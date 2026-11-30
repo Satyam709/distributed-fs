@@ -235,6 +235,13 @@ func (h *harness) job(jobID string) fsm.RepairJob {
 	return j
 }
 
+// plan requests a repair of chunkID and runs the tick that plans it.
+func (h *harness) plan(chunkID string) {
+	h.t.Helper()
+	h.rs.RequestRepair(chunkID)
+	h.rs.Tick()
+}
+
 // reportOf is the report a storage node sends for jobID's current dispatch.
 func (h *harness) reportOf(jobID string, success bool, errMsg string) RepairReport {
 	h.t.Helper()
@@ -276,7 +283,7 @@ func TestSchedule_DeficitAccountsForActiveJobs(t *testing.T) {
 	h.completeChunk("c1", "a")
 	h.createJob("existing", "c1", "a", "b")
 
-	h.rs.ScheduleRepairForChunk("c1")
+	h.plan("c1")
 
 	created := h.prop.ofType(fsm.CmdCreateRepairJob)
 	require.Len(t, created, 1)
@@ -290,8 +297,8 @@ func TestSchedule_FullyReplicatedIsNoop(t *testing.T) {
 	h := newHarness(t)
 	h.completeChunk("c1", "a", "b", "c")
 
-	h.rs.ScheduleRepairForChunk("c1")
-	h.rs.ScheduleRepairForChunk("missing")
+	h.plan("c1")
+	h.plan("missing")
 
 	assert.Zero(t, h.prop.count())
 }
@@ -302,7 +309,7 @@ func TestSchedule_IgnoresIncompleteChunks(t *testing.T) {
 		FileID: "f", FileName: "f.bin", ChunkIDs: []string{"c1"}, FileSize: 1, ChunkSize: 1, CreatedAt: t0,
 	})
 
-	h.rs.ScheduleRepairForChunk("c1")
+	h.plan("c1")
 
 	assert.Zero(t, h.prop.count(), "an allocated chunk has no replicas yet and must not be marked lost")
 }
@@ -312,7 +319,7 @@ func TestSchedule_NoLiveReplicasMarksChunkLost(t *testing.T) {
 	h.completeChunk("c1", "a")
 	h.killNode("a")
 
-	h.rs.ScheduleRepairForChunk("c1")
+	h.plan("c1")
 
 	assert.Len(t, h.prop.ofType(fsm.CmdMarkChunkLost), 1)
 	assert.Empty(t, h.prop.ofType(fsm.CmdCreateRepairJob))
@@ -819,7 +826,7 @@ func TestConcurrentPlanningAndDispatch(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		for range 20 {
-			h.rs.ScheduleRepairForChunk("c1")
+			h.plan("c1")
 		}
 	})
 	wg.Go(func() {
@@ -1067,7 +1074,7 @@ func TestRescan_IgnoresDeletingChunks(t *testing.T) {
 	h.deleteFileOf("c2")
 
 	h.rs.Tick()
-	h.rs.ScheduleRepairForChunk("c1")
+	h.plan("c1")
 
 	assert.Empty(t, h.prop.ofType(fsm.CmdCreateRepairJob), "a deleting chunk is not repaired")
 	assert.Empty(t, h.prop.ofType(fsm.CmdMarkChunkLost), "a deleting chunk is never lost")

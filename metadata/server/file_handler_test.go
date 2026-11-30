@@ -372,3 +372,23 @@ func TestCommitChunk_DeletedFileIsNotFound(t *testing.T) {
 	})
 	assert.Equal(t, codes.NotFound, status.Code(err))
 }
+
+func TestDeleteFile_IsIdempotent(t *testing.T) {
+	h := newSingleNodeHandler(t)
+	registerNode(t, h, "node-a", "10.0.0.1:4000")
+	ctx := context.Background()
+	id := createCompleteFile(t, h, "twice")
+
+	for i := range 2 {
+		resp, err := h.DeleteFile(ctx, &pb.DeleteFileRequest{FileId: id})
+		require.NoError(t, err, "delete #%d: a retried delete succeeds", i+1)
+		assert.True(t, resp.GetSuccess())
+	}
+	_, err := h.GetFile(ctx, &pb.GetFileRequest{FileId: id})
+	assert.Equal(t, codes.NotFound, status.Code(err))
+
+	// A purged record cannot be told apart from an ID that never existed.
+	resp, err := h.DeleteFile(ctx, &pb.DeleteFileRequest{FileId: "never-existed"})
+	require.NoError(t, err)
+	assert.True(t, resp.GetSuccess())
+}

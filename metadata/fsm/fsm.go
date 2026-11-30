@@ -1100,7 +1100,6 @@ func (mfsm *MetadataFSM) handleCmdCreateRepairJob(req CommandCreateRepairJob) er
 	mfsm.repairJobRegistry[req.JobID] = &RepairJob{
 		JobID:        req.JobID,
 		ChunkID:      req.ChunkID,
-		DeleteSource: req.DeleteSource,
 		SourceNodeID: req.SourceNode,
 		TargetNodeID: req.TargetNode,
 		Status:       RepairStatusPending,
@@ -1284,25 +1283,6 @@ func (mfsm *MetadataFSM) GetFileByName(filename string) (*FileRecord, error) {
 	}
 	c := file.Clone()
 	return &c, nil
-}
-
-// ListFiles returns clones of all files whose filename starts with the
-// given prefix. An empty prefix matches every file. Results are sorted by
-// filename for deterministic output.
-func (mfsm *MetadataFSM) ListFiles(prefix string) ([]*FileRecord, error) {
-	mfsm.fiMutex.RLock()
-	defer mfsm.fiMutex.RUnlock()
-	result := make([]*FileRecord, 0)
-	for _, file := range mfsm.fileIndex {
-		if strings.HasPrefix(file.Filename, prefix) {
-			c := file.Clone()
-			result = append(result, &c)
-		}
-	}
-	sort.Slice(result, func(i, j int) bool {
-		return result[i].Filename < result[j].Filename
-	})
-	return result, nil
 }
 
 // ListFilesPage returns one page of non-deleted files, sorted by name, whose
@@ -1525,14 +1505,6 @@ func (mfsm *MetadataFSM) GetLiveNodes() ([]NodeEntry, error) {
 		}
 	}
 	return nodes, nil
-}
-
-// GetNodeCount returns the total number of nodes in the registry
-// regardless of status.
-func (mfsm *MetadataFSM) GetNodeCount() int {
-	mfsm.nrMutex.RLock()
-	defer mfsm.nrMutex.RUnlock()
-	return len(mfsm.nodeRegistry)
 }
 
 // GetMetadataNodeByRaftAddr looks up the grpc address for a metadata node

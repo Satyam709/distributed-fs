@@ -279,7 +279,6 @@ func TestBuildRepairInstructions_IncludesSourceAndTargetAddresses(t *testing.T) 
 	job := fsm.RepairJob{
 		JobID:        "job-1",
 		ChunkID:      "chunk-1",
-		DeleteSource: true,
 		SourceNodeID: "node-src",
 		TargetNodeID: "node-dst",
 		Dispatches:   2,
@@ -293,7 +292,6 @@ func TestBuildRepairInstructions_IncludesSourceAndTargetAddresses(t *testing.T) 
 	assert.Equal(t, "10.0.0.1:4000", ins[0].GetSourceAddr())
 	assert.Equal(t, "node-dst", ins[0].GetTargetNodeId())
 	assert.Equal(t, "10.0.0.2:4000", ins[0].GetTargetAddr())
-	assert.True(t, ins[0].GetDeleteSource())
 	assert.Equal(t, uint64(2), ins[0].GetDispatchToken())
 }
 

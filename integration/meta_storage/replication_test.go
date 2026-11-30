@@ -45,7 +45,7 @@ func countAllRepairJobs(f *fsm.MetadataFSM) int {
 // TestNoSpuriousRepairJobs verifies that after uploading a chunk with full
 // replication (RF=3 on a 3-node cluster), no repair jobs are created.
 //
-// Bug being exposed: CommitChunk unconditionally calls ScheduleRepairForChunk,
+// Bug being exposed: CommitChunk unconditionally requests a chunk repair,
 // and the reconciler may also trigger spurious repair on fresh node registration.
 func TestNoSpuriousRepairJobs(t *testing.T) {
 	if len(tc.StorageNodes) < 3 {
@@ -224,7 +224,8 @@ func TestUnderReplicationTriggersRepair(t *testing.T) {
 	// The chunk should be adequately replicated (RF=3 → 3 replicas).
 	// Now trigger manual under-replication.
 	scheduler := tc.MetaApp.Scheduler
-	scheduler.ScheduleRepairForChunk(chunkID)
+	scheduler.RequestRepair(chunkID)
+	scheduler.Tick()
 
 	time.Sleep(2 * time.Second)
 
@@ -269,7 +270,7 @@ func TestUnderReplicationTriggersRepair(t *testing.T) {
 // TestRepairDoesNotLoop verifies that the repair system converges — it does
 // not keep creating new repair jobs indefinitely for adequately replicated chunks.
 //
-// Bug being exposed: unconditional ScheduleRepairForChunk + potential repair
+// Bug being exposed: unconditional repair requests + potential repair
 // cascade from mixed node-ID/address formats in replica lists.
 func TestRepairDoesNotLoop(t *testing.T) {
 	if len(tc.StorageNodes) < 3 {

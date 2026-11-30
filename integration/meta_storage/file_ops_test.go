@@ -139,18 +139,17 @@ func TestDeleteFile(t *testing.T) {
 	_ = getResp
 }
 
-// TestDeleteFileNotFound verifies deleting a non-existent file returns NotFound.
-func TestDeleteFileNotFound(t *testing.T) {
+// TestDeleteFileUnknownSucceeds verifies DeleteFile is idempotent: an ID it
+// cannot find (never created, or deleted and purged) is reported deleted.
+func TestDeleteFileUnknownSucceeds(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	_, err := tc.MetaC.DeleteFile(ctx, &pb_meta.DeleteFileRequest{
+	resp, err := tc.MetaC.DeleteFile(ctx, &pb_meta.DeleteFileRequest{
 		FileId: "no-such-file-ever",
 	})
-	require.Error(t, err)
-	st, ok := status.FromError(err)
-	require.True(t, ok)
-	assert.Equal(t, codes.NotFound, st.Code())
+	require.NoError(t, err)
+	assert.True(t, resp.Success)
 }
 
 // TestGetFileNotFound verifies that GetFile for a non-existent ID returns NotFound.

@@ -45,6 +45,11 @@ type MetadataServiceClient interface {
 	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
 	// buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
 	StatFile(ctx context.Context, in *StatFileRequest, opts ...grpc.CallOption) (*GetFileResponse, error)
+	// DeleteFile deletes a file by ID. It is idempotent, so it is safe to
+	// retry: deleting a file that is already deleted succeeds. A deleted
+	// file's record is purged once its replicas are gone, after which its ID
+	// cannot be told apart from one that never existed, so deleting an unknown
+	// ID succeeds too.
 	DeleteFile(ctx context.Context, in *DeleteFileRequest, opts ...grpc.CallOption) (*DeleteFileResponse, error)
 	ListFiles(ctx context.Context, in *ListFilesRequest, opts ...grpc.CallOption) (*ListFilesResponse, error)
 	CommitFile(ctx context.Context, in *CommitFileRequest, opts ...grpc.CallOption) (*CommitFileResponse, error)
@@ -206,6 +211,11 @@ type MetadataServiceServer interface {
 	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
 	// buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
 	StatFile(context.Context, *StatFileRequest) (*GetFileResponse, error)
+	// DeleteFile deletes a file by ID. It is idempotent, so it is safe to
+	// retry: deleting a file that is already deleted succeeds. A deleted
+	// file's record is purged once its replicas are gone, after which its ID
+	// cannot be told apart from one that never existed, so deleting an unknown
+	// ID succeeds too.
 	DeleteFile(context.Context, *DeleteFileRequest) (*DeleteFileResponse, error)
 	ListFiles(context.Context, *ListFilesRequest) (*ListFilesResponse, error)
 	CommitFile(context.Context, *CommitFileRequest) (*CommitFileResponse, error)

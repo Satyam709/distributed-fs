@@ -233,7 +233,6 @@ func buildRepairInstructions(m nodeLookup, jobs []fsm.RepairJob, logger interfac
 			SourceAddr:    addrOf(job.JobID, "source", job.SourceNodeID),
 			TargetNodeId:  job.TargetNodeID,
 			TargetAddr:    addrOf(job.JobID, "target", job.TargetNodeID),
-			DeleteSource:  job.DeleteSource,
 			DispatchToken: job.Dispatches,
 		})
 	}

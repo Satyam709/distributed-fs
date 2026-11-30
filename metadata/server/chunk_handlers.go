@@ -82,7 +82,7 @@ func (h *MetadataServiceHandler) ReportCorruption(ctx context.Context, req *pb.R
 	}
 
 	if err := fsm.Propose(h.deps.Raft, cmd); err != nil {
-		return nil, status.Errorf(codes.Internal, "error proposing eviction command: %v", err)
+		return nil, proposeError("evict corrupt replica", err)
 	}
 
 	// If the chunk is now under-replicated, queue it for repair (non-blocking).

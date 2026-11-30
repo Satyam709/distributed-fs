@@ -86,8 +86,9 @@ type RepairScheduler struct {
 	cfg            SchedulerConfig
 	logger         *logging.CLogger
 
-	// planMu serialises planning (ticks and ScheduleRepairForChunk) so two
-	// callers cannot both see the same deficit and over-schedule a chunk.
+	// planMu serialises planning (ticks, request handling, TriggerRepair)
+	// so two callers cannot both see the same deficit and over-schedule a
+	// chunk.
 	// Dispatch and result handling need no lock: they rely on the FSM's
 	// conditional job updates instead.
 	planMu     sync.Mutex
@@ -210,17 +211,6 @@ func (rs *RepairScheduler) TriggerRepair(nodeID string) {
 	rs.repairNode(context.Background(), nodeID)
 }
 
-// ScheduleRepairForChunk creates repair jobs for chunkID if it is complete
-// and under-replicated, counting its active jobs toward the replication
-// factor. A complete chunk with no source replica and no active job is
-// marked lost. It waits for any running tick; latency-sensitive callers
-// such as RPC handlers should use RequestRepair instead.
-func (rs *RepairScheduler) ScheduleRepairForChunk(chunkID string) {
-	rs.planMu.Lock()
-	defer rs.planMu.Unlock()
-	rs.planChunk(chunkID, rs.fsm.ActiveRepairJobs(chunkID))
-}
-
 // RequestNodeRepair queues nodeID on the repair request queue and returns
 // at once; the tick loop then handles it as TriggerRepair would.
 func (rs *RepairScheduler) RequestNodeRepair(nodeID string) {
@@ -228,7 +218,10 @@ func (rs *RepairScheduler) RequestNodeRepair(nodeID string) {
 }
 
 // RequestRepair queues chunkID on the repair request queue and returns at
-// once; the tick loop then plans it as ScheduleRepairForChunk would.
+// once; the tick loop then plans it: jobs are created to cover its deficit
+// if it is complete and under-replicated, counting its active jobs toward
+// the replication factor, and a complete chunk with no source replica and
+// no active job is marked lost.
 func (rs *RepairScheduler) RequestRepair(chunkID string) {
 	rs.request(rs.reqChunks, chunkID)
 }

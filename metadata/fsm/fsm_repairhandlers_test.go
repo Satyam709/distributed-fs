@@ -24,12 +24,11 @@ func TestHandleCmdCreateRepairJob(t *testing.T) {
 			name:  "create new job",
 			setup: func(m *MetadataFSM) {},
 			req: CommandCreateRepairJob{
-				JobID:        "job-1",
-				CreatedAt:    now,
-				ChunkID:      "chunk-1",
-				SourceNode:   "node-a",
-				TargetNode:   "node-b",
-				DeleteSource: false,
+				JobID:      "job-1",
+				CreatedAt:  now,
+				ChunkID:    "chunk-1",
+				SourceNode: "node-a",
+				TargetNode: "node-b",
 			},
 			wantErr: false,
 			assertPost: func(t *testing.T, m *MetadataFSM) {
@@ -38,7 +37,6 @@ func TestHandleCmdCreateRepairJob(t *testing.T) {
 				assert.Equal(t, "chunk-1", j.ChunkID)
 				assert.Equal(t, "node-a", j.SourceNodeID)
 				assert.Equal(t, "node-b", j.TargetNodeID)
-				assert.False(t, j.DeleteSource)
 				assert.Equal(t, RepairStatusPending, j.Status)
 				assert.Equal(t, uint64(0), j.Attempts)
 				assert.Equal(t, now, j.CreatedAt)

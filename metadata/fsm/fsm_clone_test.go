@@ -60,8 +60,8 @@ func TestGetFileAndNode_ReturnClones(t *testing.T) {
 	assert.Equal(t, "chunk-1", fresh.ChunkIDs[0])
 	assert.Equal(t, FileStatusCreating, fresh.Status)
 
-	files, err := m.ListFiles("")
-	require.NoError(t, err)
+	files, _ := m.ListFilesPage("", "", 0, FileStatusCreating)
+	require.Len(t, files, 1)
 	files[0].ChunkIDs[0] = "y"
 	byName, err := m.GetFileByName("f.bin")
 	require.NoError(t, err)

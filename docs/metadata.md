@@ -232,7 +232,7 @@ Deletes go back on a later heartbeat response's `delete_chunk_ids`, each checked
 |---|---|---|
 | `CreateFile` | Client | Create file with chunk list, return placements per chunk |
 | `GetFile` | Client | Return file metadata + chunk list with live node addresses |
-| `DeleteFile` | Client | Delete file, enqueue eviction for all chunk replicas |
+| `DeleteFile` | Client | Delete file, enqueue eviction for all chunk replicas. Idempotent: an already-deleted or unknown ID succeeds |
 | `ListFiles` | Client | List files with optional prefix filter |
 | `CommitFile` | Client | Mark file as complete |
 | `CommitChunk` | Storage node | Update chunk with confirmed replica nodes |

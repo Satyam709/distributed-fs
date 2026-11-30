@@ -12,6 +12,11 @@ service MetadataService {
   // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
   // buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
   rpc StatFile(StatFileRequest) returns (GetFileResponse);
+  // DeleteFile deletes a file by ID. It is idempotent, so it is safe to
+  // retry: deleting a file that is already deleted succeeds. A deleted
+  // file's record is purged once its replicas are gone, after which its ID
+  // cannot be told apart from one that never existed, so deleting an unknown
+  // ID succeeds too.
   rpc DeleteFile(DeleteFileRequest) returns (DeleteFileResponse);
   rpc ListFiles(ListFilesRequest) returns (ListFilesResponse);
   rpc CommitFile(CommitFileRequest) returns (CommitFileResponse);
@@ -185,7 +190,8 @@ message RepairInstruction {
   string source_addr = 4;
   string target_node_id = 5; // destination node that should receive the replica
   string target_addr = 6;
-  bool delete_source = 7; // true when instruction is to delete local source replica
+  // Never set: a repair only ever copies. Kept for wire compatibility.
+  bool delete_source = 7 [deprecated = true];
   // Identifies this dispatch of the job. The node echoes it, with
   // target_node_id, in its ReportRepairResultRequest so that a late report
   // from an earlier attempt is not credited to a later one.

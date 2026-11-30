@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -191,17 +192,18 @@ func fileInfo(f *fsm.FileRecord) *pb.FileInfo {
 	}
 }
 
+// DeleteFile deletes a file. It is idempotent, so a client may retry it:
+// a file that is already deleted, or whose record was purged after its
+// deletion, is reported deleted. A purged ID cannot be told apart from one
+// that never existed, so an unknown ID is reported deleted too.
 func (h *MetadataServiceHandler) DeleteFile(ctx context.Context, req *pb.DeleteFileRequest) (*pb.DeleteFileResponse, error) {
 	if !h.isLeader() {
 		return nil, h.leaderRedirect(ctx)
 	}
-	// verofy file exosts before proposing - fall fast with clear error
-	_, err := h.deps.FSM.GetFile(req.FileId)
-	if err != nil {
-		return nil, status.Errorf(codes.NotFound, "file not found: %s", req.FileId)
+	if file, err := h.deps.FSM.GetFile(req.FileId); err != nil || file.Status == fsm.FileStatusDeleted {
+		return &pb.DeleteFileResponse{Success: true}, nil
 	}
 
-	// propose cmdDeleteFile through raft
 	cmd, err := newCommand(fsm.CmdDeleteFile, fsm.CommandDeleteFile{
 		FileID:    req.FileId,
 		UpdatedAt: time.Now(),
@@ -209,8 +211,8 @@ func (h *MetadataServiceHandler) DeleteFile(ctx context.Context, req *pb.DeleteF
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "error creating delete command: %v", err)
 	}
-
-	if err := fsm.Propose(h.deps.Raft, cmd); err != nil {
+	// ErrFileNotFound: a concurrent delete got there first.
+	if err := fsm.Propose(h.deps.Raft, cmd); err != nil && !errors.Is(err, fsm.ErrFileNotFound) {
 		return nil, proposeError("delete file", err)
 	}
 	return &pb.DeleteFileResponse{Success: true}, nil

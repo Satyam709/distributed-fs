@@ -1,9 +1,11 @@
 package server
 
 import (
+	"context"
 	"testing"
 	"time"
 
+	pb "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	"github.com/satyam709/distributed-fs/internal/logging"
 	"github.com/satyam709/distributed-fs/metadata/fsm"
 	"github.com/satyam709/distributed-fs/metadata/reconcile"
@@ -11,6 +13,8 @@ import (
 	"github.com/satyam709/distributed-fs/metadata/watcher"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestGetChunkLocations_ReturnsLiveNodes(t *testing.T) {
@@ -83,4 +87,12 @@ func TestNewMetadataServiceHandler_WithReconciler(t *testing.T) {
 	// This will panic if the constructor signature is wrong.
 	h := NewMetadataServiceHandler(deps)
 	require.NotNil(t, h)
+}
+
+func TestReportCorruption_UnknownChunkIsNotFound(t *testing.T) {
+	h := newReconcilingHandler(t)
+
+	_, err := h.ReportCorruption(context.Background(), &pb.ReportCorruptionRequest{ChunkId: "ghost", ReporterId: "node-a"})
+
+	assert.Equal(t, codes.NotFound, status.Code(err))
 }
