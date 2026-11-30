@@ -207,8 +207,9 @@ func (ds *DiskStore) validateChunkId(chunkId string) error {
 
 // Delete removes a chunk from the disk store.
 // It removes the on-disk file, deletes the checksum index entry, and
-// decrements usedSpace. Returns ChunkNotFound if the chunk does not exist
-// and ErrCommitInProgress while chunkId is being committed or quarantined,
+// decrements usedSpace. Returns ChunkNotFound if the chunk does not exist;
+// an indexed chunk whose file has vanished is forgotten first, so it is not
+// listed again. Returns ErrCommitInProgress while chunkId is being committed or quarantined,
 // so an in-flight commit cannot land after its bytes were already freed.
 func (ds *DiskStore) Delete(chunkId string) error {
 	ds.logger.Debug("Delete", slog.String("chunkId", chunkId))
@@ -234,10 +235,10 @@ func (ds *DiskStore) Delete(chunkId string) error {
 	}
 
 	info, err := os.Stat(chunkPath)
+	if os.IsNotExist(err) {
+		return ds.forgetMissingLocked(chunkId)
+	}
 	if err != nil {
-		if os.IsNotExist(err) {
-			return ChunkNotFound
-		}
 		return err
 	}
 	fileSize := uint64(info.Size())
@@ -247,9 +248,9 @@ func (ds *DiskStore) Delete(chunkId string) error {
 		return fmt.Errorf("%w: %v", FailedToDeleteChunk, err)
 	}
 
-	// Remove from checksum index; best-effort — if this fails we log
-	// but don't return an error since the file is already gone.
-	if err := ds.checksumStore.Delete(chunkId); err != nil && err != ErrKeyNotFound {
+	// The file is gone, so the chunk is deleted even if its index entry
+	// survives; Recover drops such a dangling entry on restart.
+	if err := ds.dropIndexEntry(chunkId); err != nil {
 		ds.logger.Error("Delete: checksum index removal failed (non-fatal)", err,
 			slog.String("chunkId", chunkId))
 	}
@@ -263,6 +264,34 @@ func (ds *DiskStore) Delete(chunkId string) error {
 		slog.Uint64("usedSpaceBytes", ds.usedSpace),
 	)
 	return nil
+}
+
+// forgetMissingLocked drops the index entry of a chunk whose file has
+// vanished, so List and full block reports stop listing it, and returns
+// ChunkNotFound. The caller must hold mu.
+func (ds *DiskStore) forgetMissingLocked(chunkId string) error {
+	meta, metaErr := ds.lookupMeta(chunkId)
+	if err := ds.dropIndexEntry(chunkId); err != nil {
+		return fmt.Errorf("delete %s: file missing, drop index entry: %w", chunkId, err)
+	}
+	if metaErr == nil {
+		ds.freeLocked(uint64(meta.Size))
+	}
+	ds.notifyLocked(chunkId, chunkRemoved)
+	ds.logger.Warn("Delete: chunk file was missing, index entry dropped", slog.String("chunkId", chunkId))
+	return ChunkNotFound
+}
+
+// dropIndexEntry deletes chunkId's index entry, retrying once. A missing
+// entry is not an error.
+func (ds *DiskStore) dropIndexEntry(chunkId string) error {
+	var err error
+	for range 2 {
+		if err = ds.checksumStore.Delete(chunkId); err == nil || errors.Is(err, ErrKeyNotFound) {
+			return nil
+		}
+	}
+	return err
 }
 
 // List returns all keys in the disk store

@@ -40,8 +40,9 @@ func (ds *DiskStore) Quarantine(chunkId string) error {
 	// index update fails; Recover drops a dangling entry on restart.
 	defer ds.release(chunkId, uint64(size), chunkRemoved)
 
-	if err := ds.checksumStore.Delete(chunkId); err != nil && !errors.Is(err, ErrKeyNotFound) {
-		return fmt.Errorf("quarantine %s: drop index entry: %w", chunkId, err)
+	if err := ds.dropIndexEntry(chunkId); err != nil {
+		return fmt.Errorf("quarantine %s: file moved aside but its index entry remains "+
+			"(a later Delete or Recover drops it): %w", chunkId, err)
 	}
 	ds.logger.Warn("Quarantine: chunk taken out of service",
 		slog.String("chunkId", chunkId),

@@ -264,12 +264,15 @@ Wires all components. Startup sequence:
 8. Start repair workers
 9. Start gRPC server
 
-Shutdown sequence:
+Shutdown sequence (does not deregister — a restart is not a drain; metadata
+notices the absence through its suspect/dead timeouts):
 
 1. Stop `HeartbeatSender`
-2. `DeregisterNode` with metadata
-3. `GracefulStop` on gRPC server — drains active RPCs
+2. `GracefulStop` on gRPC server — drains active RPCs for up to
+   `STORAGE_SHUTDOWN_TIMEOUT`, then cancels the rest
+3. Stop the repair workers
 4. `CloseAll` on `PeerDialer`
+5. Close the metadata client
 
 ---
 
@@ -330,7 +333,7 @@ Client
 
 Storage Node (as gRPC client)
   ├── MetadataService.RegisterNode     on startup
-  ├── MetadataService.DeregisterNode   on shutdown
+  ├── MetadataService.DeregisterNode   on an explicit drain (admin action)
   ├── MetadataService.Heartbeat        every 3s
   ├── MetadataService.CommitChunk      after replication complete
   ├── MetadataService.ReportCorruption when verify fails
@@ -395,12 +398,15 @@ If stream dies mid-transfer — receiving node's `ChunkWriter.Abort()` deletes t
     - Metadata expected chunk on node but node doesn't have it → remove record, trigger repair
 5. Node becomes eligible for new chunk placement immediately
 
-### Node Leaves (graceful)
+### Node Leaves (drain)
 
-1. Calls `DeregisterNode`
+Draining is an explicit admin action taken while the node is still running;
+a plain shutdown or rolling restart does not drain.
+
+1. `DeregisterNode` is called for the node
 2. Metadata marks node draining — no new placements
-3. Metadata triggers repair for all chunks on this node
-4. Node drains active RPCs via `GracefulStop`
+3. Metadata triggers repair for all chunks on this node, using it as a source
+4. Once its chunks are re-replicated the node can be stopped
 
 ### Node Crashes
 

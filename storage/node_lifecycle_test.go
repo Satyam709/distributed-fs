@@ -3,11 +3,13 @@ package storage
 import (
 	"context"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	pb_meta "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	pb_storage "github.com/satyam709/distributed-fs/gen/proto/storage/v1"
-	"github.com/satyam709/distributed-fs/storage/service"
+	"github.com/satyam709/distributed-fs/storage/metaclient"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -70,14 +72,35 @@ func TestStorageNode_StopCancelsRPCsAfterShutdownTimeout(t *testing.T) {
 		"the open stream was given ShutdownTimeout to finish")
 }
 
-func TestStorageNode_HeartbeatReportsStoreChanges(t *testing.T) {
+func TestStorageNode_JournalIsStoreListener(t *testing.T) {
 	node := makeNode(t, "127.0.0.1:0")
-	added, _ := node.journal.Drain()
+	added, _, _ := node.journal.Drain()
 	assert.Empty(t, added)
 
 	require.NoError(t, node.store.Write("abcdefgh1234", []byte("data")))
-	added, _ = node.journal.Drain()
+	added, _, _ = node.journal.Drain()
 	assert.Equal(t, []string{"abcdefgh1234"}, added, "the store's listener is the node's journal")
+}
 
-	var _ service.ChunkDeleter = node.store
+// deregisterCounter is a metadata client that counts DeregisterNode calls.
+type deregisterCounter struct {
+	metaclient.MockMetaForNode
+	calls atomic.Int32
+}
+
+func (d *deregisterCounter) DeregisterNode(ctx context.Context, in *pb_meta.DeregisterNodeRequest, opts ...grpc.CallOption) (*pb_meta.DeregisterNodeResponse, error) {
+	d.calls.Add(1)
+	return &pb_meta.DeregisterNodeResponse{}, nil
+}
+
+// A restart must not look like a drain to metadata.
+func TestStorageNode_StopDoesNotDeregister(t *testing.T) {
+	node := makeNode(t, "127.0.0.1:0")
+	meta := &deregisterCounter{}
+	node.metaClient = meta
+	require.NoError(t, node.Start())
+
+	node.Stop()
+
+	assert.Zero(t, meta.calls.Load())
 }

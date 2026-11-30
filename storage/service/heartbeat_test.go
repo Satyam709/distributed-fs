@@ -137,12 +137,14 @@ func (m *mockNodeRegisterer) calls() int {
 type mockDeleter struct {
 	journal *Journal
 	errs    map[string]error
+	delay   time.Duration // per delete, like a slow disk
 
 	mu      sync.Mutex
 	deleted []string
 }
 
 func (m *mockDeleter) Delete(id string) error {
+	time.Sleep(m.delay)
 	m.mu.Lock()
 	m.deleted = append(m.deleted, id)
 	m.mu.Unlock()
@@ -488,4 +490,80 @@ func TestHeartbeat_RequestFullReport(t *testing.T) {
 	assert.False(t, sent[1].FullReport)
 	assert.True(t, sent[2].FullReport, "requested by the previous response")
 	assert.False(t, sent[3].FullReport, "a request is answered once")
+}
+
+func TestHeartbeat_DeletesStopAtBeatBudget(t *testing.T) {
+	h := newHarness()
+	h.interval.Interval = 60 * time.Millisecond
+	h.deleter.delay = 20 * time.Millisecond
+	ids := make([]string, 10)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("c%02d", i)
+	}
+	// Like metadata, re-send every deletion not yet carried out.
+	h.client.heartbeatFunc = func(int, *pb_meta.HeartbeatRequest) (*pb_meta.HeartbeatResponse, error) {
+		done := make(map[string]bool)
+		for _, id := range h.deleter.calls() {
+			done[id] = true
+		}
+		var left []string
+		for _, id := range ids {
+			if !done[id] {
+				left = append(left, id)
+			}
+		}
+		return &pb_meta.HeartbeatResponse{DeleteChunkIds: left}, nil
+	}
+	hs := h.sender()
+
+	start := time.Now()
+	beats(hs, 1)
+	assert.Less(t, time.Since(start), h.interval.Interval+2*h.deleter.delay+100*time.Millisecond,
+		"a beat's deletes stop once its Interval budget is spent")
+	first := len(h.deleter.calls())
+	assert.Positive(t, first)
+	assert.Less(t, first, len(ids), "the remaining deletes are left for later beats")
+
+	beats(hs, len(ids))
+	assert.ElementsMatch(t, ids, h.deleter.calls(), "later beats carry out the rest, each once")
+}
+
+func TestHeartbeat_DroppedJobReportsShareBeatBudget(t *testing.T) {
+	h := newHarness()
+	h.interval.Interval = 50 * time.Millisecond
+	h.rep.shouldFail, h.rep.failCounter = true, 10
+	var instructions []*pb_meta.RepairInstruction
+	for i := range 10 {
+		instructions = append(instructions, &pb_meta.RepairInstruction{JobId: fmt.Sprintf("job%d", i)})
+	}
+	h.client.heartbeatFunc = func(int, *pb_meta.HeartbeatRequest) (*pb_meta.HeartbeatResponse, error) {
+		return &pb_meta.HeartbeatResponse{RepairJobs: instructions}, nil
+	}
+	// A metadata that never answers.
+	h.client.reportFunc = func(ctx context.Context, _ *pb_meta.ReportRepairResultRequest) (*pb_meta.ReportRepairResultResponse, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+
+	start := time.Now()
+	beats(h.sender(), 1)
+
+	assert.Less(t, time.Since(start), h.interval.Interval+150*time.Millisecond,
+		"all reports together stay within the beat's budget")
+	assert.Len(t, h.client.reported(), 1, "once the budget is spent no further report is attempted")
+}
+
+func TestHeartbeat_JournalOverflowForcesFullReport(t *testing.T) {
+	h := newHarness()
+	h.journal.limit = 1
+	hs := h.sender()
+	beats(hs, 1) // the first beat's full report
+	h.journal.ChunkAdded("c1")
+	h.journal.ChunkAdded("c2") // overflows: both are discarded
+	beats(hs, 1)
+
+	sent := h.client.sent()
+	require.Len(t, sent, 2)
+	assert.Empty(t, sent[1].AddedChunkIds)
+	assert.True(t, sent[1].FullReport, "the full report stands in for the discarded changes")
 }

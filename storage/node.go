@@ -19,11 +19,19 @@ import (
 	"google.golang.org/grpc/keepalive"
 )
 
-var _ service.NodeInfo = (*StorageNode)(nil)
+var (
+	_ service.NodeInfo     = (*StorageNode)(nil)
+	_ service.ChunkDeleter = (store.Store)(nil)
+)
 
-// maxRecvMsgSize caps an inbound gRPC message. Chunk data is streamed in
-// frames well below it.
-const maxRecvMsgSize = 8 << 20
+const (
+	// maxRecvMsgSize caps an inbound gRPC message. Chunk data is streamed
+	// in frames well below it.
+	maxRecvMsgSize = 8 << 20
+	// heartbeatStopWait bounds the wait for the beat loop to exit on Stop.
+	// Stopping cancels its RPCs and its delete loop, so it exits promptly.
+	heartbeatStopWait = 5 * time.Second
+)
 
 // StorageNode is the top-level runtime for a storage service instance.
 // It owns the gRPC server lifecycle and wires the StorageService,
@@ -241,9 +249,17 @@ func serverOptions(cfg StorageNodeConfig) []grpc.ServerOption {
 }
 
 // Stop shuts the node down: it stops the heartbeat so no new instructions
-// arrive, drains in-flight RPCs for up to ShutdownTimeout, deregisters from
-// metadata, then stops the repair workers, peer connections and metadata
-// client. Stop before Start is a no-op; repeated calls are safe.
+// arrive, drains in-flight RPCs for up to ShutdownTimeout, then stops the
+// repair workers, peer connections and metadata client. Stop before Start is
+// a no-op; repeated calls are safe.
+//
+// Stop does not deregister: metadata treats DeregisterNode as a drain that
+// re-replicates everything from this node, which a restart must not
+// trigger. Metadata notices the absence through its dead timeout; a drain
+// is an explicit admin action taken while the node is still serving.
+//
+// Worst case Stop takes heartbeatStopWait + ShutdownTimeout plus the time
+// in-flight repair copies take to observe cancellation.
 func (s *StorageNode) Stop() {
 	if s.grpcServer == nil {
 		return
@@ -255,22 +271,12 @@ func (s *StorageNode) shutdown() {
 	s.logger.Info("StorageNode: initiating graceful shutdown")
 
 	if s.heartbeatSender != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), s.config.ShutdownTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), heartbeatStopWait)
 		s.heartbeatSender.StopAndWait(ctx)
 		cancel()
 	}
 
 	s.stopServer()
-
-	if s.registerer != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), s.config.RPCTimeout)
-		if err := s.registerer.DeregisterFromMetadata(ctx); err != nil {
-			s.logger.Warn("StorageNode: failed to deregister from metadata",
-				slog.String("err", err.Error()))
-		}
-		cancel()
-	}
-
 	s.replicationManager.Stop()
 	s.peerDialer.CloseAll()
 	if err := s.metaClient.Close(); err != nil {

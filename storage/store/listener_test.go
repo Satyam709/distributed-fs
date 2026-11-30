@@ -85,6 +85,31 @@ func TestListener_FailuresReportNothing(t *testing.T) {
 	assert.Empty(t, l.take())
 }
 
+// An indexed chunk whose file vanished must stop being listed, or full block
+// reports would keep re-adding it after every delete instruction.
+func TestDelete_MissingFileDropsIndexEntry(t *testing.T) {
+	ds, l := storeWithListener(t)
+	data := []byte("soon lost")
+	require.NoError(t, commitData(t, ds, minChunkId, data))
+	l.take()
+	path, err := ds.PathForChunk(minChunkId)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(path))
+
+	assert.ErrorIs(t, ds.Delete(minChunkId), ChunkNotFound)
+
+	assert.False(t, ds.Exists(minChunkId))
+	ids, err := ds.List()
+	require.NoError(t, err)
+	assert.NotContains(t, ids, minChunkId)
+	size, err := ds.Size()
+	require.NoError(t, err)
+	assert.Zero(t, size, "the lost file's bytes are no longer counted")
+	assert.Equal(t, []string{"-" + minChunkId}, l.take())
+	assert.ErrorIs(t, ds.Delete(minChunkId), ChunkNotFound, "a second delete finds nothing")
+	assert.Empty(t, l.take())
+}
+
 func TestListener_RecoverReportsNothing(t *testing.T) {
 	ds, l := storeWithListener(t)
 	path, err := ds.PathForChunk(minChunkId)

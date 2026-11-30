@@ -22,7 +22,8 @@ const (
 	// maxDroppedJobReports caps how many dropped repair jobs one beat
 	// reports back; metadata's job timeout reclaims the rest.
 	maxDroppedJobReports = 32
-	// droppedJobReportTimeout bounds each dropped-job report.
+	// droppedJobReportTimeout bounds each dropped-job report; the beat's
+	// work budget may cut it shorter.
 	droppedJobReportTimeout = 5 * time.Second
 )
 
@@ -144,8 +145,17 @@ func (hs *HeartbeatSender) beat(ctx context.Context) {
 	if res.GetRequestFullReport() {
 		hs.fullDue = true
 	}
-	hs.executeDeletes(res.GetDeleteChunkIds())
-	hs.intakeRepairJobs(ctx, res.GetRepairJobs())
+
+	// The work a response asks for is bounded by one Interval, so the next
+	// heartbeat is never late enough for metadata to suspect this node.
+	// Whatever does not fit is left: metadata re-sends the deletions of
+	// deleted files on every beat and the next full report brings back the
+	// others; dropped jobs fall to metadata's job timeout.
+	workCtx, cancelWork := context.WithTimeout(ctx, hs.cfg.Interval)
+	defer cancelWork()
+	dropped := hs.enqueueRepairJobs(res.GetRepairJobs())
+	hs.executeDeletes(workCtx, res.GetDeleteChunkIds())
+	hs.reportDropped(workCtx, dropped)
 }
 
 // buildRequest drains the journal into an incremental report and, when one
@@ -158,8 +168,14 @@ func (hs *HeartbeatSender) beat(ctx context.Context) {
 // is re-added by the next beat, and one it listed after its removal is
 // removed by the next beat. The report time is taken before the list, so a
 // chunk committed on metadata after it is never judged missing.
+//
+// If the journal overflowed and discarded changes, the full report taken
+// after this drain stands in for them.
 func (hs *HeartbeatSender) buildRequest(now time.Time) *pb_meta.HeartbeatRequest {
-	added, removed := hs.journal.Drain()
+	added, removed, needFull := hs.journal.Drain()
+	if needFull {
+		hs.fullDue = true
+	}
 	req := &pb_meta.HeartbeatRequest{
 		NodeId:          hs.nodeInfo.GetNodeID(),
 		FreeSpace:       int64(hs.nodeInfo.GetFreeSpace()),
@@ -201,15 +217,24 @@ func (hs *HeartbeatSender) handleSendError(ctx context.Context, err error) {
 	hs.fullDue = true
 }
 
-// executeDeletes deletes the chunks metadata asked to remove. Each removal
-// is reported on a following beat: a successful delete reaches the journal
-// through the store's change listener, in order with any concurrent
-// re-commit of the same chunk. A chunk that is already gone is recorded
-// here. A chunk being committed is left for a later instruction.
-func (hs *HeartbeatSender) executeDeletes(ids []string) {
-	for _, id := range ids {
+// executeDeletes deletes the chunks metadata asked to remove until ctx ends.
+// Each removal is reported on a following beat: a successful delete reaches
+// the journal through the store's change listener, in order with any
+// concurrent re-commit of the same chunk. A chunk that is already gone is
+// recorded here. A chunk being committed is left for a later instruction.
+//
+// It must run on the beat goroutine: ChunkAbsent relies on no Drain running
+// between the Delete and the record.
+func (hs *HeartbeatSender) executeDeletes(ctx context.Context, ids []string) {
+	for i, id := range ids {
+		if ctx.Err() != nil {
+			hs.logger.Debug("heartbeat: delete budget spent, leaving the remainder",
+				slog.Int("left", len(ids)-i))
+			return
+		}
 		switch err := hs.deleter.Delete(id); {
 		case err == nil:
+			// Reported through the store's change listener.
 		case errors.Is(err, dfserrors.ErrChunkNotFound):
 			hs.journal.ChunkAbsent(id)
 		case errors.Is(err, dfserrors.ErrCommitInProgress):
@@ -220,10 +245,9 @@ func (hs *HeartbeatSender) executeDeletes(ids []string) {
 	}
 }
 
-// intakeRepairJobs queues the repair jobs, reporting those the full queue
-// dropped so metadata can reschedule them without waiting for the job
-// timeout.
-func (hs *HeartbeatSender) intakeRepairJobs(ctx context.Context, jobs []*pb_meta.RepairInstruction) {
+// enqueueRepairJobs queues the repair jobs and returns those the full queue
+// dropped.
+func (hs *HeartbeatSender) enqueueRepairJobs(jobs []*pb_meta.RepairInstruction) []*pb_meta.RepairInstruction {
 	var dropped []*pb_meta.RepairInstruction
 	for _, job := range jobs {
 		enqueued := hs.replicator.EnqueueRepair(replication.RepairJob{
@@ -240,12 +264,13 @@ func (hs *HeartbeatSender) intakeRepairJobs(ctx context.Context, jobs []*pb_meta
 		hs.logger.Warn("heartbeat: repair queue full, jobs dropped",
 			slog.Int("dropped", len(dropped)), slog.Int("received", len(jobs)))
 	}
-	hs.reportDropped(ctx, dropped)
+	return dropped
 }
 
-// reportDropped tells metadata about dropped jobs one at a time, each under
-// its own timeout, and at most maxDroppedJobReports per beat so a slow
-// metadata cannot stall the beat loop for long.
+// reportDropped tells metadata about dropped jobs so it can reschedule them
+// without waiting for the job timeout. Reports go one at a time, at most
+// maxDroppedJobReports of them, each under droppedJobReportTimeout and all
+// within ctx, the beat's work budget.
 func (hs *HeartbeatSender) reportDropped(ctx context.Context, dropped []*pb_meta.RepairInstruction) {
 	for i, job := range dropped {
 		if i == maxDroppedJobReports {

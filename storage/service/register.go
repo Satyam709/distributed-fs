@@ -59,9 +59,11 @@ func (s *StorageNodeRegisterer) RegisterWithMetadata(ctx context.Context) error 
 	return nil
 }
 
-// deregisterFromMetadata marks this node as leaving the cluster.
-// Called during graceful shutdown. Marks the node as draining so no new
-// chunks are placed on it, and triggers repair for its existing chunks.
+// DeregisterFromMetadata asks metadata to drain this node: no new chunks
+// are placed on it and its chunks are re-replicated, using it as a source.
+// It is an explicit admin action taken while the node is still serving;
+// StorageNode.Stop does not call it, so a restart is not mistaken for a
+// drain.
 func (s *StorageNodeRegisterer) DeregisterFromMetadata(ctx context.Context) error {
 	s.logger.Info("StorageNode: deregistering from metadata",
 		slog.String("nodeID", s.nodeinfo.GetNodeID()))

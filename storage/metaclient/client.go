@@ -61,7 +61,7 @@ func (m *StorageMetadataClient) RegisterNode(ctx context.Context, in *pb_meta.Re
 	return m.metaClient.RegisterNode(ctx, in, opts...)
 }
 
-// DeregisterNode marks a storage node as draining for graceful shutdown.
+// DeregisterNode marks a storage node as draining (an explicit admin drain).
 func (m *StorageMetadataClient) DeregisterNode(ctx context.Context, in *pb_meta.DeregisterNodeRequest, opts ...grpc.CallOption) (*pb_meta.DeregisterNodeResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, m.timeout)
 	defer cancel()
