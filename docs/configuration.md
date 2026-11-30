@@ -56,6 +56,27 @@ Environment variables take precedence over JSON file values. Defaults are applie
 | `METADATA_PEER_ADDRS` | Lists other metadata nodes to form Raft cluster |
 | `METADATA_BOOTSTRAP` | `true` for the first node in a new cluster |
 | `METADATA_RAFT_ADVERTISE` | Advertised Raft address (required for Docker/multi-host) |
+| `METADATA_GRPC_ADVERTISE` | Advertised gRPC address that followers hand out when redirecting clients and storage nodes to the leader (required for Docker/multi-host) |
+
+### Failure Detection, Repair and Garbage Collection
+
+Liveness is tracked by the leader alone, from heartbeats. A newly elected leader gives every node a fresh grace period, so a leader failover never makes healthy storage nodes look silent.
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `METADATA_SUSPECT_TIMEOUT` | `10s` | Silence before a node is marked suspect. A suspect node still serves reads and counts toward the replication factor |
+| `METADATA_DEAD_TIMEOUT` | `30s` | Silence before a node is marked dead: its replicas are evicted and re-replicated. A draining node that goes silent becomes dead after this too. A dead node that heartbeats again is revived and its full block report restores its replicas |
+| `METADATA_WATCHER_INTERVAL` | `5s` | How often the leader checks for silent nodes. Must satisfy watcher interval < suspect timeout < dead timeout |
+| `METADATA_REPAIR_TICK_INTERVAL` | `5s` | Repair scheduler tick period |
+| `METADATA_REPAIR_JOB_TIMEOUT` | `2m` | How long a dispatched repair job may go without a result before it is retried |
+| `METADATA_MAX_REPAIR_ATTEMPTS` | `8` | Failures after which a repair job is abandoned |
+| `METADATA_REPAIR_RESCAN_INTERVAL` | `60s` | Period of the full scan for under-replicated chunks |
+| `METADATA_DONE_JOB_RETENTION` | `1h` | How long finished and abandoned repair jobs are kept |
+| `METADATA_UPLOAD_LEASE_TTL` | `1h` | How long a file may stay uncommitted before it is deleted as abandoned |
+| `METADATA_GC_INTERVAL` | `30s` | Period of the abandoned-upload collector |
+| `METADATA_DELETE_BATCH_LIMIT` | `1000` | Most chunk deletions one heartbeat response carries |
+
+Each of these must be positive. The JSON keys are the snake_case names (`suspect_timeout`, `repair_tick_interval`, `upload_lease_ttl`, ...). The former `METADATA_RECONCILE_DELAY` setting is gone: storage nodes are reconciled from the block reports their heartbeats carry.
 
 ### Typical Docker Deployment
 
@@ -65,6 +86,7 @@ environment:
   - METADATA_GRPC_ADDR=:4001
   - METADATA_RAFT_ADDR=0.0.0.0:5001
   - METADATA_RAFT_ADVERTISE=metadata-1:5001
+  - METADATA_GRPC_ADVERTISE=metadata-1:4001
   - METADATA_RAFT_DIR=/metadata-node/data/raft
   - METADATA_BOOTSTRAP=true
   - METADATA_PEER_ADDRS=metadata-2:metadata-2:5002,metadata-3:metadata-3:5003
@@ -83,6 +105,19 @@ Full config reference: [docs/metadata.md](metadata.md)
 |---|---|
 | `STORAGE_METADATA_ADDRS` | Points to one or more metadata nodes |
 | `STORAGE_ADVERTISE_ADDR` | Address metadata uses to reach this node (required for Docker/multi-host) |
+
+### Capacity, Block Reports and Shutdown
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `STORAGE_CAPACITY_BYTES` | `0` | Most bytes of chunk data the node stores; `0` means only the free space of the filesystem holding `STORAGE_DATA_DIR` limits it |
+| `STORAGE_HEARTBEAT_INTERVAL` | `3s` | Heartbeat period. Keep it well below `METADATA_SUSPECT_TIMEOUT` |
+| `STORAGE_FULL_BLOCK_REPORT_INTERVAL` | `10m` | How often a heartbeat carries a full block report unprompted. Other heartbeats carry only the chunks added and removed since the last one, and metadata asks for a full report when it needs one |
+| `STORAGE_SHUTDOWN_TIMEOUT` | `15s` | Time in-flight RPCs get to finish on shutdown before they are cancelled |
+
+The JSON keys are `capacity_bytes`, `heartbeat_interval`, `full_block_report_interval` and `shutdown_timeout`. Durations must be positive.
+
+Shutting a storage node down does not deregister it, so a restart does not trigger re-replication: metadata marks a node that stays away dead after `METADATA_DEAD_TIMEOUT` and repairs then.
 
 ### Typical Docker Deployment
 

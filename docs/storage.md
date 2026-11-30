@@ -45,6 +45,8 @@ The Storage Node is the data plane component of the distributed file system. It 
   "metadata_addrs": ["metadata-1:4001"],
   "timeout": "120s",
   "heartbeat_interval": "3s",
+  "full_block_report_interval": "10m",
+  "shutdown_timeout": "15s",
   "data_dir": "/storage_node/data",
   "capacity_bytes": 0,
   "replication_factor": 3,

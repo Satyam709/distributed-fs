@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"testing"
 	"time"
 
@@ -304,5 +305,72 @@ func applyFSMCommand(t *testing.T, m *fsm.MetadataFSM, typ fsm.MetadataCmdType, 
 
 	if out := m.Apply(&raft.Log{Data: cmdRaw}); out != nil {
 		require.NoError(t, out.(error))
+	}
+}
+
+// fakeClock is a settable clock for the NodeWatcher.
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+func TestRegisterNodeAndHeartbeat_ObserveLiveness(t *testing.T) {
+	h := newReconcilingHandler(t)
+	clock := &fakeClock{now: time.Unix(1_000_000, 0)}
+	h.deps.Watcher = watcher.NewNodeWatcher(h.deps.FSM, raftProposer{r: h.deps.Raft}, nil, watcher.WatcherConfig{Now: clock.Now})
+	ctx := context.Background()
+
+	_, seen := h.deps.Watcher.LastSeen("node-c")
+	require.False(t, seen)
+
+	_, err := h.RegisterNode(ctx, &pb.RegisterNodeRequest{NodeId: "node-c", Address: "10.0.0.3:4000"})
+	require.NoError(t, err)
+	at, seen := h.deps.Watcher.LastSeen("node-c")
+	require.True(t, seen, "registration counts as a heartbeat")
+	assert.Equal(t, clock.Now(), at)
+
+	clock.Advance(7 * time.Second)
+	heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-c"})
+	at, seen = h.deps.Watcher.LastSeen("node-c")
+	require.True(t, seen)
+	assert.Equal(t, clock.Now(), at, "a heartbeat refreshes the last-seen time")
+}
+
+func TestHeartbeat_RevivesSuspectAndDeadNodes(t *testing.T) {
+	for _, tc := range []struct {
+		status fsm.NodeStatus
+		typ    fsm.MetadataCmdType
+		cmd    any
+	}{
+		{fsm.NodeStatusSuspect, fsm.CmdMarkNodeSuspect, fsm.CommandMarkNodeSuspect{NodeID: "node-a", UpdatedAt: time.Now()}},
+		{fsm.NodeStatusDead, fsm.CmdMarkNodeDead, fsm.CommandMarkNodeDead{NodeID: "node-a", UpdatedAt: time.Now()}},
+	} {
+		t.Run(string(tc.status), func(t *testing.T) {
+			h := newReconcilingHandler(t)
+			require.NoError(t, fsm.Propose(h.deps.Raft, mustCommand(t, tc.typ, tc.cmd)))
+			node, err := h.deps.FSM.GetNode("node-a")
+			require.NoError(t, err)
+			require.Equal(t, tc.status, node.Status)
+
+			heartbeat(t, h, &pb.HeartbeatRequest{NodeId: "node-a"})
+
+			node, err = h.deps.FSM.GetNode("node-a")
+			require.NoError(t, err)
+			assert.Equal(t, fsm.NodeStatusAlive, node.Status, "the heartbeat proposed MarkNodeAlive")
+			_, seen := h.deps.Watcher.LastSeen("node-a")
+			assert.True(t, seen, "the heartbeat was observed")
+		})
 	}
 }

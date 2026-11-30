@@ -16,7 +16,9 @@ import (
 	pb_meta "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	testutil "github.com/satyam709/distributed-fs/integration/testutil"
 	"github.com/satyam709/distributed-fs/metadata"
+	"github.com/satyam709/distributed-fs/metadata/fsm"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	grpcmd "google.golang.org/grpc/metadata"
@@ -854,5 +856,78 @@ func TestRedirectTrailer_UsesAdvertisedAddrs(t *testing.T) {
 	}
 	if got != wantAddr {
 		t.Fatalf("x-leader-grpc-addr = %q, want leader's advertised %q", got, wantAddr)
+	}
+}
+
+// TestLeaderFailover_NoFalseNodeDeath kills the metadata leader while every
+// storage node is healthy. The new leader must not hold the election gap
+// against the storage nodes: for longer than the dead timeout after it takes
+// over, every storage node stays alive and every chunk keeps its 3 replicas.
+func TestLeaderFailover_NoFalseNodeDeath(t *testing.T) {
+	t.Parallel()
+
+	fc := testutil.StartFullClusterWith(t, 3, 3, testutil.FullClusterOptions{
+		Meta:    []testutil.MetaOption{testutil.FastLiveness},
+		Storage: []testutil.StorageOption{testutil.FastStorage},
+	})
+	defer fc.Shutdown()
+	mc := fc.MetaCluster
+
+	tmpDir := t.TempDir()
+	client := newFailoverClient(t, fc.MetaAddrs(), tmpDir)
+	filePath, _ := createTestFile(t, tmpDir, 3*64*1024) // 3 chunks of 64 KiB
+	result, err := client.Upload(context.Background(), filePath, "no-false-death.bin", nil)
+	require.NoError(t, err)
+	require.Equal(t, 3, result.ChunksTotal)
+
+	oldLeader := mc.LeaderIndex()
+	require.GreaterOrEqual(t, oldLeader, 0)
+	chunks, err := mc.Apps[oldLeader].FSM.GetFileChunks(result.FileID)
+	require.NoError(t, err)
+	require.Len(t, chunks, 3)
+	// healthy reports why f does not show every storage node alive and
+	// every chunk with 3 replicas on alive nodes, or nil if it does.
+	healthy := func(f *fsm.MetadataFSM) error {
+		for _, n := range fc.StorageNodes {
+			node, err := f.GetNode(n.GetNodeID())
+			if err != nil {
+				return err
+			}
+			if node.Status != fsm.NodeStatusAlive {
+				return fmt.Errorf("storage node %s is %s", node.NodeID, node.Status)
+			}
+		}
+		for _, ck := range chunks {
+			v, err := f.ReplicaView(ck.ChunkID)
+			if err != nil {
+				return err
+			}
+			if len(v.Replicas) != 3 || v.Alive != 3 {
+				return fmt.Errorf("chunk %s has replicas %v (%d alive)", ck.ChunkID, v.Replicas, v.Alive)
+			}
+		}
+		return nil
+	}
+	require.Eventually(t, func() bool { return healthy(mc.Apps[oldLeader].FSM) == nil },
+		10*time.Second, 100*time.Millisecond, "cluster never became healthy before the failover")
+
+	t.Logf("killing leader at index %d", oldLeader)
+	require.NoError(t, mc.Apps[oldLeader].Shutdown(context.Background()))
+	newLeader := -1
+	require.Eventually(t, func() bool {
+		for i, app := range mc.Apps {
+			if i != oldLeader && app.LeaderRaftAddr() == app.Config.RaftAdvertiseAddr() {
+				newLeader = i
+				return true
+			}
+		}
+		return false
+	}, 30*time.Second, 50*time.Millisecond, "no new leader elected")
+	t.Logf("new leader at index %d", newLeader)
+
+	// Watch the new leader's FSM for longer than the dead timeout (3s).
+	leaderFSM := mc.Apps[newLeader].FSM
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		require.NoError(t, healthy(leaderFSM), "after the failover")
 	}
 }

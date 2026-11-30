@@ -37,7 +37,7 @@ Single struct read at startup. Every tunable lives here — nothing hardcoded an
 - `SuspectTimeout` — how long before a node is marked suspect (default 9s)
 - `DeadTimeout` — how long before a node is marked dead (default 15s)
 - `WatcherInterval` — how often NodeWatcher sweeps (default 5s)
-- `ReconcileDelay` — delay before reconciling a rejoining node (default 30s)
+- ~~`ReconcileDelay` — delay before reconciling a rejoining node (default 30s)~~ (removed: nodes are reconciled from the block reports their heartbeats carry)
 - `SnapshotThreshold` — how many log entries before Raft triggers snapshot (default 1000)
 - `SnapshotRetain` — how many snapshots to keep on disk (default 2)
 

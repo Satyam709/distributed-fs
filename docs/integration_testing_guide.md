@@ -518,17 +518,17 @@ Then run:
 go test ./...
 
 # Integration tests
-go test -tags integration -count=1 -timeout 120s ./integration/
+go test -tags integration -race -count=1 -timeout 600s ./integration/
 
 # Everything
-go test -tags integration -count=1 -timeout 120s ./...
+go test -tags integration -race -count=1 -timeout 600s ./...
 ```
 
 ### Makefile Addition
 
 ```makefile
 test-integration:
-	go test -tags integration -count=1 -timeout 120s -v ./integration/
+	go test -tags integration -race -count=1 -timeout 600s -v ./integration/
 ```
 
 ---

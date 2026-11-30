@@ -23,15 +23,24 @@ Only the Raft leader handles write operations. Followers redirect clients to the
 |---|---|---|---|
 | `METADATA_NODE_ID` | string | `node-1` | Unique node identifier |
 | `METADATA_GRPC_ADDR` | string | `:4001` | gRPC listen address for clients and storage nodes |
+| `METADATA_GRPC_ADVERTISE` | string | — | gRPC address followers hand out in leader redirects (Docker/NAT); defaults to the bound address, with an unspecified host replaced by the hostname |
 | `METADATA_RAFT_ADDR` | string | `127.0.0.1:5001` | Raft internal communication address |
 | `METADATA_RAFT_ADVERTISE` | string | — | Raft address advertised to peers (Docker/NAT) |
 | `METADATA_RAFT_DIR` | string | `./data/metadata/raft` | Raft log and snapshot directory |
 | `METADATA_PEER_ADDRS` | string | — | Comma-separated `nodeID:addr` pairs (e.g., `node-2:node-2:5002,node-3:node-3:5003`) |
 | `METADATA_BOOTSTRAP` | bool | `false` | `true` for the first node in a new cluster |
 | `METADATA_REPLICATION_FACTOR` | int | `3` | Target replica count per chunk |
-| `METADATA_SUSPECT_TIMEOUT` | duration | `10s` | Time before a node is marked suspect |
-| `METADATA_DEAD_TIMEOUT` | duration | `30s` | Time before a node is marked dead |
-| `METADATA_WATCHER_INTERVAL` | duration | `5s` | NodeWatcher sweep frequency |
+| `METADATA_SUSPECT_TIMEOUT` | duration | `10s` | Time without a heartbeat before a node is marked suspect (still serves, still counts toward RF) |
+| `METADATA_DEAD_TIMEOUT` | duration | `30s` | Time without a heartbeat before a node is marked dead, its replicas evicted and re-replicated; also how long a draining node may go silent |
+| `METADATA_WATCHER_INTERVAL` | duration | `5s` | NodeWatcher sweep frequency. Must satisfy watcher interval < suspect timeout < dead timeout |
+| `METADATA_REPAIR_TICK_INTERVAL` | duration | `5s` | Repair scheduler tick period |
+| `METADATA_REPAIR_JOB_TIMEOUT` | duration | `2m` | How long a dispatched repair job may go without a result before it is failed and retried |
+| `METADATA_MAX_REPAIR_ATTEMPTS` | int | `8` | Failures after which a repair job is abandoned |
+| `METADATA_REPAIR_RESCAN_INTERVAL` | duration | `60s` | Period of the full scan for under-replicated chunks |
+| `METADATA_DONE_JOB_RETENTION` | duration | `1h` | How long finished and abandoned repair jobs are kept |
+| `METADATA_UPLOAD_LEASE_TTL` | duration | `1h` | How long a file may stay uncommitted (`creating`) before it is deleted as abandoned |
+| `METADATA_GC_INTERVAL` | duration | `30s` | Period of the abandoned-upload collector |
+| `METADATA_DELETE_BATCH_LIMIT` | int | `1000` | Most chunk deletions one heartbeat response carries |
 | `METADATA_HEARTBEAT_TIMEOUT` | duration | `1s` | Raft heartbeat interval |
 | `METADATA_ELECTION_TIMEOUT` | duration | `5s` | Raft election timeout |
 | `METADATA_SNAPSHOT_INTERVAL` | duration | `30s` | Snapshot check interval |
@@ -61,9 +70,20 @@ Only the Raft leader handles write operations. Followers redirect clients to the
   "election_timeout": "5s",
   "snapshot_interval": "30s",
   "snapshot_threshold": 8192,
-  "snapshot_retain": 2
+  "snapshot_retain": 2,
+  "grpc_advertise": "node-1:4001",
+  "repair_tick_interval": "5s",
+  "repair_job_timeout": "2m",
+  "max_repair_attempts": 8,
+  "repair_rescan_interval": "60s",
+  "done_job_retention": "1h",
+  "upload_lease_ttl": "1h",
+  "gc_interval": "30s",
+  "delete_batch_limit": 1000
 }
 ```
+
+The liveness, repair and garbage-collection settings must all be positive; the node refuses to start otherwise.
 
 ---
 

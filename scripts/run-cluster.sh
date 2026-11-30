@@ -112,6 +112,7 @@ for i in $(seq 1 "$METADATA_NODE_COUNT"); do
     echo "    environment:"
     echo "      - METADATA_NODE_ID=metadata-$i"
     echo "      - METADATA_GRPC_ADDR=:$GRPC_PORT"
+    echo "      - METADATA_GRPC_ADVERTISE=metadata-${i}:$GRPC_PORT"
     echo "      - METADATA_RAFT_ADDR=0.0.0.0:$RAFT_PORT"
     echo "      - METADATA_RAFT_ADVERTISE=metadata-${i}:$RAFT_PORT"
     echo "      - METADATA_RAFT_DIR=/metadata-node/data/raft"

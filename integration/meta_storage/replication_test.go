@@ -151,16 +151,40 @@ func TestUnderReplicationDetected(t *testing.T) {
 	primary := placement.Primary
 	require.NotNil(t, primary)
 
-	// Upload to PRIMARY ONLY — explicitly skip replicas.
+	// Upload to PRIMARY ONLY: with no replicate_to targets the primary
+	// stores the chunk and commits it with itself as the only replica.
 	primaryClient := testutil.DialStorage(t, primary.Address)
 	testutil.PutChunkData(t, ctx, primaryClient, chunkID, fileID, payload, nil)
-	// The storage handler will still auto-replicate to the assigned replicas.
-	// We can't prevent that from here, so we skip this test if auto-replication
-	// is unavoidable.
 
-	t.Skip("TODO: need a way to suppress auto-replication to test deficit detection. " +
-		"The storage handler currently always replicates. This test is a placeholder " +
-		"for when single-node write capability is verified separately.")
+	ck, err := tc.MetaApp.FSM.GetChunk(chunkID)
+	require.NoError(t, err)
+	require.Equal(t, fsm.ChunkStatusComplete, ck.Status)
+	require.Equal(t, []string{primary.NodeId}, ck.Replicas, "committed with the primary alone")
+
+	// The repair scheduler notices the deficit and schedules jobs for it...
+	require.Eventually(t, func() bool {
+		for _, s := range []fsm.RepairStatus{
+			fsm.RepairStatusPending, fsm.RepairStatusInProgress, fsm.RepairStatusDone, fsm.RepairStatusFailed,
+		} {
+			jobs, err := tc.MetaApp.FSM.GetJobsByStatus(s)
+			if err != nil {
+				return false
+			}
+			for _, j := range jobs {
+				if j.ChunkID == chunkID {
+					return true
+				}
+			}
+		}
+		return false
+	}, 20*time.Second, 100*time.Millisecond, "no repair job scheduled for the under-replicated chunk")
+
+	// ...and they bring the chunk back to the replication factor.
+	rf := len(tc.StorageNodes)
+	require.Eventually(t, func() bool {
+		v, err := tc.MetaApp.FSM.ReplicaView(chunkID)
+		return err == nil && v.Durable == rf
+	}, 20*time.Second, 100*time.Millisecond, "repair never restored RF=%d", rf)
 }
 
 // TestUnderReplicationTriggersRepair submits a chunk with incomplete replication
