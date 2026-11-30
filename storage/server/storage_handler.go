@@ -13,6 +13,7 @@ import (
 	dfserrors "github.com/satyam709/distributed-fs/internal/errors"
 	"github.com/satyam709/distributed-fs/internal/logging"
 	"github.com/satyam709/distributed-fs/storage/chunk"
+	"github.com/satyam709/distributed-fs/storage/corruption"
 	"github.com/satyam709/distributed-fs/storage/store"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -33,10 +34,6 @@ type MetadataClient interface {
 	ReportCorruption(ctx context.Context, in *pb_meta.ReportCorruptionRequest, opts ...grpc.CallOption) (*pb_meta.ReportCorruptionResponse, error)
 }
 
-// corruptionReportTimeout bounds the asynchronous ReportCorruption call made
-// after a read finds a corrupt block.
-const corruptionReportTimeout = 5 * time.Second
-
 // StorageServerHandler implements the StorageServiceServer gRPC interface.
 type StorageServerHandler struct {
 	pb_storage.UnimplementedStorageServiceServer
@@ -44,6 +41,7 @@ type StorageServerHandler struct {
 	Replicator Replicator
 	MetaClient MetadataClient
 	NodeID     string
+	corruption *corruption.Handler // takes corrupt replicas found by reads out of service
 	logger     *logging.CLogger
 }
 
@@ -62,7 +60,14 @@ func NewStorageServerHandler(s store.Store, logger *logging.CLogger, metaClient 
 	if len(r) > 0 {
 		repl = r[0]
 	}
-	return &StorageServerHandler{Store: s, Replicator: repl, MetaClient: metaClient, NodeID: nodeID, logger: l}, nil
+	return &StorageServerHandler{
+		Store:      s,
+		Replicator: repl,
+		MetaClient: metaClient,
+		NodeID:     nodeID,
+		corruption: corruption.NewHandler(s, metaClient, nodeID, l),
+		logger:     l,
+	}, nil
 }
 
 // PutChunk receives a client-streaming RPC that delivers chunk data in
@@ -327,39 +332,11 @@ func (s *StorageServerHandler) GetChunk(req *pb_storage.GetChunkRequest, stream 
 }
 
 // handleCorruptChunk takes a replica that failed read verification out of
-// service and returns the DataLoss status for the read. The chunk is
-// quarantined before returning, so no later read is served from it, and
-// reported to the metadata service in the background.
+// service (see corruption.Handler.Handle) and returns the DataLoss status
+// for the read.
 func (s *StorageServerHandler) handleCorruptChunk(ctx context.Context, chunkId string, cause chunk.ErrCorruptBlock) error {
-	s.logger.Error("GetChunk: corrupt replica detected", cause,
-		slog.String("chunkId", chunkId),
-		slog.Int("block", cause.Index),
-	)
-	if err := s.Store.Quarantine(chunkId); err != nil && !errors.Is(err, dfserrors.ErrChunkNotFound) {
-		s.logger.Error("GetChunk: quarantine failed", err, slog.String("chunkId", chunkId))
-	}
-	if s.MetaClient != nil {
-		// The report must outlive this RPC, so it keeps ctx's values but not
-		// its cancellation.
-		go s.reportCorruption(context.WithoutCancel(ctx), chunkId)
-	}
+	s.corruption.Handle(ctx, chunkId, cause)
 	return status.Errorf(codes.DataLoss, "chunk %s is corrupt: %v", chunkId, cause)
-}
-
-// reportCorruption tells the metadata service this node's replica of chunkId
-// is corrupt, so it is evicted and re-replicated from a healthy copy.
-func (s *StorageServerHandler) reportCorruption(ctx context.Context, chunkId string) {
-	ctx, cancel := context.WithTimeout(ctx, corruptionReportTimeout)
-	defer cancel()
-	_, err := s.MetaClient.ReportCorruption(ctx, &pb_meta.ReportCorruptionRequest{
-		ChunkId:    chunkId,
-		ReporterId: s.NodeID,
-	})
-	if err != nil {
-		s.logger.Error("GetChunk: corruption report failed", err, slog.String("chunkId", chunkId))
-		return
-	}
-	s.logger.Info("GetChunk: corruption reported", slog.String("chunkId", chunkId))
 }
 
 // DeleteChunk removes a chunk from the store. The operation is idempotent:

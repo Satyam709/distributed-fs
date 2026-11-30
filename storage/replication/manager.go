@@ -14,6 +14,7 @@ import (
 	pb_storage "github.com/satyam709/distributed-fs/gen/proto/storage/v1"
 	"github.com/satyam709/distributed-fs/internal/logging"
 	"github.com/satyam709/distributed-fs/storage/chunk"
+	"github.com/satyam709/distributed-fs/storage/corruption"
 	"github.com/satyam709/distributed-fs/storage/metaclient"
 	"github.com/satyam709/distributed-fs/storage/store"
 )
@@ -50,7 +51,8 @@ type ReplicationManager struct {
 	policy     RetryPolicy
 	nodeID     string // this storage node's ID, used when reporting repair results
 	metaclient metaclient.StorageMetadataClientInterface
-	sem        chan struct{} // limits concurrent outbound streams
+	corruption *corruption.Handler // takes corrupt local copies out of service
+	sem        chan struct{}       // limits concurrent outbound streams
 	repairQ    chan RepairJob
 	logger     *logging.CLogger
 
@@ -65,6 +67,7 @@ type ReplicationManager struct {
 // NewReplicationManager creates a manager. Call Start() to launch repair workers.
 func NewReplicationManager(dialer *PeerDialer, s store.Store, client metaclient.StorageMetadataClientInterface, nodeID string) *ReplicationManager {
 	ctx, cancel := context.WithCancel(context.Background())
+	logger := logging.NewCLogger().With(slog.String("component", "ReplicationManager"))
 	return &ReplicationManager{
 		dialer:     dialer,
 		store:      s,
@@ -73,8 +76,9 @@ func NewReplicationManager(dialer *PeerDialer, s store.Store, client metaclient.
 		sem:        make(chan struct{}, maxConcurrentStreams),
 		repairQ:    make(chan RepairJob, repairQueueCap),
 		metaclient: client,
+		corruption: corruption.NewHandler(s, client, nodeID, logger),
 		inflight:   make(map[string]struct{}),
-		logger:     logging.NewCLogger().With(slog.String("component", "ReplicationManager")),
+		logger:     logger,
 		ctx:        ctx,
 		cancel:     cancel,
 	}
@@ -231,22 +235,26 @@ func (m *ReplicationManager) replicateToSingleNode(ctx context.Context, chunkId,
 	}
 	defer func() { <-m.sem }()
 
+	reader, err := chunk.NewChunkReader(chunkId, m.store, 0 /* default 32 KiB */)
+	if err != nil {
+		return m.readError(ctx, chunkId, fmt.Errorf("open ChunkReader for %q: %w", chunkId, err))
+	}
+	defer reader.Close()
+
 	conn, err := m.dialer.Get(address)
 	if err != nil {
 		return fmt.Errorf("dial %q: %w", address, err)
 	}
 
+	// Cancelling the stream's context on return releases the stream on
+	// every early exit.
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	client := pb_storage.NewReplicationServiceClient(conn)
-	stream, err := client.ReplicateChunk(ctx)
+	stream, err := client.ReplicateChunk(streamCtx)
 	if err != nil {
 		return fmt.Errorf("open ReplicateChunk stream to %q: %w", address, err)
 	}
-
-	reader, err := chunk.NewChunkReader(chunkId, m.store, 0 /* default 32 KiB */)
-	if err != nil {
-		return fmt.Errorf("open ChunkReader for %q: %w", chunkId, err)
-	}
-	defer reader.Close()
 
 	isFirst := true
 	for {
@@ -255,7 +263,7 @@ func (m *ReplicationManager) replicateToSingleNode(ctx context.Context, chunkId,
 			break
 		}
 		if nextErr != nil {
-			return fmt.Errorf("read frame for %q: %w", chunkId, nextErr)
+			return m.readError(ctx, chunkId, fmt.Errorf("read frame for %q: %w", chunkId, nextErr))
 		}
 
 		req := &pb_storage.ReplicateChunkRequest{
@@ -303,6 +311,17 @@ func (m *ReplicationManager) replicateToSingleNode(ctx context.Context, chunkId,
 		slog.String("address", address),
 	)
 	return nil
+}
+
+// readError returns err, a failure to read the local copy of chunkId. A
+// copy that failed verification is first taken out of service, so it is
+// never sent to a peer or picked as a repair source again.
+func (m *ReplicationManager) readError(ctx context.Context, chunkId string, err error) error {
+	var corrupt chunk.ErrCorruptBlock
+	if errors.As(err, &corrupt) {
+		m.corruption.Handle(ctx, chunkId, corrupt)
+	}
+	return err
 }
 
 // worker drains the repair queue, running each job (see repair).

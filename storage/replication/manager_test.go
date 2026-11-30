@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -252,4 +253,41 @@ func TestReplicationManager_RepairReportEchoesDispatch(t *testing.T) {
 		t.Fatal("no repair report")
 	}
 	assert.Equal(t, []byte("payload 0123456789ab"), fake.received[mgr_chunkId])
+}
+
+// TestReplicationManager_CorruptSourceIsQuarantinedAndReported verifies that
+// a repair whose local copy fails verification takes it out of service, so
+// it is never picked as a repair source again.
+func TestReplicationManager_CorruptSourceIsQuarantinedAndReported(t *testing.T) {
+	meta := newRecordingMeta()
+	mgr, ds := makeManagerWith(t, meta)
+	payload := make([]byte, 64*1024)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	writeChunk(t, ds, mgr_chunkId, payload)
+	path, err := ds.PathForChunk(mgr_chunkId)
+	require.NoError(t, err)
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	raw[len(raw)/2] ^= 0xFF
+	require.NoError(t, os.WriteFile(path, raw, 0o644))
+	_, addr := startFakePeer(t)
+
+	require.True(t, mgr.EnqueueRepair(replication.RepairJob{JobID: "job-1", ChunkID: mgr_chunkId, Target: addr}))
+
+	select {
+	case got := <-meta.corruptions:
+		assert.Equal(t, mgr_chunkId, got.ChunkId)
+		assert.Equal(t, "test-node", got.ReporterId)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the corrupt source was not reported")
+	}
+	select {
+	case rep := <-meta.repairs:
+		assert.False(t, rep.JobSucceed)
+	case <-time.After(10 * time.Second):
+		t.Fatal("no repair report")
+	}
+	assert.False(t, ds.Exists(mgr_chunkId), "the corrupt copy is quarantined")
 }
