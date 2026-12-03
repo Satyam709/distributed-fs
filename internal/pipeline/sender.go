@@ -60,12 +60,12 @@ func Send(ctx context.Context, c pb.StorageServiceClient, chain []Node, h Header
 
 	s := &sender{
 		ctx:     sctx,
-		cancel:  cancel,
 		stream:  stream,
 		chain:   chain,
 		slots:   make(chan struct{}, o.Window),
 		sent:    make(chan sentPacket),
 		srcErr:  make(chan error, 1),
+		sendErr: make(chan error, 1),
 		acks:    make(chan recvResult),
 		timeout: o.AckTimeout,
 	}
@@ -101,12 +101,12 @@ func validateChain(chain []Node) error {
 // sender is the state of one Send call.
 type sender struct {
 	ctx     context.Context // the stream's context
-	cancel  context.CancelFunc
 	stream  grpc.BidiStreamingClient[pb.WritePacket, pb.WriteAck]
 	chain   []Node
 	slots   chan struct{}   // one token per unacked packet; capacity Window
 	sent    chan sentPacket // packets about to be sent, in seqno order
 	srcErr  chan error
+	sendErr chan error // a non-EOF stream Send error
 	acks    chan recvResult
 	timeout time.Duration
 }
@@ -182,10 +182,11 @@ func (s *sender) sendLoop(h Header, src Source) {
 }
 
 // sendFailed handles a failed stream Send. io.EOF means the stream ended and
-// Recv returns why; any other error leaves Recv blocked, so end the stream.
+// Recv returns why. Any other error (such as a marshal failure) is reported
+// to coordinate directly, since no ack or timer may be pending to end it.
 func (s *sender) sendFailed(err error) {
 	if !errors.Is(err, io.EOF) {
-		s.cancel()
+		s.sendErr <- err
 	}
 }
 
@@ -223,6 +224,20 @@ func (s *sender) coordinate(ctx context.Context) (Result, error) {
 
 		case err := <-s.srcErr:
 			return res, err
+
+		case err := <-s.sendErr:
+			if ctx.Err() != nil {
+				return res, ctx.Err()
+			}
+			return unreachable(s.chain, "send: "+err.Error()), nil
+
+		case <-s.ctx.Done():
+			// Only the caller's ctx cancels the stream while coordinate runs;
+			// the fallback keeps coordinate from ever outliving the stream.
+			if ctx.Err() != nil {
+				return res, ctx.Err()
+			}
+			return unreachable(s.chain, "stream cancelled"), nil
 
 		case p := <-s.sent:
 			unacked = append(unacked, p)

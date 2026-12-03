@@ -40,7 +40,7 @@ func (f *fakeNode) WriteChunk(s writeChunkStream) error {
 }
 
 // newFakeClient serves f over bufconn and returns a client connected to it.
-func newFakeClient(t *testing.T, handle func(writeChunkStream) error) (pb.StorageServiceClient, *fakeNode) {
+func newFakeClient(t *testing.T, handle func(writeChunkStream) error, opts ...grpc.DialOption) (pb.StorageServiceClient, *fakeNode) {
 	t.Helper()
 	f := &fakeNode{handle: handle}
 
@@ -50,13 +50,13 @@ func newFakeClient(t *testing.T, handle func(writeChunkStream) error) (pb.Storag
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
 
-	conn, err := grpc.NewClient(
-		"passthrough:///bufnet",
+	opts = append([]grpc.DialOption{
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
 			return lis.DialContext(ctx)
 		}),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
+	}, opts...)
+	conn, err := grpc.NewClient("passthrough:///bufnet", opts...)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 	return pb.NewStorageServiceClient(conn), f
@@ -476,4 +476,55 @@ func TestSend_SourceErrorReturned(t *testing.T) {
 	c, _ := newFakeClient(t, ackingNode(&recorder{}, ids3))
 	_, err := Send(context.Background(), c, chain3, header(nil), &failingSource{}, Options{})
 	assert.ErrorIs(t, err, errSource)
+}
+
+// drainNode reads until the stream ends and never acks.
+func drainNode(s writeChunkStream) error {
+	for {
+		if _, err := s.Recv(); err != nil {
+			return err
+		}
+	}
+}
+
+// TestSend_StreamSendFailureBlamesFirst covers a non-EOF stream Send error,
+// which must end Send promptly (well before AckTimeout) blaming chain[0].
+func TestSend_StreamSendFailureBlamesFirst(t *testing.T) {
+	cases := map[string]struct {
+		h    Header
+		data []byte
+		opts []grpc.DialOption
+	}{
+		// Invalid UTF-8 in a proto3 string fails to marshal.
+		"header": {h: Header{ChunkID: "\xff\xfe", Generation: 1}},
+		// The header fits; a full data packet exceeds the send limit.
+		"data packet": {
+			h:    header(payload(PacketSize)),
+			data: payload(PacketSize),
+			opts: []grpc.DialOption{grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(1024))},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			c, _ := newFakeClient(t, drainNode, tc.opts...)
+			type out struct {
+				res Result
+				err error
+			}
+			done := make(chan out, 1)
+			go func() {
+				res, err := Send(context.Background(), c, chain3, tc.h, BytesSource(tc.data),
+					Options{AckTimeout: 30 * time.Second})
+				done <- out{res, err}
+			}()
+			select {
+			case o := <-done:
+				require.NoError(t, o.err)
+				assert.False(t, o.res.Final)
+				assert.Equal(t, []Node{n1}, o.res.Blamed())
+			case <-time.After(5 * time.Second):
+				t.Fatal("Send hung after a stream Send failure")
+			}
+		})
+	}
 }
