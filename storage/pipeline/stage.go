@@ -161,13 +161,8 @@ func (st *Stage) checkHeader(hdr *pb.WriteHeader) error {
 // It returns the ack that ends the stream, if one is due, once everything
 // but the claim is cleaned up.
 func (st *Stage) write(ctx context.Context, up grpc.BidiStreamingServer[pb.WritePacket, pb.WriteAck], hdr *pb.WriteHeader) (*pb.WriteAck, error) {
-	free, err := st.store.FreeSpace()
-	if err != nil {
-		return newAck(-1, st.own(pb.WriteStatus_WRITE_STATUS_ERROR, "free space: "+err.Error())), nil
-	}
-	if free < uint64(hdr.GetExpectedSize()) {
-		return newAck(-1, st.own(pb.WriteStatus_WRITE_STATUS_NO_SPACE,
-			fmt.Sprintf("%d bytes free, chunk needs %d", free, hdr.GetExpectedSize()))), nil
+	if ack := st.checkSpace(hdr); ack != nil {
+		return ack, nil
 	}
 	w, err := chunk.NewChunkWriter(hdr.GetChunkId(), st.store)
 	if err != nil {
@@ -190,6 +185,26 @@ func (st *Stage) write(ctx context.Context, up grpc.BidiStreamingServer[pb.Write
 		dsEvents:  make(chan dsEvent),
 	}
 	return r.run()
+}
+
+// checkSpace returns the error ack that rejects hdr's chunk for lack of
+// space, or nil. A chunk the store already holds skips the check, so that
+// a retried write of a committed chunk succeeds on a full node: Commit then
+// decides (identical content is an idempotent success, different content
+// a conflict).
+func (st *Stage) checkSpace(hdr *pb.WriteHeader) *pb.WriteAck {
+	if st.store.Exists(hdr.GetChunkId()) {
+		return nil
+	}
+	free, err := st.store.FreeSpace()
+	if err != nil {
+		return newAck(-1, st.own(pb.WriteStatus_WRITE_STATUS_ERROR, "free space: "+err.Error()))
+	}
+	if free < uint64(hdr.GetExpectedSize()) {
+		return newAck(-1, st.own(pb.WriteStatus_WRITE_STATUS_NO_SPACE,
+			fmt.Sprintf("%d bytes free, chunk needs %d", free, hdr.GetExpectedSize())))
+	}
+	return nil
 }
 
 // run is the state of one chunk write. Four roles share it:

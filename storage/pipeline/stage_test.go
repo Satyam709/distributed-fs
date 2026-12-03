@@ -703,3 +703,22 @@ func TestStage_UpstreamSilenceOrEarlyEOFAborts(t *testing.T) {
 		})
 	}
 }
+
+// A retried write of a chunk the node already stores must succeed even when
+// the node has no room for another copy: Commit is idempotent.
+func TestStage_StoredChunkSkipsSpaceCheck(t *testing.T) {
+	n1 := startNode(t, "n1", withCapacity(5000))
+	data := payload(4096)
+	storeChunk(t, n1.store, "chunk-again", data)
+	free, err := n1.store.FreeSpace()
+	require.NoError(t, err)
+	require.Less(t, free, uint64(len(data)), "no room for a second copy")
+
+	h := header("chunk-again", 2, data)
+	res, err := wire.Send(context.Background(), dial(t, n1.addr), chainOf([]*testNode{n1}), h, wire.BytesSource(data), longOpts)
+	require.NoError(t, err)
+	require.NoError(t, res.Err())
+	assert.Equal(t, []string{"n1=OK"}, codesOf(res))
+	assert.Len(t, res.Confirmed(h.SHA256), 1)
+	requireCleanedUp(t, 2*time.Second, n1)
+}
