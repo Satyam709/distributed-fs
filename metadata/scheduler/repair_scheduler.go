@@ -338,9 +338,15 @@ func (rs *RepairScheduler) DispatchForNode(nodeID string) []fsm.RepairJob {
 			}
 			continue
 		}
-		job.Status, job.DispatchedAt, job.UpdatedAt = fsm.RepairStatusInProgress, now, now
-		job.Dispatches++ // as the FSM did
-		dispatched = append(dispatched, job)
+		// Return the FSM's copy, so the dispatch token the node echoes back is
+		// exactly the job's Dispatches as the FSM counted it.
+		updated, err := rs.fsm.GetRepairJob(job.JobID)
+		if err != nil {
+			// The job timeout reclaims the in-progress job.
+			rs.logger.Warn("cannot read dispatched repair job", "jobID", job.JobID, "err", err)
+			continue
+		}
+		dispatched = append(dispatched, updated)
 	}
 	return dispatched
 }

@@ -392,3 +392,30 @@ func TestDeleteFile_IsIdempotent(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, resp.GetSuccess())
 }
+
+func TestDeleteFile_UnknownIDProposesAndSucceeds(t *testing.T) {
+	h := newSingleNodeHandler(t)
+	before := h.deps.Raft.LastIndex()
+
+	resp, err := h.DeleteFile(context.Background(), &pb.DeleteFileRequest{FileId: "never-existed"})
+	require.NoError(t, err)
+	assert.True(t, resp.GetSuccess())
+	assert.Greater(t, h.deps.Raft.LastIndex(), before,
+		"the delete is proposed, not answered from a local read")
+}
+
+func TestDeleteFile_TwiceSucceeds(t *testing.T) {
+	h := newSingleNodeHandler(t)
+	registerNode(t, h, "node-a", "10.0.0.1:4000")
+	ctx := context.Background()
+	id := createCompleteFile(t, h, "again")
+
+	for i := range 2 {
+		resp, err := h.DeleteFile(ctx, &pb.DeleteFileRequest{FileId: id})
+		require.NoError(t, err, "delete #%d", i+1)
+		assert.True(t, resp.GetSuccess())
+	}
+	file, err := h.deps.FSM.GetFile(id)
+	require.NoError(t, err)
+	assert.Equal(t, fsm.FileStatusDeleted, file.Status)
+}

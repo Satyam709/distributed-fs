@@ -196,12 +196,14 @@ func fileInfo(f *fsm.FileRecord) *pb.FileInfo {
 // a file that is already deleted, or whose record was purged after its
 // deletion, is reported deleted. A purged ID cannot be told apart from one
 // that never existed, so an unknown ID is reported deleted too.
+//
+// The delete is always proposed, never answered from a local read: a new
+// leader's FSM may not yet have applied every committed entry, so only the
+// FSM, applying the command in log order, can tell an unknown or deleted
+// file (ErrFileNotFound) from a live one.
 func (h *MetadataServiceHandler) DeleteFile(ctx context.Context, req *pb.DeleteFileRequest) (*pb.DeleteFileResponse, error) {
 	if !h.isLeader() {
 		return nil, h.leaderRedirect(ctx)
-	}
-	if file, err := h.deps.FSM.GetFile(req.FileId); err != nil || file.Status == fsm.FileStatusDeleted {
-		return &pb.DeleteFileResponse{Success: true}, nil
 	}
 
 	cmd, err := newCommand(fsm.CmdDeleteFile, fsm.CommandDeleteFile{
@@ -211,7 +213,6 @@ func (h *MetadataServiceHandler) DeleteFile(ctx context.Context, req *pb.DeleteF
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "error creating delete command: %v", err)
 	}
-	// ErrFileNotFound: a concurrent delete got there first.
 	if err := fsm.Propose(h.deps.Raft, cmd); err != nil && !errors.Is(err, fsm.ErrFileNotFound) {
 		return nil, proposeError("delete file", err)
 	}

@@ -375,6 +375,24 @@ func TestDispatch_BoundedPerHeartbeat(t *testing.T) {
 	assert.Len(t, h.rs.DispatchForNode("a"), 3)
 }
 
+func TestDispatch_TokenMatchesFSM(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b")
+	h.createJob("j1", "c1", "a", "c")
+
+	got := h.rs.DispatchForNode("a")
+	require.Len(t, got, 1)
+	j := got[0]
+	assert.Equal(t, h.job(j.JobID).Dispatches, j.Dispatches)
+
+	h.prop.reset()
+	require.NoError(t, h.rs.OnJobComplete(RepairReport{
+		JobID: j.JobID, TargetNodeID: j.TargetNodeID, DispatchToken: j.Dispatches, Success: true,
+	}))
+	assert.Len(t, h.prop.ofType(fsm.CmdAddChunkReplica), 1,
+		"a report echoing the dispatched token is credited")
+}
+
 // ---------------------------------------------------------------------------
 // Tick: timeouts, retries, abandons, rescan, prune
 // ---------------------------------------------------------------------------

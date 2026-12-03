@@ -17,8 +17,6 @@ import (
 )
 
 const (
-	// heartbeatTimeout bounds one Heartbeat RPC.
-	heartbeatTimeout = 10 * time.Second
 	// maxDroppedJobReports caps how many dropped repair jobs one beat
 	// reports back; metadata's job timeout reclaims the rest.
 	maxDroppedJobReports = 32
@@ -26,6 +24,13 @@ const (
 	// work budget may cut it shorter.
 	droppedJobReportTimeout = 5 * time.Second
 )
+
+// heartbeatRPCTimeout bounds one Heartbeat RPC: at most 10s, and never more
+// than one interval, so a hung RPC cannot delay the next beat by more than
+// an interval.
+func heartbeatRPCTimeout(interval time.Duration) time.Duration {
+	return min(10*time.Second, interval)
+}
 
 // HeartbeatConfig sets how often the node heartbeats and how often a
 // heartbeat carries a full block report.
@@ -124,7 +129,7 @@ func (hs *HeartbeatSender) run(ctx context.Context) {
 // beat sends one heartbeat and acts on its response.
 func (hs *HeartbeatSender) beat(ctx context.Context) {
 	req := hs.buildRequest(time.Now())
-	reqCtx, cancel := context.WithTimeout(ctx, heartbeatTimeout)
+	reqCtx, cancel := context.WithTimeout(ctx, heartbeatRPCTimeout(hs.cfg.Interval))
 	res, err := hs.client.Heartbeat(reqCtx, req)
 	cancel()
 	if err != nil {

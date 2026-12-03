@@ -569,3 +569,8 @@ func TestHeartbeat_JournalOverflowForcesFullReport(t *testing.T) {
 	assert.Empty(t, sent[1].AddedChunkIds)
 	assert.True(t, sent[1].FullReport, "the full report stands in for the discarded changes")
 }
+
+func TestHeartbeatRPCTimeout(t *testing.T) {
+	assert.Equal(t, 3*time.Second, heartbeatRPCTimeout(3*time.Second), "capped by the interval")
+	assert.Equal(t, 10*time.Second, heartbeatRPCTimeout(time.Minute), "capped at 10s")
+}
