@@ -31,7 +31,7 @@
 //   - Upload single-chunk file (< chunk size)
 //   - Upload multi-chunk file (> chunk size)
 //   - Upload exact-chunk-boundary file
-//   - Upload empty file (should fail)
+//   - Upload empty file (one empty chunk) and download it
 //   - Upload via io.Reader (UploadReader)
 //   - Download and verify byte-for-byte content
 //   - Checksum integrity verification (client computes SHA-256, storage validates, download re-checks)
@@ -71,7 +71,6 @@ func newE2EClient(t *testing.T, metaAddrs []string, tmpDir string) *dfsclient.Cl
 		dfsclient.WithManifestDir(filepath.Join(tmpDir, "manifests")),
 		dfsclient.WithOutputDir(filepath.Join(tmpDir, "downloads")),
 		dfsclient.WithRetryAttempts(3),
-		dfsclient.WithFrameSize(32*1024),
 	)
 	if err != nil {
 		t.Fatalf("dfsclient.New: %v", err)
@@ -208,9 +207,9 @@ func TestClientE2E_ExactChunkBoundaryFile(t *testing.T) {
 	verifyDownload(t, outputPath, originalData)
 }
 
-// TestClientE2E_EmptyFileRejected verifies that uploading an empty file
-// returns an error (as per the upload service's contract).
-func TestClientE2E_EmptyFileRejected(t *testing.T) {
+// TestClientE2E_EmptyFileUploads verifies that an empty file uploads as one
+// empty chunk and downloads as a 0-byte file.
+func TestClientE2E_EmptyFileUploads(t *testing.T) {
 	t.Parallel()
 
 	fc := testutil.StartFullCluster(t, 3, 3)
@@ -219,14 +218,22 @@ func TestClientE2E_EmptyFileRejected(t *testing.T) {
 	tmpDir := t.TempDir()
 	client := newE2EClient(t, fc.MetaAddrs(), tmpDir)
 
-	filePath, _ := createTestFile(t, tmpDir, 0)
+	filePath, originalData := createTestFile(t, tmpDir, 0)
 	remoteName := "empty.bin"
 
-	_, err := client.Upload(context.Background(), filePath, remoteName, nil)
-	if err == nil {
-		t.Fatal("expected error for empty file, got nil")
+	result, err := client.Upload(context.Background(), filePath, remoteName, nil)
+	if err != nil {
+		t.Fatalf("Upload of an empty file: %v", err)
 	}
-	t.Logf("Correctly rejected empty file: %v", err)
+	if result.ChunksTotal != 1 || result.TotalSize != 0 {
+		t.Errorf("upload result: got %d chunks of %d bytes, want 1 chunk of 0 bytes", result.ChunksTotal, result.TotalSize)
+	}
+
+	outputPath := filepath.Join(tmpDir, "downloaded-empty.bin")
+	if _, err := client.Download(context.Background(), remoteName, outputPath, nil); err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	verifyDownload(t, outputPath, originalData)
 }
 
 // TestClientE2E_UploadReader uploads data from an io.Reader (bytes.Buffer)

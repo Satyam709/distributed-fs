@@ -13,6 +13,7 @@ import (
 	"github.com/satyam709/distributed-fs/client/internal/metadataclient"
 	"github.com/satyam709/distributed-fs/client/internal/service"
 	"github.com/satyam709/distributed-fs/client/internal/storageclient"
+	"github.com/satyam709/distributed-fs/internal/pipeline"
 )
 
 // Client is the main entrypoint for the DFS SDK.
@@ -53,7 +54,7 @@ func New(opts ...Option) (*Client, error) {
 		return nil, fmt.Errorf("dfsclient: failed to connect to metadata service: %w", err)
 	}
 
-	storage := storageclient.NewGRPCClient(cfg.FrameSize)
+	storage := storageclient.NewGRPCClient(pipeline.Options{Window: cfg.PipelineWindow, AckTimeout: cfg.PipelineAckTimeout})
 	mgr := manifest.NewManager(cfg.ManifestDir)
 
 	return &Client{

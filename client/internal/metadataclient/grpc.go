@@ -44,8 +44,8 @@ func (g *GRPCClient) Close() error {
 }
 
 // CreateFile registers a new file with the metadata service and returns
-// chunk placement assignments (primary + replicas for each chunk).
-func (g *GRPCClient) CreateFile(ctx context.Context, fileID, fileName string, fileSize int64, chunkSize int64, chunkIDs []string) (string, []Placement, error) {
+// each chunk's write pipeline and the write quorum.
+func (g *GRPCClient) CreateFile(ctx context.Context, fileID, fileName string, fileSize int64, chunkSize int64, chunkIDs []string) (CreateFileResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, g.rpcTimeout)
 	defer cancel()
 
@@ -57,22 +57,60 @@ func (g *GRPCClient) CreateFile(ctx context.Context, fileID, fileName string, fi
 		ChunkIds:  chunkIDs,
 	})
 	if err != nil {
-		return "", nil, fmt.Errorf("metadataclient: CreateFile RPC failed: %w", err)
+		return CreateFileResult{}, fmt.Errorf("metadataclient: CreateFile RPC failed: %w", err)
 	}
 
 	placements := make([]Placement, 0, len(resp.GetPlacements()))
 	for _, p := range resp.GetPlacements() {
-		var replicas []string
-		for _, r := range p.GetReplicas() {
-			replicas = append(replicas, r.GetAddress())
+		chain := make([]Node, 0, 1+len(p.GetReplicas()))
+		if p.GetPrimary() != nil {
+			chain = append(chain, protoToNode(p.GetPrimary()))
 		}
-		placements = append(placements, Placement{
-			ChunkID:  p.GetChunkId(),
-			Primary:  p.GetPrimary().GetAddress(),
-			Replicas: replicas,
-		})
+		chain = append(chain, protoToNodes(p.GetReplicas())...)
+		placements = append(placements, Placement{ChunkID: p.GetChunkId(), Pipeline: chain})
 	}
-	return resp.GetFileId(), placements, nil
+	return CreateFileResult{
+		FileID:            resp.GetFileId(),
+		Placements:        placements,
+		MinWriteReplicas:  int(resp.GetMinWriteReplicas()),
+		ReplicationFactor: int(resp.GetReplicationFactor()),
+	}, nil
+}
+
+// CommitChunk records the nodes that stored a chunk with the given content.
+func (g *GRPCClient) CommitChunk(ctx context.Context, chunkID, fileID string, nodeIDs []string, sha []byte, size int64) error {
+	ctx, cancel := context.WithTimeout(ctx, g.rpcTimeout)
+	defer cancel()
+
+	_, err := g.metaClient.CommitChunk(ctx, &pb_meta.CommitChunkRequest{
+		ChunkId:        chunkID,
+		FileId:         fileID,
+		ConfirmedNodes: nodeIDs,
+		Checksum:       sha,
+		Size:           size,
+	})
+	if err != nil {
+		return fmt.Errorf("metadataclient: CommitChunk RPC failed: %w", err)
+	}
+	return nil
+}
+
+// ReplacePipelineNode asks for up to count nodes, outside exclude, to
+// rebuild a chunk's write pipeline.
+func (g *GRPCClient) ReplacePipelineNode(ctx context.Context, chunkID, fileID string, exclude []string, count int) ([]Node, int, int, error) {
+	ctx, cancel := context.WithTimeout(ctx, g.rpcTimeout)
+	defer cancel()
+
+	resp, err := g.metaClient.ReplacePipelineNode(ctx, &pb_meta.ReplacePipelineNodeRequest{
+		ChunkId:        chunkID,
+		FileId:         fileID,
+		ExcludeNodeIds: exclude,
+		Count:          int32(count),
+	})
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("metadataclient: ReplacePipelineNode RPC failed: %w", err)
+	}
+	return protoToNodes(resp.GetNodes()), int(resp.GetMinWriteReplicas()), int(resp.GetReplicationFactor()), nil
 }
 
 // GetFile returns file metadata and all chunk records with current replica
@@ -214,6 +252,18 @@ func protoToFileInfo(f *pb_meta.FileInfo) *FileInfo {
 		Status:    f.GetStatus(),
 		CreatedAt: f.GetCreatedAt(),
 	}
+}
+
+func protoToNode(n *pb_meta.NodeInfo) Node {
+	return Node{ID: n.GetNodeId(), Addr: n.GetAddress()}
+}
+
+func protoToNodes(in []*pb_meta.NodeInfo) []Node {
+	out := make([]Node, 0, len(in))
+	for _, n := range in {
+		out = append(out, protoToNode(n))
+	}
+	return out
 }
 
 // protoToChunkInfo converts a protobuf ChunkInfo message into the internal

@@ -2,33 +2,30 @@ package storageclient
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
 
 	pb_storage "github.com/satyam709/distributed-fs/gen/proto/storage/v1"
+	"github.com/satyam709/distributed-fs/internal/pipeline"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-const defaultFrameSize = 32 * 1024 // 32KB
-
 // GRPCClient implements Client using gRPC with connection pooling.
 type GRPCClient struct {
-	mu        sync.Mutex
-	conns     map[string]*grpc.ClientConn // addr → connection
-	frameSize int
+	mu    sync.Mutex
+	conns map[string]*grpc.ClientConn // addr → connection
+	opts  pipeline.Options
 }
 
-// NewGRPCClient creates a new storage client with the given frame size.
-// If frameSize <= 0, defaults to 32KB.
-func NewGRPCClient(frameSize int) *GRPCClient {
-	if frameSize <= 0 {
-		frameSize = defaultFrameSize
-	}
+// NewGRPCClient creates a storage client whose WriteChunk calls use opts.
+// Zero option values mean the pipeline defaults.
+func NewGRPCClient(opts pipeline.Options) *GRPCClient {
 	return &GRPCClient{
-		conns:     make(map[string]*grpc.ClientConn),
-		frameSize: frameSize,
+		conns: make(map[string]*grpc.ClientConn),
+		opts:  opts,
 	}
 }
 
@@ -49,65 +46,17 @@ func (g *GRPCClient) getOrDial(addr string) (pb_storage.StorageServiceClient, er
 	return pb_storage.NewStorageServiceClient(conn), nil
 }
 
-func (g *GRPCClient) PutChunk(ctx context.Context, addr string, chunkID, fileID string, chunkIndex int, data []byte, checksum []byte, replicateTo []string) error {
-	client, err := g.getOrDial(addr)
+// WriteChunk dials chain[0] and sends data through the chain with
+// pipeline.Send.
+func (g *GRPCClient) WriteChunk(ctx context.Context, chain []pipeline.Node, h pipeline.Header, data []byte) (pipeline.Result, error) {
+	if len(chain) == 0 {
+		return pipeline.Result{}, errors.New("storageclient: WriteChunk: empty chain")
+	}
+	client, err := g.getOrDial(chain[0].Addr)
 	if err != nil {
-		return err
+		return pipeline.Result{}, err
 	}
-
-	stream, err := client.PutChunk(ctx)
-	if err != nil {
-		return fmt.Errorf("storageclient: PutChunk stream open failed: %w", err)
-	}
-
-	// Build replicate_to node info list
-	var replicaNodes []*pb_storage.NodeInfo
-	for _, rAddr := range replicateTo {
-		replicaNodes = append(replicaNodes, &pb_storage.NodeInfo{Address: rAddr})
-	}
-
-	// Framing: split data into frameSize frames
-	for i := 0; i < len(data); i += g.frameSize {
-		end := i + g.frameSize
-		if end > len(data) {
-			end = len(data)
-		}
-		isLast := end == len(data)
-
-		req := &pb_storage.PutChunkRequest{
-			ChunkId:     chunkID,
-			FileId:      fileID,
-			ReplicateTo: replicaNodes,
-			Data:        data[i:end],
-			Checksum:    checksum,
-			IsLast:      isLast,
-		}
-
-		if err := stream.Send(req); err != nil {
-			return fmt.Errorf("storageclient: PutChunk send frame failed: %w", err)
-		}
-	}
-
-	// Handle empty data edge case
-	if len(data) == 0 {
-		req := &pb_storage.PutChunkRequest{
-			ChunkId:     chunkID,
-			FileId:      fileID,
-			ReplicateTo: replicaNodes,
-			Data:        nil,
-			Checksum:    checksum,
-			IsLast:      true,
-		}
-		if err := stream.Send(req); err != nil {
-			return fmt.Errorf("storageclient: PutChunk send empty frame failed: %w", err)
-		}
-	}
-
-	_, err = stream.CloseAndRecv()
-	if err != nil {
-		return fmt.Errorf("storageclient: PutChunk close failed: %w", err)
-	}
-	return nil
+	return pipeline.Send(ctx, client, chain, h, pipeline.BytesSource(data), g.opts)
 }
 
 func (g *GRPCClient) GetChunk(ctx context.Context, addr string, chunkID string) ([]byte, error) {

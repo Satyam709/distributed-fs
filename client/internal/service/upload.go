@@ -13,7 +13,6 @@ import (
 	"github.com/satyam709/distributed-fs/client/internal/manifest"
 	"github.com/satyam709/distributed-fs/client/internal/metadataclient"
 	"github.com/satyam709/distributed-fs/client/internal/storageclient"
-	"github.com/satyam709/distributed-fs/internal/checksum"
 )
 
 type UploadResult struct {
@@ -54,12 +53,8 @@ func (s *UploadService) Upload(ctx context.Context, filePath string, fileName st
 	if err != nil {
 		return nil, fmt.Errorf("upload: failed to stat file: %w", err)
 	}
-	// Empty files are rejected: storage-node replication cannot yet carry a
-	// zero-length chunk.
-	if fileInfo.Size() == 0 {
-		return nil, fmt.Errorf("upload: file %s is empty", filePath)
-	}
 
+	// An empty file has one descriptor of size 0, uploaded as an empty chunk.
 	descriptors, err := chunker.GenerateDescriptors(filePath, s.cfg.ChunkSize)
 	if err != nil {
 		return nil, fmt.Errorf("upload: failed to chunk file: %w", err)
@@ -86,14 +81,18 @@ func (s *UploadService) Upload(ctx context.Context, filePath string, fileName st
 		return nil, fmt.Errorf("upload: failed to create manifest: %w", err)
 	}
 
-	serverFileID, placements, err := s.metadata.CreateFile(ctx, fileID, fileName, fileInfo.Size(), s.cfg.ChunkSize, chunkIDs)
+	created, err := s.metadata.CreateFile(ctx, fileID, fileName, fileInfo.Size(), s.cfg.ChunkSize, chunkIDs)
 	if err != nil {
 		return nil, fmt.Errorf("upload: CreateFile failed: %w", err)
 	}
+	if created.MinWriteReplicas < 1 {
+		return nil, fmt.Errorf("upload: CreateFile returned write quorum %d, want >= 1", created.MinWriteReplicas)
+	}
+	serverFileID := created.FileID
 
-	placementMap := make(map[string]metadataclient.Placement)
-	for _, p := range placements {
-		placementMap[p.ChunkID] = p
+	chains := make(map[string][]metadataclient.Node, len(created.Placements))
+	for _, p := range created.Placements {
+		chains[p.ChunkID] = p.Pipeline
 	}
 
 	file, err := os.Open(filePath)
@@ -119,7 +118,8 @@ func (s *UploadService) Upload(ctx context.Context, filePath string, fileName st
 			defer wg.Done()
 			defer func() { <-semaphore }()
 
-			err := s.uploadChunkWithRetry(ctx, file, d, placementMap[d.ChunkID])
+			plan := chunkPlan{Chain: chains[d.ChunkID], MinWrite: created.MinWriteReplicas, RF: created.ReplicationFactor}
+			err := s.uploadChunk(ctx, file, serverFileID, d, plan)
 			if err != nil {
 				failed.Add(1)
 				log.Printf("upload: chunk %d (%s) failed: %v", d.ChunkIndex, d.ChunkID, err)
@@ -129,6 +129,7 @@ func (s *UploadService) Upload(ctx context.Context, filePath string, fileName st
 				return
 			}
 
+			// The chunk is committed: only now is it done in the manifest.
 			if markErr := s.manifests.MarkChunkDone(fileID, d.ChunkID); markErr != nil {
 				log.Printf("upload: failed to update manifest for chunk %s: %v", d.ChunkID, markErr)
 			}
@@ -168,28 +169,11 @@ func (s *UploadService) Upload(ctx context.Context, filePath string, fileName st
 	return result, nil
 }
 
-func (s *UploadService) uploadChunkWithRetry(ctx context.Context, file *os.File, desc chunker.ChunkDescriptor, placement metadataclient.Placement) error {
-	buffer := make([]byte, desc.Size)
-	n, err := file.ReadAt(buffer, desc.Offset)
-	if err != nil {
-		return fmt.Errorf("failed to read chunk data: %w", err)
+// uploadChunk reads chunk d from file and writes it with writeChunk.
+func (s *UploadService) uploadChunk(ctx context.Context, file *os.File, fileID string, d chunker.ChunkDescriptor, p chunkPlan) error {
+	data := make([]byte, d.Size)
+	if _, err := file.ReadAt(data, d.Offset); err != nil {
+		return fmt.Errorf("failed to read chunk %s: %w", d.ChunkID, err)
 	}
-	buffer = buffer[:n]
-
-	dataChecksum := checksum.Compute(buffer)
-
-	var replicateTo []string
-	replicateTo = append(replicateTo, placement.Replicas...)
-
-	err = s.cfg.RetryPolicy().Do(ctx, func() error {
-		if err := s.storage.PutChunk(ctx, placement.Primary, desc.ChunkID, desc.FileID, desc.ChunkIndex, buffer, dataChecksum, replicateTo); err != nil {
-			log.Printf("upload: chunk %s PutChunk failed: %v", desc.ChunkID, err)
-			return err
-		}
-		return nil
-	})
-	if err != nil {
-		return fmt.Errorf("uploadChunkWithRetry chunk=%s primary=%s: %w", desc.ChunkID, placement.Primary, err)
-	}
-	return nil
+	return s.writeChunk(ctx, fileID, d, data, p)
 }

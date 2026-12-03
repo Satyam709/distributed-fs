@@ -40,7 +40,6 @@ func newFailoverClient(t *testing.T, metaAddrs []string, tmpDir string) *dfsclie
 		dfsclient.WithManifestDir(filepath.Join(tmpDir, "manifests")),
 		dfsclient.WithOutputDir(filepath.Join(tmpDir, "downloads")),
 		dfsclient.WithRetryAttempts(10),
-		dfsclient.WithFrameSize(32*1024),
 	)
 	if err != nil {
 		t.Fatalf("dfsclient.New: %v", err)
