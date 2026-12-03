@@ -49,6 +49,8 @@ func makeNode(t *testing.T, addr string) *StorageNode {
 
 			FullBlockReportInterval: time.Minute,
 			ShutdownTimeout:         5 * time.Second,
+			PipelineWindow:          DefaultStoragePipelineWindow,
+			PipelineAckTimeout:      DefaultStoragePipelineAckTimeout,
 		},
 		logging.NewCLogger(),
 		ds,
@@ -134,6 +136,8 @@ func TestStorageNode_AdvertiseAddr_GetGrpcAddr(t *testing.T) {
 
 			FullBlockReportInterval: time.Minute,
 			ShutdownTimeout:         5 * time.Second,
+			PipelineWindow:          DefaultStoragePipelineWindow,
+			PipelineAckTimeout:      DefaultStoragePipelineAckTimeout,
 		},
 		logging.NewCLogger(),
 		ds,

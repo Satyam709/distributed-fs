@@ -11,6 +11,7 @@ import (
 	pb_storage "github.com/satyam709/distributed-fs/gen/proto/storage/v1"
 	"github.com/satyam709/distributed-fs/internal/logging"
 	"github.com/satyam709/distributed-fs/storage/metaclient"
+	"github.com/satyam709/distributed-fs/storage/pipeline"
 	"github.com/satyam709/distributed-fs/storage/replication"
 	"github.com/satyam709/distributed-fs/storage/server"
 	"github.com/satyam709/distributed-fs/storage/service"
@@ -35,7 +36,8 @@ const (
 
 // StorageNode is the top-level runtime for a storage service instance.
 // It owns the gRPC server lifecycle and wires the StorageService,
-// ReplicationService, PeerDialer, and Replication Manager together.
+// ReplicationService, PeerDialer, pipeline Stage and Replication Manager
+// together.
 type StorageNode struct {
 	config             StorageNodeConfig
 	logger             *logging.CLogger
@@ -45,6 +47,7 @@ type StorageNode struct {
 	grpcLis            net.Listener
 	peerDialer         *replication.PeerDialer
 	replicationManager *replication.ReplicationManager
+	stage              *pipeline.Stage
 	registerer         service.NodeRegisterer
 	journal            *service.Journal
 	heartbeatSender    *service.HeartbeatSender
@@ -71,6 +74,11 @@ func NewStorageNode(cfg StorageNodeConfig, logger *logging.CLogger, store store.
 
 	dialer := replication.NewPeerDialer()
 	manager := replication.NewReplicationManager(dialer, store, metaClient, cfg.NodeID)
+	stage := pipeline.NewStage(pipeline.StageConfig{
+		NodeID:     cfg.NodeID,
+		Window:     cfg.PipelineWindow,
+		AckTimeout: cfg.PipelineAckTimeout,
+	}, store, dialer, pipeline.NewRegistry(), logger)
 
 	return &StorageNode{
 		config:             cfg,
@@ -80,6 +88,7 @@ func NewStorageNode(cfg StorageNodeConfig, logger *logging.CLogger, store store.
 		journal:            journal,
 		peerDialer:         dialer,
 		replicationManager: manager,
+		stage:              stage,
 	}, nil
 }
 
@@ -173,7 +182,7 @@ func (s *StorageNode) Start() (err error) {
 	// 2. Wire gRPC services.
 	s.grpcServer = grpc.NewServer(serverOptions(s.config)...)
 
-	storageServer, err := server.NewStorageServerHandler(s.store, s.logger, s.metaClient, s.config.NodeID, s.replicationManager)
+	storageServer, err := server.NewStorageServerHandler(s.store, s.logger, s.metaClient, s.config.NodeID, s.stage, s.replicationManager)
 	if err != nil {
 		return err
 	}

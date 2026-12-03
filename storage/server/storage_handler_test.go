@@ -10,6 +10,9 @@ import (
 
 	pb_meta "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	pb_storage "github.com/satyam709/distributed-fs/gen/proto/storage/v1"
+	wire "github.com/satyam709/distributed-fs/internal/pipeline"
+	"github.com/satyam709/distributed-fs/storage/pipeline"
+	"github.com/satyam709/distributed-fs/storage/replication"
 	"github.com/satyam709/distributed-fs/storage/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -57,7 +60,10 @@ func newTestServerWith(t *testing.T, meta MetadataClient, r ...Replicator) (pb_s
 
 	lis := bufconn.Listen(bufSize)
 	srv := grpc.NewServer()
-	ss, err := NewStorageServerHandler(ds, nil, meta, "test-node", r...)
+	dialer := replication.NewPeerDialer()
+	t.Cleanup(dialer.CloseAll)
+	stage := pipeline.NewStage(pipeline.StageConfig{NodeID: "test-node"}, ds, dialer, pipeline.NewRegistry(), nil)
+	ss, err := NewStorageServerHandler(ds, nil, meta, "test-node", stage, r...)
 	require.NoError(t, err)
 	pb_storage.RegisterStorageServiceServer(srv, ss)
 
@@ -545,9 +551,33 @@ func TestVerifyChunk_EmptyChunkId(t *testing.T) {
 
 // TestNewStorageServer_NilStore verifies that passing a nil store returns an error.
 func TestNewStorageServer_NilStore(t *testing.T) {
-	_, err := NewStorageServerHandler(nil, nil, nil, "test-node")
+	_, err := NewStorageServerHandler(nil, nil, nil, "test-node", nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "Store must not be nil")
+}
+
+// TestWriteChunk_DelegatesToStage verifies that WriteChunk is served by the
+// pipeline stage.
+func TestWriteChunk_DelegatesToStage(t *testing.T) {
+	client, ds := newTestServer(t)
+	data := []byte("pipelined chunk data")
+	sum := sha256.Sum256(data)
+	h := wire.Header{ChunkID: "chunk-wc", Generation: 1, Size: int64(len(data)), SHA256: sum[:]}
+
+	res, err := wire.Send(context.Background(), client, []wire.Node{{ID: "test-node"}}, h, wire.BytesSource(data), wire.Options{})
+	require.NoError(t, err)
+	require.NoError(t, res.Err())
+	got, err := ds.Verify("chunk-wc")
+	require.NoError(t, err)
+	assert.Equal(t, sum[:], got)
+}
+
+// TestNewStorageServer_NilStage verifies that the pipeline stage is required.
+func TestNewStorageServer_NilStage(t *testing.T) {
+	_, ds := newTestServer(t)
+	_, err := NewStorageServerHandler(ds, nil, nil, "test-node", nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Stage must not be nil")
 }
 
 // ---------------------------------------------------------------------------

@@ -598,6 +598,8 @@ func (s *storageSpec) start(t TB, logger *logging.CLogger, cleanups *[]func()) (
 
 		FullBlockReportInterval: storage.DefaultStorageFullBlockReportInterval,
 		ShutdownTimeout:         5 * time.Second,
+		PipelineWindow:          storage.DefaultStoragePipelineWindow,
+		PipelineAckTimeout:      storage.DefaultStoragePipelineAckTimeout,
 	}
 	for _, opt := range s.opts {
 		opt(&cfg)

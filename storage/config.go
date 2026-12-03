@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/satyam709/distributed-fs/internal/logging"
+	wire "github.com/satyam709/distributed-fs/internal/pipeline"
 )
 
 const (
@@ -29,6 +30,9 @@ const (
 
 	DefaultStorageFullBlockReportInterval = 10 * time.Minute
 	DefaultStorageShutdownTimeout         = 15 * time.Second
+
+	DefaultStoragePipelineWindow     = wire.DefaultWindow
+	DefaultStoragePipelineAckTimeout = wire.DefaultAckTimeout
 )
 
 const (
@@ -49,6 +53,8 @@ const (
 
 	EnvStorageFullBlockReportInterval string = "STORAGE_FULL_BLOCK_REPORT_INTERVAL"
 	EnvStorageShutdownTimeout         string = "STORAGE_SHUTDOWN_TIMEOUT"
+	EnvStoragePipelineWindow          string = "STORAGE_PIPELINE_WINDOW"
+	EnvStoragePipelineAckTimeout      string = "STORAGE_PIPELINE_ACK_TIMEOUT"
 )
 
 type StorageNodeConfig struct {
@@ -80,6 +86,13 @@ type StorageNodeConfig struct {
 	RetryMaxAttempts int           `json:"retry_max_attempts"`
 	RetryBaseBackoff time.Duration `json:"retry_base_backoff"`
 	RetryMaxBackoff  time.Duration `json:"retry_max_backoff"`
+
+	// PipelineWindow is the most WriteChunk packets a pipeline stage holds
+	// received but not yet acked upstream.
+	PipelineWindow int `json:"pipeline_window"`
+	// PipelineAckTimeout is how long a pipeline stage waits for a
+	// downstream ack, and for the next packet from upstream mid-chunk.
+	PipelineAckTimeout time.Duration `json:"pipeline_ack_timeout"`
 }
 
 func DefaultStorageNodeConfig() *StorageNodeConfig {
@@ -138,6 +151,8 @@ func (c *StorageNodeConfig) ApplyJSON(path string) error {
 		RetryMaxAttempts        *int      `json:"retry_max_attempts"`
 		RetryBaseBackoff        *string   `json:"retry_base_backoff"`
 		RetryMaxBackoff         *string   `json:"retry_max_backoff"`
+		PipelineWindow          *int      `json:"pipeline_window"`
+		PipelineAckTimeout      *string   `json:"pipeline_ack_timeout"`
 	}
 
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -167,6 +182,9 @@ func (c *StorageNodeConfig) ApplyJSON(path string) error {
 	}
 	if raw.RetryMaxAttempts != nil {
 		c.RetryMaxAttempts = *raw.RetryMaxAttempts
+	}
+	if raw.PipelineWindow != nil {
+		c.PipelineWindow = *raw.PipelineWindow
 	}
 
 	if raw.Timeout != nil {
@@ -202,6 +220,11 @@ func (c *StorageNodeConfig) ApplyJSON(path string) error {
 	if raw.RetryMaxBackoff != nil {
 		if c.RetryMaxBackoff, err = time.ParseDuration(*raw.RetryMaxBackoff); err != nil {
 			return fmt.Errorf("config: retry_max_backoff: %w", err)
+		}
+	}
+	if raw.PipelineAckTimeout != nil {
+		if c.PipelineAckTimeout, err = time.ParseDuration(*raw.PipelineAckTimeout); err != nil {
+			return fmt.Errorf("config: pipeline_ack_timeout: %w", err)
 		}
 	}
 
@@ -245,6 +268,13 @@ func (c *StorageNodeConfig) ApplyEnv() error {
 			return fmt.Errorf("invalid env var %s: %w", EnvStorageRetryMaxAttempts, err)
 		}
 	}
+	if v := os.Getenv(EnvStoragePipelineWindow); v != "" {
+		parsed, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid env var %s: %w", EnvStoragePipelineWindow, err)
+		}
+		c.PipelineWindow = parsed
+	}
 	if err := c.applyDurationEnv(EnvStorageTimeout, &c.Timeout); err != nil {
 		return err
 	}
@@ -264,6 +294,9 @@ func (c *StorageNodeConfig) ApplyEnv() error {
 		return err
 	}
 	if err := c.applyDurationEnv(EnvStorageRetryMaxBackoff, &c.RetryMaxBackoff); err != nil {
+		return err
+	}
+	if err := c.applyDurationEnv(EnvStoragePipelineAckTimeout, &c.PipelineAckTimeout); err != nil {
 		return err
 	}
 	return nil
@@ -319,6 +352,12 @@ func (c *StorageNodeConfig) Default() {
 	if c.RetryMaxBackoff <= 0 {
 		c.RetryMaxBackoff = DefaultStorageRetryMaxBackoff
 	}
+	if c.PipelineWindow <= 0 {
+		c.PipelineWindow = DefaultStoragePipelineWindow
+	}
+	if c.PipelineAckTimeout <= 0 {
+		c.PipelineAckTimeout = DefaultStoragePipelineAckTimeout
+	}
 }
 
 func (c *StorageNodeConfig) Validate() error {
@@ -355,6 +394,12 @@ func (c *StorageNodeConfig) Validate() error {
 	}
 	if c.ShutdownTimeout <= 0 {
 		return fmt.Errorf("StorageNodeConfig: ShutdownTimeout must be > 0, got %v", c.ShutdownTimeout)
+	}
+	if c.PipelineWindow <= 0 {
+		return fmt.Errorf("StorageNodeConfig: PipelineWindow must be > 0, got %d", c.PipelineWindow)
+	}
+	if c.PipelineAckTimeout <= 0 {
+		return fmt.Errorf("StorageNodeConfig: PipelineAckTimeout must be > 0, got %v", c.PipelineAckTimeout)
 	}
 	return nil
 }

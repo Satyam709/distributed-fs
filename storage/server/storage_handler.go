@@ -14,6 +14,7 @@ import (
 	"github.com/satyam709/distributed-fs/internal/logging"
 	"github.com/satyam709/distributed-fs/storage/chunk"
 	"github.com/satyam709/distributed-fs/storage/corruption"
+	"github.com/satyam709/distributed-fs/storage/pipeline"
 	"github.com/satyam709/distributed-fs/storage/store"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -39,6 +40,8 @@ type StorageServerHandler struct {
 	pb_storage.UnimplementedStorageServiceServer
 	Store      store.Store
 	Replicator Replicator
+	// Stage serves WriteChunk, the pipelined chain-replication write path.
+	Stage      *pipeline.Stage
 	MetaClient MetadataClient
 	NodeID     string
 	corruption *corruption.Handler // takes corrupt replicas found by reads out of service
@@ -46,10 +49,13 @@ type StorageServerHandler struct {
 }
 
 // NewStorageServerHandler creates a StorageServer with a component-scoped logger.
-// Returns an error if s is nil.
-func NewStorageServerHandler(s store.Store, logger *logging.CLogger, metaClient MetadataClient, nodeID string, r ...Replicator) (*StorageServerHandler, error) {
+// Returns an error if s or stage is nil.
+func NewStorageServerHandler(s store.Store, logger *logging.CLogger, metaClient MetadataClient, nodeID string, stage *pipeline.Stage, r ...Replicator) (*StorageServerHandler, error) {
 	if s == nil {
 		return nil, errors.New("StorageServer: Store must not be nil")
+	}
+	if stage == nil {
+		return nil, errors.New("StorageServer: Stage must not be nil")
 	}
 	l := logging.NewCLogger()
 	if logger != nil {
@@ -63,11 +69,17 @@ func NewStorageServerHandler(s store.Store, logger *logging.CLogger, metaClient 
 	return &StorageServerHandler{
 		Store:      s,
 		Replicator: repl,
+		Stage:      stage,
 		MetaClient: metaClient,
 		NodeID:     nodeID,
 		corruption: corruption.NewHandler(s, metaClient, nodeID, l),
 		logger:     l,
 	}, nil
+}
+
+// WriteChunk writes one chunk through a chain of nodes; see pipeline.Stage.
+func (s *StorageServerHandler) WriteChunk(stream grpc.BidiStreamingServer[pb_storage.WritePacket, pb_storage.WriteAck]) error {
+	return s.Stage.Serve(stream)
 }
 
 // PutChunk receives a client-streaming RPC that delivers chunk data in

@@ -293,3 +293,64 @@ func TestValidate_RejectsNonPositiveIntervals(t *testing.T) {
 		})
 	}
 }
+
+func TestPipelineSettings_DefaultsJSONAndEnv(t *testing.T) {
+	t.Setenv(EnvStorageJsonConfigPath, "")
+	cfg, err := LoadConfigDefaultFlow()
+	require.NoError(t, err)
+	assert.Equal(t, 16, cfg.PipelineWindow)
+	assert.Equal(t, 30*time.Second, cfg.PipelineAckTimeout)
+
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	require.NoError(t, os.WriteFile(configPath,
+		[]byte(`{"pipeline_window": 8, "pipeline_ack_timeout": "12s"}`), 0o644))
+	t.Setenv(EnvStorageJsonConfigPath, configPath)
+	cfg, err = LoadConfigDefaultFlow()
+	require.NoError(t, err)
+	assert.Equal(t, 8, cfg.PipelineWindow)
+	assert.Equal(t, 12*time.Second, cfg.PipelineAckTimeout)
+
+	t.Setenv(EnvStoragePipelineWindow, "32")
+	t.Setenv(EnvStoragePipelineAckTimeout, "45s")
+	cfg, err = LoadConfigDefaultFlow()
+	require.NoError(t, err)
+	assert.Equal(t, 32, cfg.PipelineWindow, "env overrides JSON")
+	assert.Equal(t, 45*time.Second, cfg.PipelineAckTimeout)
+}
+
+func TestPipelineSettings_RejectsNonPositive(t *testing.T) {
+	cases := map[string]func(*StorageNodeConfig){
+		"PipelineWindow":     func(c *StorageNodeConfig) { c.PipelineWindow = 0 },
+		"PipelineAckTimeout": func(c *StorageNodeConfig) { c.PipelineAckTimeout = -time.Second },
+	}
+	for field, mutate := range cases {
+		t.Run(field, func(t *testing.T) {
+			cfg := DefaultStorageNodeConfig()
+			mutate(cfg)
+			err := cfg.Validate()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), field)
+		})
+	}
+
+	for env, v := range map[string]string{
+		EnvStoragePipelineWindow:     "-2",
+		EnvStoragePipelineAckTimeout: "0s",
+	} {
+		t.Run(env, func(t *testing.T) {
+			t.Setenv(EnvStorageJsonConfigPath, "")
+			t.Setenv(env, v)
+			_, err := LoadConfigDefaultFlow()
+			assert.Error(t, err)
+		})
+	}
+
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	require.NoError(t, os.WriteFile(configPath, []byte(`{"pipeline_window": 0}`), 0o644))
+	t.Setenv(EnvStorageJsonConfigPath, configPath)
+	_, err := LoadConfigDefaultFlow()
+	assert.Error(t, err, "pipeline_window 0 in JSON must be rejected")
+
+	t.Setenv(EnvStoragePipelineWindow, "many")
+	assert.Error(t, DefaultStorageNodeConfig().ApplyEnv())
+}

@@ -34,6 +34,8 @@ The Storage Node is the data plane component of the distributed file system. It 
 | `STORAGE_RETRY_MAX_ATTEMPTS` | int | `5` | Maximum retry attempts |
 | `STORAGE_RETRY_BASE_BACKOFF` | duration | `100ms` | Initial retry backoff |
 | `STORAGE_RETRY_MAX_BACKOFF` | duration | `5s` | Maximum retry backoff |
+| `STORAGE_PIPELINE_WINDOW` | int | `16` | Most WriteChunk packets a pipeline stage holds received but not yet acked upstream |
+| `STORAGE_PIPELINE_ACK_TIMEOUT` | duration | `30s` | How long a pipeline stage waits for a downstream ack, or mid-chunk for the next upstream packet |
 | `STORAGE_CONFIG` | string | — | Path to JSON config file |
 
 ### JSON Config Example
@@ -53,7 +55,9 @@ The Storage Node is the data plane component of the distributed file system. It 
   "rpc_timeout": "10s",
   "retry_max_attempts": 5,
   "retry_base_backoff": "100ms",
-  "retry_max_backoff": "5s"
+  "retry_max_backoff": "5s",
+  "pipeline_window": 16,
+  "pipeline_ack_timeout": "30s"
 }
 ```
 
