@@ -95,8 +95,12 @@ message VerifyChunkResponse {
   bool is_valid = 2;
 }
 
+/*
+   NodeInfo - a storage node in a write chain
+*/
 message NodeInfo {
   string address = 1;
+  string node_id = 2;
 }
 
 /*
@@ -125,6 +129,128 @@ message ReplicateChunkResponse {
   bytes checksum = 4;
 }
 
+/*
+   WriteChunk protocol (pipelined chain replication)
+
+   The sender opens a WriteChunk stream to the first node of the chain. Each
+   node (stage) writes the chunk locally and forwards every packet to the
+   first node in its downstream list, passing on the rest of the list.
+
+   Stream shape:
+   - The first message is a WriteHeader.
+   - Then come DataPackets with seqno 0, 1, 2, ..., offset equal to the bytes
+     already sent, and 1 <= len(data) <= PacketSize (64 KiB), except on the
+     last packet, which may be empty.
+   - An empty chunk is a single packet with seqno 0, empty data and last=true.
+
+   Acks:
+   - One WriteAck per seqno, in order. It carries the statuses of this node
+     and then of every node downstream, in chain order.
+   - OK on a non-final ack means the node wrote the packet.
+   - OK on the final ack (the seqno of the last packet) means the chunk is
+     committed on that node, and sha256 is set.
+
+   Error acks:
+   - An error ack carries the failing node's own status: ERROR,
+     CHECKSUM_MISMATCH, NO_SPACE, CONFLICT or STALE_GENERATION.
+   - A stage reports UNREACHABLE for its first downstream node when that
+     stream broke or did not ack within AckTimeout.
+   - Before the final packet, nodes upstream of the failure report ABORTED
+     for themselves: they abandon the write because something downstream
+     failed. Nodes downstream of the failure are omitted.
+   - At the final (last) packet every stage still completes its own finalize
+     and reports its true outcome (OK with sha256, or its own failure code),
+     merged with the downstream statuses. It never reports ABORTED there.
+   - After an error ack the sender stops and the stream ends.
+   - Its seqno is the packet in progress, or -1 when the failure preceded
+     data. The sender accepts an error ack whatever its seqno.
+
+   Blame:
+   - ERROR, CHECKSUM_MISMATCH, NO_SPACE, CONFLICT, STALE_GENERATION and
+     UNREACHABLE blame the node they name. OK and ABORTED never do.
+*/
+
+/*
+   WritePacket - one message of a WriteChunk stream: the header first, then
+   data packets
+*/
+message WritePacket {
+  oneof packet {
+    WriteHeader header = 1;
+    DataPacket data = 2;
+  }
+}
+
+/*
+   WriteHeader - describes the chunk and the rest of the chain
+*/
+message WriteHeader {
+  string chunk_id = 1;
+  string file_id = 2;
+  // A newer generation supersedes an older write of the same chunk.
+  uint64 generation = 3;
+  // The nodes after the receiver, in chain order.
+  repeated NodeInfo downstream = 4;
+  int64 expected_size = 5;
+  bytes expected_sha256 = 6;
+}
+
+/*
+   DataPacket - one packet of chunk data
+*/
+message DataPacket {
+  int64 seqno = 1;
+  // Bytes of the chunk sent before this packet.
+  int64 offset = 2;
+  bytes data = 3;
+  // CRC32C (Castagnoli) of data.
+  uint32 crc32c = 4;
+  // Set on the final packet only.
+  bool last = 5;
+}
+
+/*
+   WriteAck - the outcome of one packet on this node and everything downstream
+*/
+message WriteAck {
+  // The acked packet, or -1 for an error before any data.
+  int64 seqno = 1;
+  // This node first, then the downstream nodes in chain order.
+  repeated NodeWriteStatus statuses = 2;
+}
+
+/*
+   NodeWriteStatus - one node's outcome
+*/
+message NodeWriteStatus {
+  string node_id = 1;
+  WriteStatus code = 2;
+  // Set with OK on the final ack.
+  bytes sha256 = 3;
+  string message = 4;
+}
+
+/*
+   WriteStatus - a node's outcome for a packet or chunk
+*/
+enum WriteStatus {
+  WRITE_STATUS_UNSPECIFIED = 0;
+  // The packet was written; on the final ack, the chunk is committed.
+  WRITE_STATUS_OK = 1;
+  // The node abandoned the write because something downstream failed.
+  WRITE_STATUS_ABORTED = 2;
+  WRITE_STATUS_ERROR = 3;
+  WRITE_STATUS_CHECKSUM_MISMATCH = 4;
+  WRITE_STATUS_NO_SPACE = 5;
+  // The chunk is already stored with different content.
+  WRITE_STATUS_CONFLICT = 6;
+  // The node holds a write of the chunk with a newer or equal generation.
+  WRITE_STATUS_STALE_GENERATION = 7;
+  // The upstream stage lost the stream to this node or timed out waiting
+  // for its ack.
+  WRITE_STATUS_UNREACHABLE = 8;
+}
+
 // StorageService (clients → storage nodes)
 service StorageService {
   // stream client -> node
@@ -133,6 +259,11 @@ service StorageService {
   rpc GetChunk(GetChunkRequest) returns (stream GetChunkResponse);
   rpc DeleteChunk(DeleteChunkRequest) returns (stream DeleteChunkResponse);
   rpc VerifyChunk(VerifyChunkRequest) returns (VerifyChunkResponse);
+  // WriteChunk writes one chunk through a chain of nodes (pipelined chain
+  // replication). See WritePacket and WriteAck for the protocol.
+  // buf:lint:ignore RPC_REQUEST_STANDARD_NAME
+  // buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+  rpc WriteChunk(stream WritePacket) returns (stream WriteAck);
 }
 
 // ReplicationService (storage node → storage node, internal only)
