@@ -202,6 +202,10 @@ type CommandCommitChunk struct {
 	Checksum    []byte    `json:"checksum"`
 	Size        int64     `json:"size"` // bytes written
 	CommittedAt time.Time `json:"committed_at"`
+	// MinReplicas, when positive, is the write quorum: the first commit of
+	// an allocated chunk needs at least this many replicas that resolve to
+	// live registered nodes. Re-commits of a complete chunk ignore it.
+	MinReplicas int `json:"min_replicas,omitempty"`
 }
 
 // CommandEvictChunkFromNode removes a node from a chunk's replica list.

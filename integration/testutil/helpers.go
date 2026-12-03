@@ -110,6 +110,11 @@ const (
 	testRepairRescanInterval = 5 * time.Second
 )
 
+// LegacyMinWriteReplicas is the write quorum of test clusters. The tests
+// still upload through PutChunk, whose primary may commit a chunk on itself
+// alone, so the quorum stays 1 until they move to the write pipeline.
+const LegacyMinWriteReplicas = 1
+
 // MetaOption adjusts a metadata node's config before the node is built.
 type MetaOption func(*metadata.NodeConfig)
 
@@ -179,6 +184,7 @@ func StartTestCluster(t TB, numStorage int) *TestCluster {
 		RaftDir:           raftDir,
 		Bootstrap:         true,
 		ReplicationFactor: numStorage,
+		MinWriteReplicas:  LegacyMinWriteReplicas,
 		SuspectTimeout:    3 * time.Second,
 		DeadTimeout:       6 * time.Second,
 		WatcherInterval:   1 * time.Second,
@@ -350,6 +356,7 @@ func StartMultiMetadataCluster(t TB, numNodes int, metaOpts ...MetaOption) *Mult
 			PeerAddrs:         peers,
 			Bootstrap:         i == 0,
 			ReplicationFactor: 3,
+			MinWriteReplicas:  LegacyMinWriteReplicas,
 			SuspectTimeout:    10 * time.Second,
 			DeadTimeout:       30 * time.Second,
 			WatcherInterval:   5 * time.Second,
@@ -673,6 +680,7 @@ func BuildMetaConfig(nodeID, raftAddr, raftDir string, bootstrap bool, replicati
 		RaftDir:           raftDir,
 		Bootstrap:         bootstrap,
 		ReplicationFactor: replicationFactor,
+		MinWriteReplicas:  LegacyMinWriteReplicas,
 		SuspectTimeout:    suspectTimeout,
 		DeadTimeout:       deadTimeout,
 		WatcherInterval:   watcherInterval,

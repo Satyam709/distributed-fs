@@ -52,6 +52,7 @@ func newSingleNodeHandler(t *testing.T) *MetadataServiceHandler {
 		TargetPlacement:   placement.MostFreeSpaceStrategy{},
 		Logger:            logger,
 		ReplicationFactor: 1,
+		MinWriteReplicas:  1,
 	})
 }
 
@@ -418,4 +419,52 @@ func TestDeleteFile_TwiceSucceeds(t *testing.T) {
 	file, err := h.deps.FSM.GetFile(id)
 	require.NoError(t, err)
 	assert.Equal(t, fsm.FileStatusDeleted, file.Status)
+}
+
+// newQuorumHandler is newSingleNodeHandler with replication factor rf and
+// write quorum w.
+func newQuorumHandler(t *testing.T, rf, w int) *MetadataServiceHandler {
+	t.Helper()
+	h := newSingleNodeHandler(t)
+	h.deps.ReplicationFactor = rf
+	h.deps.MinWriteReplicas = w
+	return h
+}
+
+func TestCreateFile_PartialPlacementAtLeastW(t *testing.T) {
+	h := newQuorumHandler(t, 3, 2)
+	registerNode(t, h, "node-a", "10.0.0.1:4000")
+	registerNode(t, h, "node-b", "10.0.0.2:4000")
+	const cs = 64 * 1024
+
+	resp, err := h.CreateFile(context.Background(), &pb.CreateFileRequest{
+		FileId: "id-p", FileName: "p", FileSize: 2 * cs, ChunkSize: cs, ChunkIds: []string{"ck-p1", "ck-p2"},
+	})
+
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, resp.MinWriteReplicas)
+	assert.EqualValues(t, 3, resp.ReplicationFactor)
+	require.Len(t, resp.Placements, 2)
+	for _, p := range resp.Placements {
+		ids := []string{p.Primary.NodeId}
+		for _, r := range p.Replicas {
+			ids = append(ids, r.NodeId)
+		}
+		assert.ElementsMatch(t, []string{"node-a", "node-b"}, ids, "chunk %s", p.ChunkId)
+	}
+}
+
+func TestCreateFile_BelowWResourceExhausted(t *testing.T) {
+	h := newQuorumHandler(t, 3, 2)
+	registerNode(t, h, "node-a", "10.0.0.1:4000")
+
+	_, err := h.CreateFile(context.Background(), &pb.CreateFileRequest{
+		FileId: "id-w", FileName: "w", FileSize: 10, ChunkSize: 64 * 1024, ChunkIds: []string{"ck-w"},
+	})
+
+	assert.Equal(t, codes.ResourceExhausted, status.Code(err))
+	assert.ErrorContains(t, err, "have 1")
+	assert.ErrorContains(t, err, "need 2")
+	_, getErr := h.deps.FSM.GetFile("id-w")
+	assert.ErrorIs(t, getErr, fsm.ErrFileNotFound, "no file is created")
 }

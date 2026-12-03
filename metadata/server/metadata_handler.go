@@ -35,6 +35,10 @@ type HandlerDeps struct {
 	TargetPlacement   placement.PlacementStrategy
 	Logger            *logging.CLogger
 	ReplicationFactor int
+	// MinWriteReplicas is the write quorum W: the fewest confirmed replicas
+	// a chunk commit needs, and the fewest placed nodes an upload starts
+	// with. 1 <= W <= ReplicationFactor (config validation enforces it).
+	MinWriteReplicas int
 	// DeleteBatchLimit caps the chunk deletions one heartbeat response
 	// carries. Must be positive (config validation enforces it).
 	DeleteBatchLimit int

@@ -373,3 +373,38 @@ func TestReplicaView_Classification(t *testing.T) {
 	_, err = m.ReplicaView("ghost")
 	assert.ErrorIs(t, err, ErrChunkNotFound)
 }
+
+func TestCommitChunk_RejectsBelowMinReplicas(t *testing.T) {
+	m := newTestFSM(t)
+	seedNode(t, m, "a", "a:1")
+	seedFile(t, m, "f1", "a.bin", []string{"ck-1"})
+
+	err := m.handleCmdCommitChunk(CommandCommitChunk{
+		ChunkID: "ck-1", FileID: "f1", NodeIDs: []string{"a"}, Checksum: []byte{1}, MinReplicas: 2,
+	})
+
+	require.ErrorIs(t, err, ErrTooFewReplicas)
+	c, _ := m.GetChunk("ck-1")
+	assert.Equal(t, ChunkStatusAllocated, c.Status)
+	assert.Empty(t, c.Replicas)
+	assert.Empty(t, c.Checksum)
+}
+
+func TestCommitChunk_MinReplicasIgnoredOnRecommit(t *testing.T) {
+	m := newTestFSM(t)
+	for _, id := range []string{"a", "b", "c"} {
+		seedNode(t, m, id, id+":1")
+	}
+	seedFile(t, m, "f1", "a.bin", []string{"ck-1"})
+	require.NoError(t, m.handleCmdCommitChunk(CommandCommitChunk{
+		ChunkID: "ck-1", FileID: "f1", NodeIDs: []string{"a", "b"}, Checksum: []byte{1}, MinReplicas: 2,
+	}))
+
+	require.NoError(t, m.handleCmdCommitChunk(CommandCommitChunk{
+		ChunkID: "ck-1", FileID: "f1", NodeIDs: []string{"c"}, Checksum: []byte{1}, MinReplicas: 2,
+	}))
+
+	c, _ := m.GetChunk("ck-1")
+	assert.Equal(t, ChunkStatusComplete, c.Status)
+	assert.Equal(t, []string{"a", "b", "c"}, c.Replicas)
+}

@@ -168,6 +168,9 @@ var (
 	ErrCommitConflict = errors.New("already committed with different contents")
 	// ErrChunkNotCommittable: the chunk's status (e.g. lost) forbids a commit.
 	ErrChunkNotCommittable = errors.New("chunk cannot be committed in its current state")
+	// ErrTooFewReplicas: the first commit of a chunk resolved to fewer
+	// replicas than CommandCommitChunk.MinReplicas.
+	ErrTooFewReplicas = errors.New("too few replicas to commit the chunk")
 	// ErrRepairJobConflict: a conditional CmdUpdateRepairJob found the job
 	// in a status other than its FromStatus.
 	ErrRepairJobConflict = errors.New("repair job is not in the expected status")
@@ -858,6 +861,10 @@ func (mfsm *MetadataFSM) purgeDeletedFileLocked(fileID string) {
 // leaves the chunk untouched. Replica entries that resolve to no registered
 // node are dropped.
 //
+// The first commit of an allocated chunk is rejected with ErrTooFewReplicas,
+// changing nothing, when fewer than MinReplicas replicas remain once the
+// unresolvable entries are dropped.
+//
 // A commit to a deleting chunk returns ErrFileNotFound, but still unions
 // the committers into the replica list so their copies are deleted too.
 //
@@ -885,6 +892,10 @@ func (mfsm *MetadataFSM) handleCmdCommitChunk(req CommandCommitChunk) error {
 
 	switch chunk.Status {
 	case ChunkStatusAllocated:
+		if req.MinReplicas > 0 && len(replicas) < req.MinReplicas {
+			return fmt.Errorf("cmdCommitChunk: %w: chunk %s has %d, needs %d",
+				ErrTooFewReplicas, req.ChunkID, len(replicas), req.MinReplicas)
+		}
 		chunk.Status = ChunkStatusComplete
 		chunk.Checksum = slices.Clone(req.Checksum)
 		chunk.Size = req.Size

@@ -45,6 +45,8 @@ func proposeErrorCode(err error) codes.Code {
 		errors.Is(err, fsm.ErrDuplicateChunkID), errors.Is(err, fsm.ErrFileSizeMismatch),
 		errors.Is(err, fsm.ErrChunkFileMismatch):
 		return codes.InvalidArgument
+	case errors.Is(err, fsm.ErrTooFewReplicas):
+		return codes.ResourceExhausted
 	case errors.Is(err, fsm.ErrChunksIncomplete), errors.Is(err, fsm.ErrChunkNotCommittable):
 		return codes.Aborted
 	default:

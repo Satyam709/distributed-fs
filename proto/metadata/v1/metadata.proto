@@ -24,6 +24,10 @@ service MetadataService {
   rpc CommitChunk(CommitChunkRequest) returns (CommitChunkResponse);
   rpc GetChunkLocations(GetChunkLocationsRequest) returns (GetChunkLocationsResponse);
   rpc ReportCorruption(ReportCorruptionRequest) returns (ReportCorruptionResponse);
+  // ReplacePipelineNode picks live nodes for a chunk of a file that is still
+  // being uploaded, skipping exclude_node_ids, so a client can rebuild a
+  // write pipeline after a node fails. It changes no state.
+  rpc ReplacePipelineNode(ReplacePipelineNodeRequest) returns (ReplacePipelineNodeResponse);
 
   rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
   rpc DeregisterNode(DeregisterNodeRequest) returns (DeregisterNodeResponse);
@@ -44,11 +48,16 @@ message CreateFileRequest {
 message CreateFileResponse {
   string file_id = 1;
   repeated ChunkPlacement placements = 2; // one per chunk
+  // A chunk commit needs at least min_write_replicas confirmed nodes. A
+  // placement may hold fewer than replication_factor nodes, but never fewer
+  // than min_write_replicas.
+  int32 min_write_replicas = 3;
+  int32 replication_factor = 4;
 }
 
 //ChunkPlacement in CreateFileResponse — returns both primary and replica
-// nodes so the client knows exactly where to write each chunk without a second RPC call
-
+// nodes so the client knows exactly where to write each chunk without a second RPC call.
+// The write pipeline order is primary followed by replicas.
 message ChunkPlacement {
   string chunk_id = 1;
   NodeInfo primary = 2; // write here first
@@ -124,6 +133,19 @@ message ReportCorruptionRequest {
 
 message ReportCorruptionResponse {
   bool success = 1;
+}
+
+message ReplacePipelineNodeRequest {
+  string chunk_id = 1;
+  string file_id = 2; // must own chunk_id
+  repeated string exclude_node_ids = 3; // nodes the new pipeline must not use
+  int32 count = 4; // nodes wanted, capped at the replication factor; <= 0 means the replication factor
+}
+
+message ReplacePipelineNodeResponse {
+  repeated NodeInfo nodes = 1; // may hold fewer than count nodes
+  int32 min_write_replicas = 2;
+  int32 replication_factor = 3;
 }
 
 message RegisterNodeRequest {

@@ -99,11 +99,16 @@ func (x *CreateFileRequest) GetChunkIds() []string {
 
 // returns placement map - where to write each chunk
 type CreateFileResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	FileId        string                 `protobuf:"bytes,1,opt,name=file_id,json=fileId,proto3" json:"file_id,omitempty"`
-	Placements    []*ChunkPlacement      `protobuf:"bytes,2,rep,name=placements,proto3" json:"placements,omitempty"` // one per chunk
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	FileId     string                 `protobuf:"bytes,1,opt,name=file_id,json=fileId,proto3" json:"file_id,omitempty"`
+	Placements []*ChunkPlacement      `protobuf:"bytes,2,rep,name=placements,proto3" json:"placements,omitempty"` // one per chunk
+	// A chunk commit needs at least min_write_replicas confirmed nodes. A
+	// placement may hold fewer than replication_factor nodes, but never fewer
+	// than min_write_replicas.
+	MinWriteReplicas  int32 `protobuf:"varint,3,opt,name=min_write_replicas,json=minWriteReplicas,proto3" json:"min_write_replicas,omitempty"`
+	ReplicationFactor int32 `protobuf:"varint,4,opt,name=replication_factor,json=replicationFactor,proto3" json:"replication_factor,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *CreateFileResponse) Reset() {
@@ -150,6 +155,23 @@ func (x *CreateFileResponse) GetPlacements() []*ChunkPlacement {
 	return nil
 }
 
+func (x *CreateFileResponse) GetMinWriteReplicas() int32 {
+	if x != nil {
+		return x.MinWriteReplicas
+	}
+	return 0
+}
+
+func (x *CreateFileResponse) GetReplicationFactor() int32 {
+	if x != nil {
+		return x.ReplicationFactor
+	}
+	return 0
+}
+
+// ChunkPlacement in CreateFileResponse — returns both primary and replica
+// nodes so the client knows exactly where to write each chunk without a second RPC call.
+// The write pipeline order is primary followed by replicas.
 type ChunkPlacement struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	ChunkId       string                 `protobuf:"bytes,1,opt,name=chunk_id,json=chunkId,proto3" json:"chunk_id,omitempty"`
@@ -958,6 +980,134 @@ func (x *ReportCorruptionResponse) GetSuccess() bool {
 	return false
 }
 
+type ReplacePipelineNodeRequest struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	ChunkId        string                 `protobuf:"bytes,1,opt,name=chunk_id,json=chunkId,proto3" json:"chunk_id,omitempty"`
+	FileId         string                 `protobuf:"bytes,2,opt,name=file_id,json=fileId,proto3" json:"file_id,omitempty"`                           // must own chunk_id
+	ExcludeNodeIds []string               `protobuf:"bytes,3,rep,name=exclude_node_ids,json=excludeNodeIds,proto3" json:"exclude_node_ids,omitempty"` // nodes the new pipeline must not use
+	Count          int32                  `protobuf:"varint,4,opt,name=count,proto3" json:"count,omitempty"`                                          // nodes wanted, capped at the replication factor; <= 0 means the replication factor
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ReplacePipelineNodeRequest) Reset() {
+	*x = ReplacePipelineNodeRequest{}
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReplacePipelineNodeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReplacePipelineNodeRequest) ProtoMessage() {}
+
+func (x *ReplacePipelineNodeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReplacePipelineNodeRequest.ProtoReflect.Descriptor instead.
+func (*ReplacePipelineNodeRequest) Descriptor() ([]byte, []int) {
+	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *ReplacePipelineNodeRequest) GetChunkId() string {
+	if x != nil {
+		return x.ChunkId
+	}
+	return ""
+}
+
+func (x *ReplacePipelineNodeRequest) GetFileId() string {
+	if x != nil {
+		return x.FileId
+	}
+	return ""
+}
+
+func (x *ReplacePipelineNodeRequest) GetExcludeNodeIds() []string {
+	if x != nil {
+		return x.ExcludeNodeIds
+	}
+	return nil
+}
+
+func (x *ReplacePipelineNodeRequest) GetCount() int32 {
+	if x != nil {
+		return x.Count
+	}
+	return 0
+}
+
+type ReplacePipelineNodeResponse struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	Nodes             []*NodeInfo            `protobuf:"bytes,1,rep,name=nodes,proto3" json:"nodes,omitempty"` // may hold fewer than count nodes
+	MinWriteReplicas  int32                  `protobuf:"varint,2,opt,name=min_write_replicas,json=minWriteReplicas,proto3" json:"min_write_replicas,omitempty"`
+	ReplicationFactor int32                  `protobuf:"varint,3,opt,name=replication_factor,json=replicationFactor,proto3" json:"replication_factor,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *ReplacePipelineNodeResponse) Reset() {
+	*x = ReplacePipelineNodeResponse{}
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReplacePipelineNodeResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReplacePipelineNodeResponse) ProtoMessage() {}
+
+func (x *ReplacePipelineNodeResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReplacePipelineNodeResponse.ProtoReflect.Descriptor instead.
+func (*ReplacePipelineNodeResponse) Descriptor() ([]byte, []int) {
+	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *ReplacePipelineNodeResponse) GetNodes() []*NodeInfo {
+	if x != nil {
+		return x.Nodes
+	}
+	return nil
+}
+
+func (x *ReplacePipelineNodeResponse) GetMinWriteReplicas() int32 {
+	if x != nil {
+		return x.MinWriteReplicas
+	}
+	return 0
+}
+
+func (x *ReplacePipelineNodeResponse) GetReplicationFactor() int32 {
+	if x != nil {
+		return x.ReplicationFactor
+	}
+	return 0
+}
+
 type RegisterNodeRequest struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	NodeId    string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
@@ -975,7 +1125,7 @@ type RegisterNodeRequest struct {
 
 func (x *RegisterNodeRequest) Reset() {
 	*x = RegisterNodeRequest{}
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[18]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -987,7 +1137,7 @@ func (x *RegisterNodeRequest) String() string {
 func (*RegisterNodeRequest) ProtoMessage() {}
 
 func (x *RegisterNodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[18]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1000,7 +1150,7 @@ func (x *RegisterNodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegisterNodeRequest.ProtoReflect.Descriptor instead.
 func (*RegisterNodeRequest) Descriptor() ([]byte, []int) {
-	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{18}
+	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *RegisterNodeRequest) GetNodeId() string {
@@ -1047,7 +1197,7 @@ type RegisterNodeResponse struct {
 
 func (x *RegisterNodeResponse) Reset() {
 	*x = RegisterNodeResponse{}
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[19]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1059,7 +1209,7 @@ func (x *RegisterNodeResponse) String() string {
 func (*RegisterNodeResponse) ProtoMessage() {}
 
 func (x *RegisterNodeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[19]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1072,7 +1222,7 @@ func (x *RegisterNodeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegisterNodeResponse.ProtoReflect.Descriptor instead.
 func (*RegisterNodeResponse) Descriptor() ([]byte, []int) {
-	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{19}
+	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *RegisterNodeResponse) GetNodeId() string {
@@ -1091,7 +1241,7 @@ type DeregisterNodeRequest struct {
 
 func (x *DeregisterNodeRequest) Reset() {
 	*x = DeregisterNodeRequest{}
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[20]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1103,7 +1253,7 @@ func (x *DeregisterNodeRequest) String() string {
 func (*DeregisterNodeRequest) ProtoMessage() {}
 
 func (x *DeregisterNodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[20]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1116,7 +1266,7 @@ func (x *DeregisterNodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeregisterNodeRequest.ProtoReflect.Descriptor instead.
 func (*DeregisterNodeRequest) Descriptor() ([]byte, []int) {
-	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{20}
+	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *DeregisterNodeRequest) GetNodeId() string {
@@ -1135,7 +1285,7 @@ type DeregisterNodeResponse struct {
 
 func (x *DeregisterNodeResponse) Reset() {
 	*x = DeregisterNodeResponse{}
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[21]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1147,7 +1297,7 @@ func (x *DeregisterNodeResponse) String() string {
 func (*DeregisterNodeResponse) ProtoMessage() {}
 
 func (x *DeregisterNodeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[21]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1160,7 +1310,7 @@ func (x *DeregisterNodeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeregisterNodeResponse.ProtoReflect.Descriptor instead.
 func (*DeregisterNodeResponse) Descriptor() ([]byte, []int) {
-	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{21}
+	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *DeregisterNodeResponse) GetSuccess() bool {
@@ -1193,7 +1343,7 @@ type HeartbeatRequest struct {
 
 func (x *HeartbeatRequest) Reset() {
 	*x = HeartbeatRequest{}
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[22]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1205,7 +1355,7 @@ func (x *HeartbeatRequest) String() string {
 func (*HeartbeatRequest) ProtoMessage() {}
 
 func (x *HeartbeatRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[22]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1218,7 +1368,7 @@ func (x *HeartbeatRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeartbeatRequest.ProtoReflect.Descriptor instead.
 func (*HeartbeatRequest) Descriptor() ([]byte, []int) {
-	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{22}
+	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *HeartbeatRequest) GetNodeId() string {
@@ -1295,7 +1445,7 @@ type HeartbeatResponse struct {
 
 func (x *HeartbeatResponse) Reset() {
 	*x = HeartbeatResponse{}
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[23]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1307,7 +1457,7 @@ func (x *HeartbeatResponse) String() string {
 func (*HeartbeatResponse) ProtoMessage() {}
 
 func (x *HeartbeatResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[23]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1320,7 +1470,7 @@ func (x *HeartbeatResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeartbeatResponse.ProtoReflect.Descriptor instead.
 func (*HeartbeatResponse) Descriptor() ([]byte, []int) {
-	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{23}
+	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *HeartbeatResponse) GetRepairJobs() []*RepairInstruction {
@@ -1368,7 +1518,7 @@ type RepairInstruction struct {
 
 func (x *RepairInstruction) Reset() {
 	*x = RepairInstruction{}
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[24]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1380,7 +1530,7 @@ func (x *RepairInstruction) String() string {
 func (*RepairInstruction) ProtoMessage() {}
 
 func (x *RepairInstruction) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[24]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1393,7 +1543,7 @@ func (x *RepairInstruction) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RepairInstruction.ProtoReflect.Descriptor instead.
 func (*RepairInstruction) Descriptor() ([]byte, []int) {
-	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{24}
+	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *RepairInstruction) GetJobId() string {
@@ -1470,7 +1620,7 @@ type ReportRepairResultRequest struct {
 
 func (x *ReportRepairResultRequest) Reset() {
 	*x = ReportRepairResultRequest{}
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[25]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1482,7 +1632,7 @@ func (x *ReportRepairResultRequest) String() string {
 func (*ReportRepairResultRequest) ProtoMessage() {}
 
 func (x *ReportRepairResultRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[25]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1495,7 +1645,7 @@ func (x *ReportRepairResultRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportRepairResultRequest.ProtoReflect.Descriptor instead.
 func (*ReportRepairResultRequest) Descriptor() ([]byte, []int) {
-	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{25}
+	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *ReportRepairResultRequest) GetJobId() string {
@@ -1549,7 +1699,7 @@ type ReportRepairResultResponse struct {
 
 func (x *ReportRepairResultResponse) Reset() {
 	*x = ReportRepairResultResponse{}
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[26]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1561,7 +1711,7 @@ func (x *ReportRepairResultResponse) String() string {
 func (*ReportRepairResultResponse) ProtoMessage() {}
 
 func (x *ReportRepairResultResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[26]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1574,7 +1724,7 @@ func (x *ReportRepairResultResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportRepairResultResponse.ProtoReflect.Descriptor instead.
 func (*ReportRepairResultResponse) Descriptor() ([]byte, []int) {
-	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{26}
+	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *ReportRepairResultResponse) GetSuccess() bool {
@@ -1600,7 +1750,7 @@ type FileInfo struct {
 
 func (x *FileInfo) Reset() {
 	*x = FileInfo{}
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[27]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1612,7 +1762,7 @@ func (x *FileInfo) String() string {
 func (*FileInfo) ProtoMessage() {}
 
 func (x *FileInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[27]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1625,7 +1775,7 @@ func (x *FileInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FileInfo.ProtoReflect.Descriptor instead.
 func (*FileInfo) Descriptor() ([]byte, []int) {
-	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{27}
+	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *FileInfo) GetFileId() string {
@@ -1699,7 +1849,7 @@ type ChunkInfo struct {
 
 func (x *ChunkInfo) Reset() {
 	*x = ChunkInfo{}
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[28]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1711,7 +1861,7 @@ func (x *ChunkInfo) String() string {
 func (*ChunkInfo) ProtoMessage() {}
 
 func (x *ChunkInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[28]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1724,7 +1874,7 @@ func (x *ChunkInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChunkInfo.ProtoReflect.Descriptor instead.
 func (*ChunkInfo) Descriptor() ([]byte, []int) {
-	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{28}
+	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *ChunkInfo) GetChunkId() string {
@@ -1787,7 +1937,7 @@ type NodeInfo struct {
 
 func (x *NodeInfo) Reset() {
 	*x = NodeInfo{}
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[29]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1799,7 +1949,7 @@ func (x *NodeInfo) String() string {
 func (*NodeInfo) ProtoMessage() {}
 
 func (x *NodeInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[29]
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1812,7 +1962,7 @@ func (x *NodeInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeInfo.ProtoReflect.Descriptor instead.
 func (*NodeInfo) Descriptor() ([]byte, []int) {
-	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{29}
+	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *NodeInfo) GetNodeId() string {
@@ -1847,12 +1997,14 @@ const file_proto_metadata_v1_metadata_proto_rawDesc = "" +
 	"\tfile_size\x18\x03 \x01(\x03R\bfileSize\x12\x1d\n" +
 	"\n" +
 	"chunk_size\x18\x04 \x01(\x03R\tchunkSize\x12\x1b\n" +
-	"\tchunk_ids\x18\x05 \x03(\tR\bchunkIds\"p\n" +
+	"\tchunk_ids\x18\x05 \x03(\tR\bchunkIds\"\xcd\x01\n" +
 	"\x12CreateFileResponse\x12\x17\n" +
 	"\afile_id\x18\x01 \x01(\tR\x06fileId\x12A\n" +
 	"\n" +
 	"placements\x18\x02 \x03(\v2!.proto.metadata.v1.ChunkPlacementR\n" +
-	"placements\"\x9b\x01\n" +
+	"placements\x12,\n" +
+	"\x12min_write_replicas\x18\x03 \x01(\x05R\x10minWriteReplicas\x12-\n" +
+	"\x12replication_factor\x18\x04 \x01(\x05R\x11replicationFactor\"\x9b\x01\n" +
 	"\x0eChunkPlacement\x12\x19\n" +
 	"\bchunk_id\x18\x01 \x01(\tR\achunkId\x125\n" +
 	"\aprimary\x18\x02 \x01(\v2\x1b.proto.metadata.v1.NodeInfoR\aprimary\x127\n" +
@@ -1899,7 +2051,16 @@ const file_proto_metadata_v1_metadata_proto_rawDesc = "" +
 	"\vreporter_id\x18\x02 \x01(\tR\n" +
 	"reporterId\"4\n" +
 	"\x18ReportCorruptionResponse\x12\x18\n" +
-	"\asuccess\x18\x01 \x01(\bR\asuccess\"\xb3\x01\n" +
+	"\asuccess\x18\x01 \x01(\bR\asuccess\"\x90\x01\n" +
+	"\x1aReplacePipelineNodeRequest\x12\x19\n" +
+	"\bchunk_id\x18\x01 \x01(\tR\achunkId\x12\x17\n" +
+	"\afile_id\x18\x02 \x01(\tR\x06fileId\x12(\n" +
+	"\x10exclude_node_ids\x18\x03 \x03(\tR\x0eexcludeNodeIds\x12\x14\n" +
+	"\x05count\x18\x04 \x01(\x05R\x05count\"\xad\x01\n" +
+	"\x1bReplacePipelineNodeResponse\x121\n" +
+	"\x05nodes\x18\x01 \x03(\v2\x1b.proto.metadata.v1.NodeInfoR\x05nodes\x12,\n" +
+	"\x12min_write_replicas\x18\x02 \x01(\x05R\x10minWriteReplicas\x12-\n" +
+	"\x12replication_factor\x18\x03 \x01(\x05R\x11replicationFactor\"\xb3\x01\n" +
 	"\x13RegisterNodeRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aaddress\x18\x02 \x01(\tR\aaddress\x12\x1d\n" +
@@ -1976,7 +2137,8 @@ const file_proto_metadata_v1_metadata_proto_rawDesc = "" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aaddress\x18\x02 \x01(\tR\aaddress\x12\x1d\n" +
 	"\n" +
-	"free_space\x18\x03 \x01(\x03R\tfreeSpace2\xee\t\n" +
+	"free_space\x18\x03 \x01(\x03R\tfreeSpace2\xe4\n" +
+	"\n" +
 	"\x0fMetadataService\x12Y\n" +
 	"\n" +
 	"CreateFile\x12$.proto.metadata.v1.CreateFileRequest\x1a%.proto.metadata.v1.CreateFileResponse\x12P\n" +
@@ -1989,7 +2151,8 @@ const file_proto_metadata_v1_metadata_proto_rawDesc = "" +
 	"CommitFile\x12$.proto.metadata.v1.CommitFileRequest\x1a%.proto.metadata.v1.CommitFileResponse\x12\\\n" +
 	"\vCommitChunk\x12%.proto.metadata.v1.CommitChunkRequest\x1a&.proto.metadata.v1.CommitChunkResponse\x12n\n" +
 	"\x11GetChunkLocations\x12+.proto.metadata.v1.GetChunkLocationsRequest\x1a,.proto.metadata.v1.GetChunkLocationsResponse\x12k\n" +
-	"\x10ReportCorruption\x12*.proto.metadata.v1.ReportCorruptionRequest\x1a+.proto.metadata.v1.ReportCorruptionResponse\x12_\n" +
+	"\x10ReportCorruption\x12*.proto.metadata.v1.ReportCorruptionRequest\x1a+.proto.metadata.v1.ReportCorruptionResponse\x12t\n" +
+	"\x13ReplacePipelineNode\x12-.proto.metadata.v1.ReplacePipelineNodeRequest\x1a..proto.metadata.v1.ReplacePipelineNodeResponse\x12_\n" +
 	"\fRegisterNode\x12&.proto.metadata.v1.RegisterNodeRequest\x1a'.proto.metadata.v1.RegisterNodeResponse\x12e\n" +
 	"\x0eDeregisterNode\x12(.proto.metadata.v1.DeregisterNodeRequest\x1a).proto.metadata.v1.DeregisterNodeResponse\x12V\n" +
 	"\tHeartbeat\x12#.proto.metadata.v1.HeartbeatRequest\x1a$.proto.metadata.v1.HeartbeatResponse\x12q\n" +
@@ -2007,79 +2170,84 @@ func file_proto_metadata_v1_metadata_proto_rawDescGZIP() []byte {
 	return file_proto_metadata_v1_metadata_proto_rawDescData
 }
 
-var file_proto_metadata_v1_metadata_proto_msgTypes = make([]protoimpl.MessageInfo, 30)
+var file_proto_metadata_v1_metadata_proto_msgTypes = make([]protoimpl.MessageInfo, 32)
 var file_proto_metadata_v1_metadata_proto_goTypes = []any{
-	(*CreateFileRequest)(nil),          // 0: proto.metadata.v1.CreateFileRequest
-	(*CreateFileResponse)(nil),         // 1: proto.metadata.v1.CreateFileResponse
-	(*ChunkPlacement)(nil),             // 2: proto.metadata.v1.ChunkPlacement
-	(*GetFileRequest)(nil),             // 3: proto.metadata.v1.GetFileRequest
-	(*GetFileResponse)(nil),            // 4: proto.metadata.v1.GetFileResponse
-	(*StatFileRequest)(nil),            // 5: proto.metadata.v1.StatFileRequest
-	(*DeleteFileRequest)(nil),          // 6: proto.metadata.v1.DeleteFileRequest
-	(*DeleteFileResponse)(nil),         // 7: proto.metadata.v1.DeleteFileResponse
-	(*CommitFileRequest)(nil),          // 8: proto.metadata.v1.CommitFileRequest
-	(*CommitFileResponse)(nil),         // 9: proto.metadata.v1.CommitFileResponse
-	(*ListFilesRequest)(nil),           // 10: proto.metadata.v1.ListFilesRequest
-	(*ListFilesResponse)(nil),          // 11: proto.metadata.v1.ListFilesResponse
-	(*CommitChunkRequest)(nil),         // 12: proto.metadata.v1.CommitChunkRequest
-	(*CommitChunkResponse)(nil),        // 13: proto.metadata.v1.CommitChunkResponse
-	(*GetChunkLocationsRequest)(nil),   // 14: proto.metadata.v1.GetChunkLocationsRequest
-	(*GetChunkLocationsResponse)(nil),  // 15: proto.metadata.v1.GetChunkLocationsResponse
-	(*ReportCorruptionRequest)(nil),    // 16: proto.metadata.v1.ReportCorruptionRequest
-	(*ReportCorruptionResponse)(nil),   // 17: proto.metadata.v1.ReportCorruptionResponse
-	(*RegisterNodeRequest)(nil),        // 18: proto.metadata.v1.RegisterNodeRequest
-	(*RegisterNodeResponse)(nil),       // 19: proto.metadata.v1.RegisterNodeResponse
-	(*DeregisterNodeRequest)(nil),      // 20: proto.metadata.v1.DeregisterNodeRequest
-	(*DeregisterNodeResponse)(nil),     // 21: proto.metadata.v1.DeregisterNodeResponse
-	(*HeartbeatRequest)(nil),           // 22: proto.metadata.v1.HeartbeatRequest
-	(*HeartbeatResponse)(nil),          // 23: proto.metadata.v1.HeartbeatResponse
-	(*RepairInstruction)(nil),          // 24: proto.metadata.v1.RepairInstruction
-	(*ReportRepairResultRequest)(nil),  // 25: proto.metadata.v1.ReportRepairResultRequest
-	(*ReportRepairResultResponse)(nil), // 26: proto.metadata.v1.ReportRepairResultResponse
-	(*FileInfo)(nil),                   // 27: proto.metadata.v1.FileInfo
-	(*ChunkInfo)(nil),                  // 28: proto.metadata.v1.ChunkInfo
-	(*NodeInfo)(nil),                   // 29: proto.metadata.v1.NodeInfo
+	(*CreateFileRequest)(nil),           // 0: proto.metadata.v1.CreateFileRequest
+	(*CreateFileResponse)(nil),          // 1: proto.metadata.v1.CreateFileResponse
+	(*ChunkPlacement)(nil),              // 2: proto.metadata.v1.ChunkPlacement
+	(*GetFileRequest)(nil),              // 3: proto.metadata.v1.GetFileRequest
+	(*GetFileResponse)(nil),             // 4: proto.metadata.v1.GetFileResponse
+	(*StatFileRequest)(nil),             // 5: proto.metadata.v1.StatFileRequest
+	(*DeleteFileRequest)(nil),           // 6: proto.metadata.v1.DeleteFileRequest
+	(*DeleteFileResponse)(nil),          // 7: proto.metadata.v1.DeleteFileResponse
+	(*CommitFileRequest)(nil),           // 8: proto.metadata.v1.CommitFileRequest
+	(*CommitFileResponse)(nil),          // 9: proto.metadata.v1.CommitFileResponse
+	(*ListFilesRequest)(nil),            // 10: proto.metadata.v1.ListFilesRequest
+	(*ListFilesResponse)(nil),           // 11: proto.metadata.v1.ListFilesResponse
+	(*CommitChunkRequest)(nil),          // 12: proto.metadata.v1.CommitChunkRequest
+	(*CommitChunkResponse)(nil),         // 13: proto.metadata.v1.CommitChunkResponse
+	(*GetChunkLocationsRequest)(nil),    // 14: proto.metadata.v1.GetChunkLocationsRequest
+	(*GetChunkLocationsResponse)(nil),   // 15: proto.metadata.v1.GetChunkLocationsResponse
+	(*ReportCorruptionRequest)(nil),     // 16: proto.metadata.v1.ReportCorruptionRequest
+	(*ReportCorruptionResponse)(nil),    // 17: proto.metadata.v1.ReportCorruptionResponse
+	(*ReplacePipelineNodeRequest)(nil),  // 18: proto.metadata.v1.ReplacePipelineNodeRequest
+	(*ReplacePipelineNodeResponse)(nil), // 19: proto.metadata.v1.ReplacePipelineNodeResponse
+	(*RegisterNodeRequest)(nil),         // 20: proto.metadata.v1.RegisterNodeRequest
+	(*RegisterNodeResponse)(nil),        // 21: proto.metadata.v1.RegisterNodeResponse
+	(*DeregisterNodeRequest)(nil),       // 22: proto.metadata.v1.DeregisterNodeRequest
+	(*DeregisterNodeResponse)(nil),      // 23: proto.metadata.v1.DeregisterNodeResponse
+	(*HeartbeatRequest)(nil),            // 24: proto.metadata.v1.HeartbeatRequest
+	(*HeartbeatResponse)(nil),           // 25: proto.metadata.v1.HeartbeatResponse
+	(*RepairInstruction)(nil),           // 26: proto.metadata.v1.RepairInstruction
+	(*ReportRepairResultRequest)(nil),   // 27: proto.metadata.v1.ReportRepairResultRequest
+	(*ReportRepairResultResponse)(nil),  // 28: proto.metadata.v1.ReportRepairResultResponse
+	(*FileInfo)(nil),                    // 29: proto.metadata.v1.FileInfo
+	(*ChunkInfo)(nil),                   // 30: proto.metadata.v1.ChunkInfo
+	(*NodeInfo)(nil),                    // 31: proto.metadata.v1.NodeInfo
 }
 var file_proto_metadata_v1_metadata_proto_depIdxs = []int32{
 	2,  // 0: proto.metadata.v1.CreateFileResponse.placements:type_name -> proto.metadata.v1.ChunkPlacement
-	29, // 1: proto.metadata.v1.ChunkPlacement.primary:type_name -> proto.metadata.v1.NodeInfo
-	29, // 2: proto.metadata.v1.ChunkPlacement.replicas:type_name -> proto.metadata.v1.NodeInfo
-	27, // 3: proto.metadata.v1.GetFileResponse.file:type_name -> proto.metadata.v1.FileInfo
-	28, // 4: proto.metadata.v1.GetFileResponse.chunks:type_name -> proto.metadata.v1.ChunkInfo
-	27, // 5: proto.metadata.v1.ListFilesResponse.files:type_name -> proto.metadata.v1.FileInfo
-	29, // 6: proto.metadata.v1.GetChunkLocationsResponse.nodes:type_name -> proto.metadata.v1.NodeInfo
-	24, // 7: proto.metadata.v1.HeartbeatResponse.repair_jobs:type_name -> proto.metadata.v1.RepairInstruction
-	0,  // 8: proto.metadata.v1.MetadataService.CreateFile:input_type -> proto.metadata.v1.CreateFileRequest
-	3,  // 9: proto.metadata.v1.MetadataService.GetFile:input_type -> proto.metadata.v1.GetFileRequest
-	5,  // 10: proto.metadata.v1.MetadataService.StatFile:input_type -> proto.metadata.v1.StatFileRequest
-	6,  // 11: proto.metadata.v1.MetadataService.DeleteFile:input_type -> proto.metadata.v1.DeleteFileRequest
-	10, // 12: proto.metadata.v1.MetadataService.ListFiles:input_type -> proto.metadata.v1.ListFilesRequest
-	8,  // 13: proto.metadata.v1.MetadataService.CommitFile:input_type -> proto.metadata.v1.CommitFileRequest
-	12, // 14: proto.metadata.v1.MetadataService.CommitChunk:input_type -> proto.metadata.v1.CommitChunkRequest
-	14, // 15: proto.metadata.v1.MetadataService.GetChunkLocations:input_type -> proto.metadata.v1.GetChunkLocationsRequest
-	16, // 16: proto.metadata.v1.MetadataService.ReportCorruption:input_type -> proto.metadata.v1.ReportCorruptionRequest
-	18, // 17: proto.metadata.v1.MetadataService.RegisterNode:input_type -> proto.metadata.v1.RegisterNodeRequest
-	20, // 18: proto.metadata.v1.MetadataService.DeregisterNode:input_type -> proto.metadata.v1.DeregisterNodeRequest
-	22, // 19: proto.metadata.v1.MetadataService.Heartbeat:input_type -> proto.metadata.v1.HeartbeatRequest
-	25, // 20: proto.metadata.v1.MetadataService.ReportRepairResult:input_type -> proto.metadata.v1.ReportRepairResultRequest
-	1,  // 21: proto.metadata.v1.MetadataService.CreateFile:output_type -> proto.metadata.v1.CreateFileResponse
-	4,  // 22: proto.metadata.v1.MetadataService.GetFile:output_type -> proto.metadata.v1.GetFileResponse
-	4,  // 23: proto.metadata.v1.MetadataService.StatFile:output_type -> proto.metadata.v1.GetFileResponse
-	7,  // 24: proto.metadata.v1.MetadataService.DeleteFile:output_type -> proto.metadata.v1.DeleteFileResponse
-	11, // 25: proto.metadata.v1.MetadataService.ListFiles:output_type -> proto.metadata.v1.ListFilesResponse
-	9,  // 26: proto.metadata.v1.MetadataService.CommitFile:output_type -> proto.metadata.v1.CommitFileResponse
-	13, // 27: proto.metadata.v1.MetadataService.CommitChunk:output_type -> proto.metadata.v1.CommitChunkResponse
-	15, // 28: proto.metadata.v1.MetadataService.GetChunkLocations:output_type -> proto.metadata.v1.GetChunkLocationsResponse
-	17, // 29: proto.metadata.v1.MetadataService.ReportCorruption:output_type -> proto.metadata.v1.ReportCorruptionResponse
-	19, // 30: proto.metadata.v1.MetadataService.RegisterNode:output_type -> proto.metadata.v1.RegisterNodeResponse
-	21, // 31: proto.metadata.v1.MetadataService.DeregisterNode:output_type -> proto.metadata.v1.DeregisterNodeResponse
-	23, // 32: proto.metadata.v1.MetadataService.Heartbeat:output_type -> proto.metadata.v1.HeartbeatResponse
-	26, // 33: proto.metadata.v1.MetadataService.ReportRepairResult:output_type -> proto.metadata.v1.ReportRepairResultResponse
-	21, // [21:34] is the sub-list for method output_type
-	8,  // [8:21] is the sub-list for method input_type
-	8,  // [8:8] is the sub-list for extension type_name
-	8,  // [8:8] is the sub-list for extension extendee
-	0,  // [0:8] is the sub-list for field type_name
+	31, // 1: proto.metadata.v1.ChunkPlacement.primary:type_name -> proto.metadata.v1.NodeInfo
+	31, // 2: proto.metadata.v1.ChunkPlacement.replicas:type_name -> proto.metadata.v1.NodeInfo
+	29, // 3: proto.metadata.v1.GetFileResponse.file:type_name -> proto.metadata.v1.FileInfo
+	30, // 4: proto.metadata.v1.GetFileResponse.chunks:type_name -> proto.metadata.v1.ChunkInfo
+	29, // 5: proto.metadata.v1.ListFilesResponse.files:type_name -> proto.metadata.v1.FileInfo
+	31, // 6: proto.metadata.v1.GetChunkLocationsResponse.nodes:type_name -> proto.metadata.v1.NodeInfo
+	31, // 7: proto.metadata.v1.ReplacePipelineNodeResponse.nodes:type_name -> proto.metadata.v1.NodeInfo
+	26, // 8: proto.metadata.v1.HeartbeatResponse.repair_jobs:type_name -> proto.metadata.v1.RepairInstruction
+	0,  // 9: proto.metadata.v1.MetadataService.CreateFile:input_type -> proto.metadata.v1.CreateFileRequest
+	3,  // 10: proto.metadata.v1.MetadataService.GetFile:input_type -> proto.metadata.v1.GetFileRequest
+	5,  // 11: proto.metadata.v1.MetadataService.StatFile:input_type -> proto.metadata.v1.StatFileRequest
+	6,  // 12: proto.metadata.v1.MetadataService.DeleteFile:input_type -> proto.metadata.v1.DeleteFileRequest
+	10, // 13: proto.metadata.v1.MetadataService.ListFiles:input_type -> proto.metadata.v1.ListFilesRequest
+	8,  // 14: proto.metadata.v1.MetadataService.CommitFile:input_type -> proto.metadata.v1.CommitFileRequest
+	12, // 15: proto.metadata.v1.MetadataService.CommitChunk:input_type -> proto.metadata.v1.CommitChunkRequest
+	14, // 16: proto.metadata.v1.MetadataService.GetChunkLocations:input_type -> proto.metadata.v1.GetChunkLocationsRequest
+	16, // 17: proto.metadata.v1.MetadataService.ReportCorruption:input_type -> proto.metadata.v1.ReportCorruptionRequest
+	18, // 18: proto.metadata.v1.MetadataService.ReplacePipelineNode:input_type -> proto.metadata.v1.ReplacePipelineNodeRequest
+	20, // 19: proto.metadata.v1.MetadataService.RegisterNode:input_type -> proto.metadata.v1.RegisterNodeRequest
+	22, // 20: proto.metadata.v1.MetadataService.DeregisterNode:input_type -> proto.metadata.v1.DeregisterNodeRequest
+	24, // 21: proto.metadata.v1.MetadataService.Heartbeat:input_type -> proto.metadata.v1.HeartbeatRequest
+	27, // 22: proto.metadata.v1.MetadataService.ReportRepairResult:input_type -> proto.metadata.v1.ReportRepairResultRequest
+	1,  // 23: proto.metadata.v1.MetadataService.CreateFile:output_type -> proto.metadata.v1.CreateFileResponse
+	4,  // 24: proto.metadata.v1.MetadataService.GetFile:output_type -> proto.metadata.v1.GetFileResponse
+	4,  // 25: proto.metadata.v1.MetadataService.StatFile:output_type -> proto.metadata.v1.GetFileResponse
+	7,  // 26: proto.metadata.v1.MetadataService.DeleteFile:output_type -> proto.metadata.v1.DeleteFileResponse
+	11, // 27: proto.metadata.v1.MetadataService.ListFiles:output_type -> proto.metadata.v1.ListFilesResponse
+	9,  // 28: proto.metadata.v1.MetadataService.CommitFile:output_type -> proto.metadata.v1.CommitFileResponse
+	13, // 29: proto.metadata.v1.MetadataService.CommitChunk:output_type -> proto.metadata.v1.CommitChunkResponse
+	15, // 30: proto.metadata.v1.MetadataService.GetChunkLocations:output_type -> proto.metadata.v1.GetChunkLocationsResponse
+	17, // 31: proto.metadata.v1.MetadataService.ReportCorruption:output_type -> proto.metadata.v1.ReportCorruptionResponse
+	19, // 32: proto.metadata.v1.MetadataService.ReplacePipelineNode:output_type -> proto.metadata.v1.ReplacePipelineNodeResponse
+	21, // 33: proto.metadata.v1.MetadataService.RegisterNode:output_type -> proto.metadata.v1.RegisterNodeResponse
+	23, // 34: proto.metadata.v1.MetadataService.DeregisterNode:output_type -> proto.metadata.v1.DeregisterNodeResponse
+	25, // 35: proto.metadata.v1.MetadataService.Heartbeat:output_type -> proto.metadata.v1.HeartbeatResponse
+	28, // 36: proto.metadata.v1.MetadataService.ReportRepairResult:output_type -> proto.metadata.v1.ReportRepairResultResponse
+	23, // [23:37] is the sub-list for method output_type
+	9,  // [9:23] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_proto_metadata_v1_metadata_proto_init() }
@@ -2093,7 +2261,7 @@ func file_proto_metadata_v1_metadata_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_metadata_v1_metadata_proto_rawDesc), len(file_proto_metadata_v1_metadata_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   30,
+			NumMessages:   32,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

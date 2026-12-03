@@ -19,19 +19,20 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	MetadataService_CreateFile_FullMethodName         = "/proto.metadata.v1.MetadataService/CreateFile"
-	MetadataService_GetFile_FullMethodName            = "/proto.metadata.v1.MetadataService/GetFile"
-	MetadataService_StatFile_FullMethodName           = "/proto.metadata.v1.MetadataService/StatFile"
-	MetadataService_DeleteFile_FullMethodName         = "/proto.metadata.v1.MetadataService/DeleteFile"
-	MetadataService_ListFiles_FullMethodName          = "/proto.metadata.v1.MetadataService/ListFiles"
-	MetadataService_CommitFile_FullMethodName         = "/proto.metadata.v1.MetadataService/CommitFile"
-	MetadataService_CommitChunk_FullMethodName        = "/proto.metadata.v1.MetadataService/CommitChunk"
-	MetadataService_GetChunkLocations_FullMethodName  = "/proto.metadata.v1.MetadataService/GetChunkLocations"
-	MetadataService_ReportCorruption_FullMethodName   = "/proto.metadata.v1.MetadataService/ReportCorruption"
-	MetadataService_RegisterNode_FullMethodName       = "/proto.metadata.v1.MetadataService/RegisterNode"
-	MetadataService_DeregisterNode_FullMethodName     = "/proto.metadata.v1.MetadataService/DeregisterNode"
-	MetadataService_Heartbeat_FullMethodName          = "/proto.metadata.v1.MetadataService/Heartbeat"
-	MetadataService_ReportRepairResult_FullMethodName = "/proto.metadata.v1.MetadataService/ReportRepairResult"
+	MetadataService_CreateFile_FullMethodName          = "/proto.metadata.v1.MetadataService/CreateFile"
+	MetadataService_GetFile_FullMethodName             = "/proto.metadata.v1.MetadataService/GetFile"
+	MetadataService_StatFile_FullMethodName            = "/proto.metadata.v1.MetadataService/StatFile"
+	MetadataService_DeleteFile_FullMethodName          = "/proto.metadata.v1.MetadataService/DeleteFile"
+	MetadataService_ListFiles_FullMethodName           = "/proto.metadata.v1.MetadataService/ListFiles"
+	MetadataService_CommitFile_FullMethodName          = "/proto.metadata.v1.MetadataService/CommitFile"
+	MetadataService_CommitChunk_FullMethodName         = "/proto.metadata.v1.MetadataService/CommitChunk"
+	MetadataService_GetChunkLocations_FullMethodName   = "/proto.metadata.v1.MetadataService/GetChunkLocations"
+	MetadataService_ReportCorruption_FullMethodName    = "/proto.metadata.v1.MetadataService/ReportCorruption"
+	MetadataService_ReplacePipelineNode_FullMethodName = "/proto.metadata.v1.MetadataService/ReplacePipelineNode"
+	MetadataService_RegisterNode_FullMethodName        = "/proto.metadata.v1.MetadataService/RegisterNode"
+	MetadataService_DeregisterNode_FullMethodName      = "/proto.metadata.v1.MetadataService/DeregisterNode"
+	MetadataService_Heartbeat_FullMethodName           = "/proto.metadata.v1.MetadataService/Heartbeat"
+	MetadataService_ReportRepairResult_FullMethodName  = "/proto.metadata.v1.MetadataService/ReportRepairResult"
 )
 
 // MetadataServiceClient is the client API for MetadataService service.
@@ -56,6 +57,10 @@ type MetadataServiceClient interface {
 	CommitChunk(ctx context.Context, in *CommitChunkRequest, opts ...grpc.CallOption) (*CommitChunkResponse, error)
 	GetChunkLocations(ctx context.Context, in *GetChunkLocationsRequest, opts ...grpc.CallOption) (*GetChunkLocationsResponse, error)
 	ReportCorruption(ctx context.Context, in *ReportCorruptionRequest, opts ...grpc.CallOption) (*ReportCorruptionResponse, error)
+	// ReplacePipelineNode picks live nodes for a chunk of a file that is still
+	// being uploaded, skipping exclude_node_ids, so a client can rebuild a
+	// write pipeline after a node fails. It changes no state.
+	ReplacePipelineNode(ctx context.Context, in *ReplacePipelineNodeRequest, opts ...grpc.CallOption) (*ReplacePipelineNodeResponse, error)
 	RegisterNode(ctx context.Context, in *RegisterNodeRequest, opts ...grpc.CallOption) (*RegisterNodeResponse, error)
 	DeregisterNode(ctx context.Context, in *DeregisterNodeRequest, opts ...grpc.CallOption) (*DeregisterNodeResponse, error)
 	Heartbeat(ctx context.Context, in *HeartbeatRequest, opts ...grpc.CallOption) (*HeartbeatResponse, error)
@@ -160,6 +165,16 @@ func (c *metadataServiceClient) ReportCorruption(ctx context.Context, in *Report
 	return out, nil
 }
 
+func (c *metadataServiceClient) ReplacePipelineNode(ctx context.Context, in *ReplacePipelineNodeRequest, opts ...grpc.CallOption) (*ReplacePipelineNodeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReplacePipelineNodeResponse)
+	err := c.cc.Invoke(ctx, MetadataService_ReplacePipelineNode_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *metadataServiceClient) RegisterNode(ctx context.Context, in *RegisterNodeRequest, opts ...grpc.CallOption) (*RegisterNodeResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(RegisterNodeResponse)
@@ -222,6 +237,10 @@ type MetadataServiceServer interface {
 	CommitChunk(context.Context, *CommitChunkRequest) (*CommitChunkResponse, error)
 	GetChunkLocations(context.Context, *GetChunkLocationsRequest) (*GetChunkLocationsResponse, error)
 	ReportCorruption(context.Context, *ReportCorruptionRequest) (*ReportCorruptionResponse, error)
+	// ReplacePipelineNode picks live nodes for a chunk of a file that is still
+	// being uploaded, skipping exclude_node_ids, so a client can rebuild a
+	// write pipeline after a node fails. It changes no state.
+	ReplacePipelineNode(context.Context, *ReplacePipelineNodeRequest) (*ReplacePipelineNodeResponse, error)
 	RegisterNode(context.Context, *RegisterNodeRequest) (*RegisterNodeResponse, error)
 	DeregisterNode(context.Context, *DeregisterNodeRequest) (*DeregisterNodeResponse, error)
 	Heartbeat(context.Context, *HeartbeatRequest) (*HeartbeatResponse, error)
@@ -262,6 +281,9 @@ func (UnimplementedMetadataServiceServer) GetChunkLocations(context.Context, *Ge
 }
 func (UnimplementedMetadataServiceServer) ReportCorruption(context.Context, *ReportCorruptionRequest) (*ReportCorruptionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReportCorruption not implemented")
+}
+func (UnimplementedMetadataServiceServer) ReplacePipelineNode(context.Context, *ReplacePipelineNodeRequest) (*ReplacePipelineNodeResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReplacePipelineNode not implemented")
 }
 func (UnimplementedMetadataServiceServer) RegisterNode(context.Context, *RegisterNodeRequest) (*RegisterNodeResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method RegisterNode not implemented")
@@ -458,6 +480,24 @@ func _MetadataService_ReportCorruption_Handler(srv interface{}, ctx context.Cont
 	return interceptor(ctx, in, info, handler)
 }
 
+func _MetadataService_ReplacePipelineNode_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReplacePipelineNodeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).ReplacePipelineNode(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_ReplacePipelineNode_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).ReplacePipelineNode(ctx, req.(*ReplacePipelineNodeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _MetadataService_RegisterNode_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(RegisterNodeRequest)
 	if err := dec(in); err != nil {
@@ -572,6 +612,10 @@ var MetadataService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ReportCorruption",
 			Handler:    _MetadataService_ReportCorruption_Handler,
+		},
+		{
+			MethodName: "ReplacePipelineNode",
+			Handler:    _MetadataService_ReplacePipelineNode_Handler,
 		},
 		{
 			MethodName: "RegisterNode",

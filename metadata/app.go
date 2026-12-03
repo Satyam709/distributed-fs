@@ -223,6 +223,7 @@ func (a *MetadataApp) Run(ctx context.Context) error {
 		TargetPlacement:   a.targetPlacement,
 		Logger:            a.logger,
 		ReplicationFactor: a.Config.ReplicationCount(),
+		MinWriteReplicas:  a.Config.MinWriteReplicas,
 		DeleteBatchLimit:  a.Config.DeleteBatchLimit,
 	}
 	a.grpcServer = server.NewGRPCServer(deps)

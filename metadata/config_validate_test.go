@@ -1,6 +1,8 @@
 package metadata
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -63,4 +65,35 @@ func TestValidate_WorkerSettingsMustBePositive(t *testing.T) {
 			assert.ErrorContains(t, c.Validate(), name)
 		})
 	}
+}
+
+func TestValidate_MinWriteReplicas(t *testing.T) {
+	c := validConfig(t)
+	assert.Equal(t, DefaultMinWriteReplicas, c.MinWriteReplicas)
+	require.NoError(t, c.Validate())
+
+	for _, w := range []int{0, -1, c.ReplicationFactor + 1} {
+		c := validConfig(t)
+		c.MinWriteReplicas = w
+		assert.ErrorContains(t, c.Validate(), "MinWriteReplicas", "W=%d", w)
+	}
+
+	c = validConfig(t)
+	c.MinWriteReplicas = c.ReplicationFactor
+	assert.NoError(t, c.Validate(), "W == RF is allowed")
+}
+
+func TestApplyEnvAndJSON_MinWriteReplicas(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	require.NoError(t, os.WriteFile(configPath, []byte(`{"min_write_replicas": 3}`), 0644))
+	cfg := DefaultNodeConfig()
+	require.NoError(t, cfg.ApplyJSON(configPath))
+	assert.Equal(t, 3, cfg.MinWriteReplicas)
+
+	t.Setenv(EnvMetadataMinWriteReplicas, "1")
+	require.NoError(t, cfg.ApplyEnv())
+	assert.Equal(t, 1, cfg.MinWriteReplicas)
+
+	t.Setenv(EnvMetadataMinWriteReplicas, "two")
+	assert.Error(t, cfg.ApplyEnv())
 }

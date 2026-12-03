@@ -59,27 +59,20 @@ func (h *MetadataServiceHandler) CreateFile(ctx context.Context, req *pb.CreateF
 	if aliveNodes, err = h.deps.FSM.GetLiveNodes(); err != nil {
 		return nil, status.Errorf(codes.Internal, "error getting live nodes: %v", err)
 	}
+	// A chunk is placed on up to RF nodes. Fewer is accepted (the repair
+	// scheduler tops it up after the commit) as long as the write quorum
+	// can still be met.
 	var chPlacements []*pb.ChunkPlacement
 	rf := h.deps.ReplicationFactor
+	need := max(h.deps.MinWriteReplicas, 1)
 	for _, v := range req.ChunkIds {
 		outNodes, err := h.deps.TargetPlacement.SelectNodes(aliveNodes, v, int(req.ChunkSize), rf)
-		if err != nil || len(outNodes) == 0 {
-			return nil, status.Errorf(codes.Internal, "error getting placement for chunk %s: %v", v, err)
+		if len(outNodes) < need {
+			return nil, status.Errorf(codes.ResourceExhausted,
+				"not enough storage nodes for chunk %s: have %d, need %d (%v)", v, len(outNodes), need, err)
 		}
 
-		transform := func(nodes ...fsm.NodeEntry) []*pb.NodeInfo {
-			out := []*pb.NodeInfo{}
-			for _, v := range nodes {
-				out = append(out, &pb.NodeInfo{
-					NodeId:    v.NodeID,
-					Address:   v.Address,
-					FreeSpace: int64(v.FreeSpace),
-				})
-			}
-			return out
-		}
-
-		out := transform(outNodes...)
+		out := nodeInfos(outNodes)
 
 		chPlacements = append(chPlacements, &pb.ChunkPlacement{
 			ChunkId:  v,
@@ -107,7 +100,25 @@ func (h *MetadataServiceHandler) CreateFile(ctx context.Context, req *pb.CreateF
 
 	// TODO: should there be a dedicated handler to give the placement options for a chunk
 	// currently chunk replica in fsm is populated by storage nodes at CommitChunk
-	return &pb.CreateFileResponse{FileId: req.FileId, Placements: chPlacements}, nil
+	return &pb.CreateFileResponse{
+		FileId:            req.FileId,
+		Placements:        chPlacements,
+		MinWriteReplicas:  int32(h.deps.MinWriteReplicas),
+		ReplicationFactor: int32(rf),
+	}, nil
+}
+
+// nodeInfos converts node entries to their wire form, keeping the order.
+func nodeInfos(nodes []fsm.NodeEntry) []*pb.NodeInfo {
+	out := make([]*pb.NodeInfo, 0, len(nodes))
+	for _, n := range nodes {
+		out = append(out, &pb.NodeInfo{
+			NodeId:    n.NodeID,
+			Address:   n.Address,
+			FreeSpace: int64(n.FreeSpace),
+		})
+	}
+	return out
 }
 
 func (h *MetadataServiceHandler) GetFile(ctx context.Context, req *pb.GetFileRequest) (*pb.GetFileResponse, error) {

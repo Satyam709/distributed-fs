@@ -18,9 +18,12 @@ const (
 	DefaultRaftDir  = "./data/metadata/raft"
 
 	DefaultReplicationFactor = 3
-	DefaultSuspectTimeout    = 10 * time.Second
-	DefaultDeadTimeout       = 30 * time.Second
-	DefaultWatcherInterval   = 5 * time.Second
+	// DefaultMinWriteReplicas is the write quorum W: the fewest confirmed
+	// replicas a chunk commit needs.
+	DefaultMinWriteReplicas = 2
+	DefaultSuspectTimeout   = 10 * time.Second
+	DefaultDeadTimeout      = 30 * time.Second
+	DefaultWatcherInterval  = 5 * time.Second
 
 	DefaultRepairTickInterval   = 5 * time.Second
 	DefaultRepairJobTimeout     = 2 * time.Minute
@@ -50,6 +53,7 @@ const (
 	EnvMetadataPeerAddrs         string = "METADATA_PEER_ADDRS"
 	EnvMetadataBootstrap         string = "METADATA_BOOTSTRAP"
 	EnvMetadataReplicationFactor string = "METADATA_REPLICATION_FACTOR"
+	EnvMetadataMinWriteReplicas  string = "METADATA_MIN_WRITE_REPLICAS"
 	EnvMetadataJsonConfigPath    string = "METADATA_CONFIG"
 
 	EnvMetadataSuspectTimeout    string = "METADATA_SUSPECT_TIMEOUT"
@@ -83,10 +87,14 @@ type NodeConfig struct {
 
 	Bootstrap bool `json:"bootstrap"`
 
-	ReplicationFactor int           `json:"replication_factor"`
-	SuspectTimeout    time.Duration `json:"suspect_timeout"`
-	DeadTimeout       time.Duration `json:"dead_timeout"`
-	WatcherInterval   time.Duration `json:"watcher_interval"`
+	ReplicationFactor int `json:"replication_factor"`
+	// MinWriteReplicas is the write quorum W: a chunk commit needs at least
+	// this many confirmed replicas, and an upload starts only if at least
+	// this many nodes can be placed. 1 <= W <= ReplicationFactor.
+	MinWriteReplicas int           `json:"min_write_replicas"`
+	SuspectTimeout   time.Duration `json:"suspect_timeout"`
+	DeadTimeout      time.Duration `json:"dead_timeout"`
+	WatcherInterval  time.Duration `json:"watcher_interval"`
 
 	HeartbeatTimeout time.Duration `json:"heartbeat_timeout"`
 	ElectionTimeout  time.Duration `json:"election_timeout"`
@@ -119,6 +127,7 @@ func DefaultNodeConfig() NodeConfig {
 		RaftAddr:          DefaultRaftAddr,
 		RaftDir:           DefaultRaftDir,
 		ReplicationFactor: DefaultReplicationFactor,
+		MinWriteReplicas:  DefaultMinWriteReplicas,
 		SuspectTimeout:    DefaultSuspectTimeout,
 		DeadTimeout:       DefaultDeadTimeout,
 		WatcherInterval:   DefaultWatcherInterval,
@@ -152,6 +161,10 @@ func (c *NodeConfig) Validate() error {
 	}
 	if c.RaftDir == "" {
 		return errors.New("config: RaftDir is required")
+	}
+	if rf := c.ReplicationCount(); c.MinWriteReplicas < 1 || c.MinWriteReplicas > rf {
+		return fmt.Errorf("config: require 1 <= MinWriteReplicas <= ReplicationFactor (%d), got %d",
+			rf, c.MinWriteReplicas)
 	}
 	if c.SuspectTimeout <= 0 || c.DeadTimeout <= 0 || c.WatcherInterval <= 0 {
 		return errors.New("config: SuspectTimeout, DeadTimeout and WatcherInterval must be positive")
@@ -232,6 +245,7 @@ func (c *NodeConfig) ApplyJSON(path string) error {
 		PeerAddrs         map[string]string `json:"peer_addrs"`
 		Bootstrap         *bool             `json:"bootstrap"`
 		ReplicationFactor *int              `json:"replication_factor"`
+		MinWriteReplicas  *int              `json:"min_write_replicas"`
 		SuspectTimeout    json.RawMessage   `json:"suspect_timeout"`
 		DeadTimeout       json.RawMessage   `json:"dead_timeout"`
 		WatcherInterval   json.RawMessage   `json:"watcher_interval"`
@@ -282,6 +296,9 @@ func (c *NodeConfig) ApplyJSON(path string) error {
 	}
 	if raw.ReplicationFactor != nil {
 		c.ReplicationFactor = *raw.ReplicationFactor
+	}
+	if raw.MinWriteReplicas != nil {
+		c.MinWriteReplicas = *raw.MinWriteReplicas
 	}
 	if raw.SnapshotThreshold != nil {
 		c.SnapshotThreshold = *raw.SnapshotThreshold
@@ -371,6 +388,13 @@ func (c *NodeConfig) ApplyEnv() error {
 			return fmt.Errorf("invalid env var %s: %w", EnvMetadataReplicationFactor, err)
 		}
 		c.ReplicationFactor = parsed
+	}
+	if v := os.Getenv(EnvMetadataMinWriteReplicas); v != "" {
+		parsed, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid env var %s: %w", EnvMetadataMinWriteReplicas, err)
+		}
+		c.MinWriteReplicas = parsed
 	}
 	if err := applyDurationEnv(EnvMetadataSuspectTimeout, &c.SuspectTimeout); err != nil {
 		return err
@@ -515,6 +539,9 @@ func (c *NodeConfig) Default() {
 	}
 	if c.ReplicationFactor <= 0 {
 		c.ReplicationFactor = DefaultReplicationFactor
+	}
+	if c.MinWriteReplicas <= 0 {
+		c.MinWriteReplicas = min(DefaultMinWriteReplicas, c.ReplicationFactor)
 	}
 	if c.SuspectTimeout <= 0 {
 		c.SuspectTimeout = DefaultSuspectTimeout
