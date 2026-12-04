@@ -3,6 +3,8 @@ package fsm
 import (
 	"slices"
 	"time"
+
+	"github.com/satyam709/distributed-fs/internal/topology"
 )
 
 // FileStatus represents the lifecycle state of a file.
@@ -103,6 +105,11 @@ type NodeEntry struct {
 	ChunkCount   uint64     `json:"chunk_count"`
 	RegisteredAt time.Time  `json:"registered_at"`
 	UpdatedAt    time.Time  `json:"updated_at"`
+	// Zone, Region and Geo are where the node runs, as it last registered.
+	// A nil Geo means the node is unplaced.
+	Zone   string        `json:"zone"`
+	Region string        `json:"region"`
+	Geo    *topology.Geo `json:"geo"`
 }
 
 // RepairJob represents one unit of chunk-repair work: copy ChunkID from
@@ -143,6 +150,10 @@ type MetadataNodeEntry struct {
 	NodeID   string `json:"node_id"`
 	RaftAddr string `json:"raft_addr"`
 	GrpcAddr string `json:"grpc_addr"`
+	// Zone, Region and Geo are where the node runs, as it last registered.
+	Zone   string        `json:"zone"`
+	Region string        `json:"region"`
+	Geo    *topology.Geo `json:"geo"`
 }
 
 // Clone returns a deep copy of the record; the ChunkIDs and CheckSum
@@ -161,7 +172,12 @@ func (c ChunkRecord) Clone() ChunkRecord {
 	return c
 }
 
-// Clone returns a copy of the entry. NodeEntry holds no reference types.
+// Clone returns a deep copy of the entry; the Geo is not shared with the
+// original.
 func (n NodeEntry) Clone() NodeEntry {
+	if n.Geo != nil {
+		g := *n.Geo
+		n.Geo = &g
+	}
 	return n
 }

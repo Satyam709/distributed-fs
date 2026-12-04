@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/raft"
 	pb "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	"github.com/satyam709/distributed-fs/internal/logging"
+	"github.com/satyam709/distributed-fs/internal/topology"
 	"github.com/satyam709/distributed-fs/metadata/fsm"
 	"github.com/satyam709/distributed-fs/metadata/reconcile"
 	"github.com/satyam709/distributed-fs/metadata/scheduler"
@@ -383,4 +384,24 @@ func TestHeartbeat_RevivesSuspectAndDeadNodes(t *testing.T) {
 			assert.True(t, seen, "the heartbeat was observed")
 		})
 	}
+}
+
+func TestRegisterNode_StoresLocation(t *testing.T) {
+	h := newReconcilingHandler(t)
+	_, err := h.RegisterNode(context.Background(), &pb.RegisterNodeRequest{
+		NodeId: "node-c", Address: "10.0.0.3:4000",
+		Location: &pb.Location{Zone: "blr", Region: "in", Geo: &pb.GeoPoint{Lat: 12.5, Lon: 77.5}},
+	})
+	require.NoError(t, err)
+
+	n, err := h.deps.FSM.GetNode("node-c")
+	require.NoError(t, err)
+	assert.Equal(t, "blr", n.Zone)
+	assert.Equal(t, "in", n.Region)
+	assert.Equal(t, &topology.Geo{Lat: 12.5, Lon: 77.5}, n.Geo)
+
+	info := nodeInfos([]fsm.NodeEntry{*n})
+	require.Len(t, info, 1)
+	assert.Equal(t, "blr", info[0].GetLocation().GetZone())
+	assert.InDelta(t, 77.5, info[0].GetLocation().GetGeo().GetLon(), 0)
 }

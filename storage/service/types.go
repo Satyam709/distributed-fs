@@ -1,6 +1,10 @@
 package service
 
-import "context"
+import (
+	"context"
+
+	"github.com/satyam709/distributed-fs/internal/topology"
+)
 
 type NodeInfo interface {
 	GetFreeSpace() uint64
@@ -8,6 +12,7 @@ type NodeInfo interface {
 	GetChunkCount() uint32
 	GetChunkList() ([]string, error)
 	GetGrpcAddr() string
+	GetLocation() topology.Location
 }
 
 type NodeRegisterer interface {

@@ -1119,8 +1119,10 @@ type RegisterNodeRequest struct {
 	// committed after it are never evicted for being absent. Zero means the
 	// time the request was received.
 	ReportTimeUnixMs int64 `protobuf:"varint,5,opt,name=report_time_unix_ms,json=reportTimeUnixMs,proto3" json:"report_time_unix_ms,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Where the node runs. Every field is optional.
+	Location      *Location `protobuf:"bytes,6,opt,name=location,proto3" json:"location,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RegisterNodeRequest) Reset() {
@@ -1186,6 +1188,13 @@ func (x *RegisterNodeRequest) GetReportTimeUnixMs() int64 {
 		return x.ReportTimeUnixMs
 	}
 	return 0
+}
+
+func (x *RegisterNodeRequest) GetLocation() *Location {
+	if x != nil {
+		return x.Location
+	}
+	return nil
 }
 
 type RegisterNodeResponse struct {
@@ -1931,6 +1940,7 @@ type NodeInfo struct {
 	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
 	Address       string                 `protobuf:"bytes,2,opt,name=address,proto3" json:"address,omitempty"`
 	FreeSpace     int64                  `protobuf:"varint,3,opt,name=free_space,json=freeSpace,proto3" json:"free_space,omitempty"`
+	Location      *Location              `protobuf:"bytes,4,opt,name=location,proto3" json:"location,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1984,6 +1994,129 @@ func (x *NodeInfo) GetFreeSpace() int64 {
 		return x.FreeSpace
 	}
 	return 0
+}
+
+func (x *NodeInfo) GetLocation() *Location {
+	if x != nil {
+		return x.Location
+	}
+	return nil
+}
+
+// A point on the globe in decimal degrees: lat in [-90, 90], lon in
+// [-180, 180].
+type GeoPoint struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Lat           float64                `protobuf:"fixed64,1,opt,name=lat,proto3" json:"lat,omitempty"`
+	Lon           float64                `protobuf:"fixed64,2,opt,name=lon,proto3" json:"lon,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GeoPoint) Reset() {
+	*x = GeoPoint{}
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GeoPoint) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GeoPoint) ProtoMessage() {}
+
+func (x *GeoPoint) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GeoPoint.ProtoReflect.Descriptor instead.
+func (*GeoPoint) Descriptor() ([]byte, []int) {
+	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *GeoPoint) GetLat() float64 {
+	if x != nil {
+		return x.Lat
+	}
+	return 0
+}
+
+func (x *GeoPoint) GetLon() float64 {
+	if x != nil {
+		return x.Lon
+	}
+	return 0
+}
+
+// Where a node runs. Every field is optional: a node without geo is shown
+// as unplaced.
+type Location struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Zone          string                 `protobuf:"bytes,1,opt,name=zone,proto3" json:"zone,omitempty"`
+	Region        string                 `protobuf:"bytes,2,opt,name=region,proto3" json:"region,omitempty"`
+	Geo           *GeoPoint              `protobuf:"bytes,3,opt,name=geo,proto3" json:"geo,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Location) Reset() {
+	*x = Location{}
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[33]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Location) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Location) ProtoMessage() {}
+
+func (x *Location) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_metadata_v1_metadata_proto_msgTypes[33]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Location.ProtoReflect.Descriptor instead.
+func (*Location) Descriptor() ([]byte, []int) {
+	return file_proto_metadata_v1_metadata_proto_rawDescGZIP(), []int{33}
+}
+
+func (x *Location) GetZone() string {
+	if x != nil {
+		return x.Zone
+	}
+	return ""
+}
+
+func (x *Location) GetRegion() string {
+	if x != nil {
+		return x.Region
+	}
+	return ""
+}
+
+func (x *Location) GetGeo() *GeoPoint {
+	if x != nil {
+		return x.Geo
+	}
+	return nil
 }
 
 var File_proto_metadata_v1_metadata_proto protoreflect.FileDescriptor
@@ -2060,14 +2193,15 @@ const file_proto_metadata_v1_metadata_proto_rawDesc = "" +
 	"\x1bReplacePipelineNodeResponse\x121\n" +
 	"\x05nodes\x18\x01 \x03(\v2\x1b.proto.metadata.v1.NodeInfoR\x05nodes\x12,\n" +
 	"\x12min_write_replicas\x18\x02 \x01(\x05R\x10minWriteReplicas\x12-\n" +
-	"\x12replication_factor\x18\x03 \x01(\x05R\x11replicationFactor\"\xb3\x01\n" +
+	"\x12replication_factor\x18\x03 \x01(\x05R\x11replicationFactor\"\xec\x01\n" +
 	"\x13RegisterNodeRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aaddress\x18\x02 \x01(\tR\aaddress\x12\x1d\n" +
 	"\n" +
 	"free_space\x18\x03 \x01(\x03R\tfreeSpace\x12\x1b\n" +
 	"\tchunk_ids\x18\x04 \x03(\tR\bchunkIds\x12-\n" +
-	"\x13report_time_unix_ms\x18\x05 \x01(\x03R\x10reportTimeUnixMs\"/\n" +
+	"\x13report_time_unix_ms\x18\x05 \x01(\x03R\x10reportTimeUnixMs\x127\n" +
+	"\blocation\x18\x06 \x01(\v2\x1b.proto.metadata.v1.LocationR\blocation\"/\n" +
 	"\x14RegisterNodeResponse\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\"0\n" +
 	"\x15DeregisterNodeRequest\x12\x17\n" +
@@ -2132,12 +2266,20 @@ const file_proto_metadata_v1_metadata_proto_rawDesc = "" +
 	"\x04size\x18\x04 \x01(\x03R\x04size\x12\x1a\n" +
 	"\bchecksum\x18\x05 \x01(\fR\bchecksum\x12\x1a\n" +
 	"\breplicas\x18\x06 \x03(\tR\breplicas\x12\x16\n" +
-	"\x06status\x18\a \x01(\tR\x06status\"\\\n" +
+	"\x06status\x18\a \x01(\tR\x06status\"\x95\x01\n" +
 	"\bNodeInfo\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aaddress\x18\x02 \x01(\tR\aaddress\x12\x1d\n" +
 	"\n" +
-	"free_space\x18\x03 \x01(\x03R\tfreeSpace2\xe4\n" +
+	"free_space\x18\x03 \x01(\x03R\tfreeSpace\x127\n" +
+	"\blocation\x18\x04 \x01(\v2\x1b.proto.metadata.v1.LocationR\blocation\".\n" +
+	"\bGeoPoint\x12\x10\n" +
+	"\x03lat\x18\x01 \x01(\x01R\x03lat\x12\x10\n" +
+	"\x03lon\x18\x02 \x01(\x01R\x03lon\"e\n" +
+	"\bLocation\x12\x12\n" +
+	"\x04zone\x18\x01 \x01(\tR\x04zone\x12\x16\n" +
+	"\x06region\x18\x02 \x01(\tR\x06region\x12-\n" +
+	"\x03geo\x18\x03 \x01(\v2\x1b.proto.metadata.v1.GeoPointR\x03geo2\xe4\n" +
 	"\n" +
 	"\x0fMetadataService\x12Y\n" +
 	"\n" +
@@ -2170,7 +2312,7 @@ func file_proto_metadata_v1_metadata_proto_rawDescGZIP() []byte {
 	return file_proto_metadata_v1_metadata_proto_rawDescData
 }
 
-var file_proto_metadata_v1_metadata_proto_msgTypes = make([]protoimpl.MessageInfo, 32)
+var file_proto_metadata_v1_metadata_proto_msgTypes = make([]protoimpl.MessageInfo, 34)
 var file_proto_metadata_v1_metadata_proto_goTypes = []any{
 	(*CreateFileRequest)(nil),           // 0: proto.metadata.v1.CreateFileRequest
 	(*CreateFileResponse)(nil),          // 1: proto.metadata.v1.CreateFileResponse
@@ -2204,6 +2346,8 @@ var file_proto_metadata_v1_metadata_proto_goTypes = []any{
 	(*FileInfo)(nil),                    // 29: proto.metadata.v1.FileInfo
 	(*ChunkInfo)(nil),                   // 30: proto.metadata.v1.ChunkInfo
 	(*NodeInfo)(nil),                    // 31: proto.metadata.v1.NodeInfo
+	(*GeoPoint)(nil),                    // 32: proto.metadata.v1.GeoPoint
+	(*Location)(nil),                    // 33: proto.metadata.v1.Location
 }
 var file_proto_metadata_v1_metadata_proto_depIdxs = []int32{
 	2,  // 0: proto.metadata.v1.CreateFileResponse.placements:type_name -> proto.metadata.v1.ChunkPlacement
@@ -2214,40 +2358,43 @@ var file_proto_metadata_v1_metadata_proto_depIdxs = []int32{
 	29, // 5: proto.metadata.v1.ListFilesResponse.files:type_name -> proto.metadata.v1.FileInfo
 	31, // 6: proto.metadata.v1.GetChunkLocationsResponse.nodes:type_name -> proto.metadata.v1.NodeInfo
 	31, // 7: proto.metadata.v1.ReplacePipelineNodeResponse.nodes:type_name -> proto.metadata.v1.NodeInfo
-	26, // 8: proto.metadata.v1.HeartbeatResponse.repair_jobs:type_name -> proto.metadata.v1.RepairInstruction
-	0,  // 9: proto.metadata.v1.MetadataService.CreateFile:input_type -> proto.metadata.v1.CreateFileRequest
-	3,  // 10: proto.metadata.v1.MetadataService.GetFile:input_type -> proto.metadata.v1.GetFileRequest
-	5,  // 11: proto.metadata.v1.MetadataService.StatFile:input_type -> proto.metadata.v1.StatFileRequest
-	6,  // 12: proto.metadata.v1.MetadataService.DeleteFile:input_type -> proto.metadata.v1.DeleteFileRequest
-	10, // 13: proto.metadata.v1.MetadataService.ListFiles:input_type -> proto.metadata.v1.ListFilesRequest
-	8,  // 14: proto.metadata.v1.MetadataService.CommitFile:input_type -> proto.metadata.v1.CommitFileRequest
-	12, // 15: proto.metadata.v1.MetadataService.CommitChunk:input_type -> proto.metadata.v1.CommitChunkRequest
-	14, // 16: proto.metadata.v1.MetadataService.GetChunkLocations:input_type -> proto.metadata.v1.GetChunkLocationsRequest
-	16, // 17: proto.metadata.v1.MetadataService.ReportCorruption:input_type -> proto.metadata.v1.ReportCorruptionRequest
-	18, // 18: proto.metadata.v1.MetadataService.ReplacePipelineNode:input_type -> proto.metadata.v1.ReplacePipelineNodeRequest
-	20, // 19: proto.metadata.v1.MetadataService.RegisterNode:input_type -> proto.metadata.v1.RegisterNodeRequest
-	22, // 20: proto.metadata.v1.MetadataService.DeregisterNode:input_type -> proto.metadata.v1.DeregisterNodeRequest
-	24, // 21: proto.metadata.v1.MetadataService.Heartbeat:input_type -> proto.metadata.v1.HeartbeatRequest
-	27, // 22: proto.metadata.v1.MetadataService.ReportRepairResult:input_type -> proto.metadata.v1.ReportRepairResultRequest
-	1,  // 23: proto.metadata.v1.MetadataService.CreateFile:output_type -> proto.metadata.v1.CreateFileResponse
-	4,  // 24: proto.metadata.v1.MetadataService.GetFile:output_type -> proto.metadata.v1.GetFileResponse
-	4,  // 25: proto.metadata.v1.MetadataService.StatFile:output_type -> proto.metadata.v1.GetFileResponse
-	7,  // 26: proto.metadata.v1.MetadataService.DeleteFile:output_type -> proto.metadata.v1.DeleteFileResponse
-	11, // 27: proto.metadata.v1.MetadataService.ListFiles:output_type -> proto.metadata.v1.ListFilesResponse
-	9,  // 28: proto.metadata.v1.MetadataService.CommitFile:output_type -> proto.metadata.v1.CommitFileResponse
-	13, // 29: proto.metadata.v1.MetadataService.CommitChunk:output_type -> proto.metadata.v1.CommitChunkResponse
-	15, // 30: proto.metadata.v1.MetadataService.GetChunkLocations:output_type -> proto.metadata.v1.GetChunkLocationsResponse
-	17, // 31: proto.metadata.v1.MetadataService.ReportCorruption:output_type -> proto.metadata.v1.ReportCorruptionResponse
-	19, // 32: proto.metadata.v1.MetadataService.ReplacePipelineNode:output_type -> proto.metadata.v1.ReplacePipelineNodeResponse
-	21, // 33: proto.metadata.v1.MetadataService.RegisterNode:output_type -> proto.metadata.v1.RegisterNodeResponse
-	23, // 34: proto.metadata.v1.MetadataService.DeregisterNode:output_type -> proto.metadata.v1.DeregisterNodeResponse
-	25, // 35: proto.metadata.v1.MetadataService.Heartbeat:output_type -> proto.metadata.v1.HeartbeatResponse
-	28, // 36: proto.metadata.v1.MetadataService.ReportRepairResult:output_type -> proto.metadata.v1.ReportRepairResultResponse
-	23, // [23:37] is the sub-list for method output_type
-	9,  // [9:23] is the sub-list for method input_type
-	9,  // [9:9] is the sub-list for extension type_name
-	9,  // [9:9] is the sub-list for extension extendee
-	0,  // [0:9] is the sub-list for field type_name
+	33, // 8: proto.metadata.v1.RegisterNodeRequest.location:type_name -> proto.metadata.v1.Location
+	26, // 9: proto.metadata.v1.HeartbeatResponse.repair_jobs:type_name -> proto.metadata.v1.RepairInstruction
+	33, // 10: proto.metadata.v1.NodeInfo.location:type_name -> proto.metadata.v1.Location
+	32, // 11: proto.metadata.v1.Location.geo:type_name -> proto.metadata.v1.GeoPoint
+	0,  // 12: proto.metadata.v1.MetadataService.CreateFile:input_type -> proto.metadata.v1.CreateFileRequest
+	3,  // 13: proto.metadata.v1.MetadataService.GetFile:input_type -> proto.metadata.v1.GetFileRequest
+	5,  // 14: proto.metadata.v1.MetadataService.StatFile:input_type -> proto.metadata.v1.StatFileRequest
+	6,  // 15: proto.metadata.v1.MetadataService.DeleteFile:input_type -> proto.metadata.v1.DeleteFileRequest
+	10, // 16: proto.metadata.v1.MetadataService.ListFiles:input_type -> proto.metadata.v1.ListFilesRequest
+	8,  // 17: proto.metadata.v1.MetadataService.CommitFile:input_type -> proto.metadata.v1.CommitFileRequest
+	12, // 18: proto.metadata.v1.MetadataService.CommitChunk:input_type -> proto.metadata.v1.CommitChunkRequest
+	14, // 19: proto.metadata.v1.MetadataService.GetChunkLocations:input_type -> proto.metadata.v1.GetChunkLocationsRequest
+	16, // 20: proto.metadata.v1.MetadataService.ReportCorruption:input_type -> proto.metadata.v1.ReportCorruptionRequest
+	18, // 21: proto.metadata.v1.MetadataService.ReplacePipelineNode:input_type -> proto.metadata.v1.ReplacePipelineNodeRequest
+	20, // 22: proto.metadata.v1.MetadataService.RegisterNode:input_type -> proto.metadata.v1.RegisterNodeRequest
+	22, // 23: proto.metadata.v1.MetadataService.DeregisterNode:input_type -> proto.metadata.v1.DeregisterNodeRequest
+	24, // 24: proto.metadata.v1.MetadataService.Heartbeat:input_type -> proto.metadata.v1.HeartbeatRequest
+	27, // 25: proto.metadata.v1.MetadataService.ReportRepairResult:input_type -> proto.metadata.v1.ReportRepairResultRequest
+	1,  // 26: proto.metadata.v1.MetadataService.CreateFile:output_type -> proto.metadata.v1.CreateFileResponse
+	4,  // 27: proto.metadata.v1.MetadataService.GetFile:output_type -> proto.metadata.v1.GetFileResponse
+	4,  // 28: proto.metadata.v1.MetadataService.StatFile:output_type -> proto.metadata.v1.GetFileResponse
+	7,  // 29: proto.metadata.v1.MetadataService.DeleteFile:output_type -> proto.metadata.v1.DeleteFileResponse
+	11, // 30: proto.metadata.v1.MetadataService.ListFiles:output_type -> proto.metadata.v1.ListFilesResponse
+	9,  // 31: proto.metadata.v1.MetadataService.CommitFile:output_type -> proto.metadata.v1.CommitFileResponse
+	13, // 32: proto.metadata.v1.MetadataService.CommitChunk:output_type -> proto.metadata.v1.CommitChunkResponse
+	15, // 33: proto.metadata.v1.MetadataService.GetChunkLocations:output_type -> proto.metadata.v1.GetChunkLocationsResponse
+	17, // 34: proto.metadata.v1.MetadataService.ReportCorruption:output_type -> proto.metadata.v1.ReportCorruptionResponse
+	19, // 35: proto.metadata.v1.MetadataService.ReplacePipelineNode:output_type -> proto.metadata.v1.ReplacePipelineNodeResponse
+	21, // 36: proto.metadata.v1.MetadataService.RegisterNode:output_type -> proto.metadata.v1.RegisterNodeResponse
+	23, // 37: proto.metadata.v1.MetadataService.DeregisterNode:output_type -> proto.metadata.v1.DeregisterNodeResponse
+	25, // 38: proto.metadata.v1.MetadataService.Heartbeat:output_type -> proto.metadata.v1.HeartbeatResponse
+	28, // 39: proto.metadata.v1.MetadataService.ReportRepairResult:output_type -> proto.metadata.v1.ReportRepairResultResponse
+	26, // [26:40] is the sub-list for method output_type
+	12, // [12:26] is the sub-list for method input_type
+	12, // [12:12] is the sub-list for extension type_name
+	12, // [12:12] is the sub-list for extension extendee
+	0,  // [0:12] is the sub-list for field type_name
 }
 
 func init() { file_proto_metadata_v1_metadata_proto_init() }
@@ -2261,7 +2408,7 @@ func file_proto_metadata_v1_metadata_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_metadata_v1_metadata_proto_rawDesc), len(file_proto_metadata_v1_metadata_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   32,
+			NumMessages:   34,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -10,6 +10,7 @@ import (
 
 	pb_meta "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	dfserrors "github.com/satyam709/distributed-fs/internal/errors"
+	"github.com/satyam709/distributed-fs/internal/topology"
 	"github.com/satyam709/distributed-fs/storage/metaclient"
 	"github.com/satyam709/distributed-fs/storage/replication"
 	"github.com/stretchr/testify/assert"
@@ -23,6 +24,7 @@ type mockNodeInfo struct {
 	freeSpace  uint64
 	nodeID     string
 	chunkCount uint32
+	location   topology.Location
 
 	mu     sync.Mutex
 	chunks []string
@@ -30,10 +32,11 @@ type mockNodeInfo struct {
 	onList func()
 }
 
-func (m *mockNodeInfo) GetFreeSpace() uint64  { return m.freeSpace }
-func (m *mockNodeInfo) GetNodeID() string     { return m.nodeID }
-func (m *mockNodeInfo) GetChunkCount() uint32 { return m.chunkCount }
-func (m *mockNodeInfo) GetGrpcAddr() string   { return ":4000" }
+func (m *mockNodeInfo) GetFreeSpace() uint64           { return m.freeSpace }
+func (m *mockNodeInfo) GetNodeID() string              { return m.nodeID }
+func (m *mockNodeInfo) GetChunkCount() uint32          { return m.chunkCount }
+func (m *mockNodeInfo) GetGrpcAddr() string            { return ":4000" }
+func (m *mockNodeInfo) GetLocation() topology.Location { return m.location }
 func (m *mockNodeInfo) GetChunkList() ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

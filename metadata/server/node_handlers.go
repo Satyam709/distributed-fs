@@ -5,6 +5,7 @@ import (
 	"time"
 
 	pb "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
+	"github.com/satyam709/distributed-fs/internal/topology"
 	"github.com/satyam709/distributed-fs/metadata/fsm"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -27,6 +28,7 @@ func (h *MetadataServiceHandler) RegisterNode(ctx context.Context, req *pb.Regis
 		FreeSpace:  uint64(req.FreeSpace),
 		ChunkCount: uint64(len(req.ChunkIds)),
 		CreatedAt:  receivedAt,
+		Location:   topology.FromProto(req.Location),
 	})
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "error creating register command: %v", err)

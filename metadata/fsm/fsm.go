@@ -530,6 +530,7 @@ func (mfsm *MetadataFSM) handleCmdRegisterNode(req CommandRegisterNode) error {
 		node.FreeSpace = req.FreeSpace
 		node.ChunkCount = req.ChunkCount
 		node.UpdatedAt = req.CreatedAt
+		node.Zone, node.Region, node.Geo = req.Location.Zone, req.Location.Region, req.Location.Geo
 		return nil
 	}
 
@@ -543,6 +544,9 @@ func (mfsm *MetadataFSM) handleCmdRegisterNode(req CommandRegisterNode) error {
 		UpdatedAt:    req.CreatedAt,
 		Status:       NodeStatusAlive,
 		ChunkCount:   req.ChunkCount,
+		Zone:         req.Location.Zone,
+		Region:       req.Location.Region,
+		Geo:          req.Location.Geo,
 	}
 	return nil
 }
@@ -1207,6 +1211,9 @@ func (mfsm *MetadataFSM) handleCmdRegisterMetadataNode(req CommandRegisterMetada
 		NodeID:   req.NodeID,
 		RaftAddr: req.RaftAddr,
 		GrpcAddr: req.GrpcAddr,
+		Zone:     req.Location.Zone,
+		Region:   req.Location.Region,
+		Geo:      req.Location.Geo,
 	}
 	return upsert(&mfsm.mnMutex, mfsm.mdNodeRegistry, req.RaftAddr, entry)
 }
@@ -1428,13 +1435,13 @@ func (mfsm *MetadataFSM) ReplicaView(chunkID string) (ReplicaView, error) {
 		}
 		switch {
 		case node.Status.Serves():
-			v.Serving = append(v.Serving, *node)
-			v.Sources = append(v.Sources, *node)
+			v.Serving = append(v.Serving, node.Clone())
+			v.Sources = append(v.Sources, node.Clone())
 			if node.Status == NodeStatusAlive {
 				v.Alive++
 			}
 		case node.Status.IsSource():
-			v.Sources = append(v.Sources, *node)
+			v.Sources = append(v.Sources, node.Clone())
 		}
 	}
 	v.Durable = len(v.Serving)
@@ -1512,7 +1519,7 @@ func (mfsm *MetadataFSM) GetLiveNodes() ([]NodeEntry, error) {
 	nodes := make([]NodeEntry, 0)
 	for _, node := range mfsm.nodeRegistry {
 		if node.Status == NodeStatusAlive {
-			nodes = append(nodes, *node)
+			nodes = append(nodes, node.Clone())
 		}
 	}
 	return nodes, nil
@@ -1603,7 +1610,7 @@ func (mfsm *MetadataFSM) GetAllNodes() []NodeEntry {
 
 	nodes := make([]NodeEntry, 0, len(mfsm.nodeRegistry))
 	for _, node := range mfsm.nodeRegistry {
-		nodes = append(nodes, *node)
+		nodes = append(nodes, node.Clone())
 	}
 	return nodes
 }

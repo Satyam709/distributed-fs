@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/satyam709/distributed-fs/internal/logging"
+	"github.com/satyam709/distributed-fs/internal/topology"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -483,4 +484,37 @@ func TestSnapshot_RegistryCounts(t *testing.T) {
 	assert.Equal(t, len(original.chunkRegistry), len(restored.chunkRegistry))
 	assert.Equal(t, len(original.nodeRegistry), len(restored.nodeRegistry))
 	assert.Equal(t, len(original.repairJobRegistry), len(restored.repairJobRegistry))
+}
+
+// TestSnapshot_KeepsLocations verifies that node locations survive a
+// snapshot round trip, a missing geo included.
+func TestSnapshot_KeepsLocations(t *testing.T) {
+	original := newTestFSM(t)
+	applyOK(t, original, CmdRegisterNode, CommandRegisterNode{
+		NodeID: "placed", Address: "a:1",
+		Location: topology.Location{Zone: "z", Region: "r", Geo: &topology.Geo{Lat: -33.9, Lon: 151.2}},
+	})
+	applyOK(t, original, CmdRegisterNode, CommandRegisterNode{NodeID: "unplaced", Address: "a:2"})
+	applyOK(t, original, CmdRegisterMetadataNode, CommandRegisterMetadataNode{
+		NodeID: "m", RaftAddr: "r:1", GrpcAddr: "g:1",
+		Location: topology.Location{Zone: "mz", Geo: &topology.Geo{Lat: 1, Lon: 2}},
+	})
+
+	restored := newTestFSM(t)
+	require.NoError(t, restored.Restore(io.NopCloser(bytes.NewReader(snapshotAndPersist(t, original)))))
+
+	placed, err := restored.GetNode("placed")
+	require.NoError(t, err)
+	assert.Equal(t, "z", placed.Zone)
+	assert.Equal(t, "r", placed.Region)
+	assert.Equal(t, &topology.Geo{Lat: -33.9, Lon: 151.2}, placed.Geo)
+
+	unplaced, err := restored.GetNode("unplaced")
+	require.NoError(t, err)
+	assert.Nil(t, unplaced.Geo)
+
+	m, err := restored.GetMetadataNodeByRaftAddr("r:1")
+	require.NoError(t, err)
+	assert.Equal(t, "mz", m.Zone)
+	assert.Equal(t, &topology.Geo{Lat: 1, Lon: 2}, m.Geo)
 }

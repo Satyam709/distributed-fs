@@ -48,6 +48,20 @@ Environment variables take precedence over JSON file values. Defaults are applie
 
 ---
 
+## Node Location (Metadata and Storage)
+
+Metadata and storage nodes both read where they run from the same settings. Each node sends its location when it registers, and a re-register replaces it. The web console uses it to place nodes on its map.
+
+| Setting | JSON key | Default | Purpose |
+|---|---|---|---|
+| `DFS_ZONE` | `zone` | empty | Free-form zone name, such as `blr-a` |
+| `DFS_REGION` | `region` | empty | Free-form region name, such as `in-south` |
+| `DFS_GEO` | `geo` | empty | Position as `"<lat>,<lon>"` in decimal degrees, such as `12.97,77.59` |
+
+Every field is optional. In `DFS_GEO`, whitespace around either number is allowed. The latitude must be in [-90, 90] and the longitude in [-180, 180]. Any other value fails config validation at startup. An empty value means no geo: the node is listed as unplaced beside the map.
+
+---
+
 ## Metadata Node Configuration
 
 ### Key Settings for Linking

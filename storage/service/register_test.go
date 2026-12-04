@@ -6,6 +6,7 @@ import (
 	"time"
 
 	pb_meta "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
+	"github.com/satyam709/distributed-fs/internal/topology"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -32,4 +33,17 @@ func TestRegister_SendsFullReportWithReportTime(t *testing.T) {
 	assert.Equal(t, []string{"a", "b"}, client.got.ChunkIds)
 	assert.GreaterOrEqual(t, client.got.ReportTimeUnixMs, before)
 	assert.LessOrEqual(t, client.got.ReportTimeUnixMs, time.Now().UnixMilli())
+}
+
+func TestRegister_SendsLocation(t *testing.T) {
+	client := &registerRecorder{}
+	ni := &mockNodeInfo{nodeID: "n1", location: topology.Location{Zone: "blr", Region: "in", Geo: &topology.Geo{Lat: 12.5, Lon: 77.5}}}
+
+	require.NoError(t, NewStorageNodeRegisterer(ni, client).RegisterWithMetadata(context.Background()))
+
+	require.NotNil(t, client.got)
+	assert.Equal(t, "blr", client.got.GetLocation().GetZone())
+	assert.Equal(t, "in", client.got.GetLocation().GetRegion())
+	assert.InDelta(t, 12.5, client.got.GetLocation().GetGeo().GetLat(), 0)
+	assert.InDelta(t, 77.5, client.got.GetLocation().GetGeo().GetLon(), 0)
 }

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/satyam709/distributed-fs/internal/topology"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -353,4 +354,40 @@ func TestPipelineSettings_RejectsNonPositive(t *testing.T) {
 
 	t.Setenv(EnvStoragePipelineWindow, "many")
 	assert.Error(t, DefaultStorageNodeConfig().ApplyEnv())
+}
+
+func TestConfig_DFSGeoInvalid(t *testing.T) {
+	for _, v := range []string{"91,0", "0,181", "abc", "1", "1,2,3"} {
+		t.Run(v, func(t *testing.T) {
+			t.Setenv(EnvStorageJsonConfigPath, "")
+			t.Setenv(topology.EnvGeo, v)
+			_, err := LoadConfigDefaultFlow()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), topology.EnvGeo)
+		})
+	}
+
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	require.NoError(t, os.WriteFile(configPath, []byte(`{"geo": "-95,0"}`), 0o644))
+	_, err := LoadFromJSON(configPath)
+	assert.Error(t, err, "an out-of-range JSON geo must be rejected")
+}
+
+func TestConfig_Location_JSONAndEnv(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	require.NoError(t, os.WriteFile(configPath,
+		[]byte(`{"zone": "z-json", "region": "r-json", "geo": "12.5,77.5"}`), 0o644))
+	cfg, err := LoadFromJSON(configPath)
+	require.NoError(t, err)
+	assert.Equal(t, topology.Location{Zone: "z-json", Region: "r-json", Geo: &topology.Geo{Lat: 12.5, Lon: 77.5}},
+		cfg.Location)
+
+	t.Setenv(topology.EnvZone, "z-env")
+	t.Setenv(topology.EnvRegion, "r-env")
+	t.Setenv(topology.EnvGeo, "-1,-2")
+	require.NoError(t, cfg.ApplyEnv())
+	assert.Equal(t, topology.Location{Zone: "z-env", Region: "r-env", Geo: &topology.Geo{Lat: -1, Lon: -2}},
+		cfg.Location, "env overrides JSON")
+
+	assert.Equal(t, topology.Location{}, DefaultStorageNodeConfig().Location, "location is optional")
 }

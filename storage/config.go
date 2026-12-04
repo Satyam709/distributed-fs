@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/satyam709/distributed-fs/internal/logging"
 	wire "github.com/satyam709/distributed-fs/internal/pipeline"
+	"github.com/satyam709/distributed-fs/internal/topology"
 )
 
 const (
@@ -94,6 +95,10 @@ type StorageNodeConfig struct {
 	// waits pipeline.ChainAckTimeout(base, len(downstream)) for a downstream
 	// ack, and base for the next packet from upstream mid-chunk.
 	PipelineAckTimeout time.Duration `json:"pipeline_ack_timeout"`
+
+	// Location is where this node runs, from DFS_ZONE, DFS_REGION and
+	// DFS_GEO (JSON keys zone, region and geo). Every field is optional.
+	Location topology.Location `json:"-"`
 }
 
 func DefaultStorageNodeConfig() *StorageNodeConfig {
@@ -154,6 +159,9 @@ func (c *StorageNodeConfig) ApplyJSON(path string) error {
 		RetryMaxBackoff         *string   `json:"retry_max_backoff"`
 		PipelineWindow          *int      `json:"pipeline_window"`
 		PipelineAckTimeout      *string   `json:"pipeline_ack_timeout"`
+		Zone                    *string   `json:"zone"`
+		Region                  *string   `json:"region"`
+		Geo                     *string   `json:"geo"`
 	}
 
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -186,6 +194,17 @@ func (c *StorageNodeConfig) ApplyJSON(path string) error {
 	}
 	if raw.PipelineWindow != nil {
 		c.PipelineWindow = *raw.PipelineWindow
+	}
+	if raw.Zone != nil {
+		c.Location.Zone = *raw.Zone
+	}
+	if raw.Region != nil {
+		c.Location.Region = *raw.Region
+	}
+	if raw.Geo != nil {
+		if c.Location.Geo, err = topology.ParseGeo(*raw.Geo); err != nil {
+			return fmt.Errorf("config: geo: %w", err)
+		}
 	}
 
 	if raw.Timeout != nil {
@@ -300,7 +319,7 @@ func (c *StorageNodeConfig) ApplyEnv() error {
 	if err := c.applyDurationEnv(EnvStoragePipelineAckTimeout, &c.PipelineAckTimeout); err != nil {
 		return err
 	}
-	return nil
+	return c.Location.ApplyEnv()
 }
 
 func (c *StorageNodeConfig) applyDurationEnv(key string, target *time.Duration) error {

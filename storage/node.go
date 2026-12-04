@@ -10,6 +10,7 @@ import (
 
 	pb_storage "github.com/satyam709/distributed-fs/gen/proto/storage/v1"
 	"github.com/satyam709/distributed-fs/internal/logging"
+	"github.com/satyam709/distributed-fs/internal/topology"
 	"github.com/satyam709/distributed-fs/storage/metaclient"
 	"github.com/satyam709/distributed-fs/storage/pipeline"
 	"github.com/satyam709/distributed-fs/storage/replication"
@@ -154,6 +155,12 @@ func (s *StorageNode) GetGrpcAddr() string {
 		return s.grpcLis.Addr().String()
 	}
 	return s.config.GRPCAddr
+}
+
+// GetLocation returns where this node runs, as configured.
+// Implements the service.NodeInfo interface.
+func (s *StorageNode) GetLocation() topology.Location {
+	return s.config.Location
 }
 
 // BoundAddr returns the actual address the node is listening on.

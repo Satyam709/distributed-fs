@@ -64,6 +64,7 @@ import (
 	"github.com/satyam709/distributed-fs/internal/logging"
 	"github.com/satyam709/distributed-fs/internal/pipeline"
 	"github.com/satyam709/distributed-fs/internal/retry"
+	"github.com/satyam709/distributed-fs/internal/topology"
 	"github.com/satyam709/distributed-fs/metadata"
 	"github.com/satyam709/distributed-fs/storage"
 	"github.com/satyam709/distributed-fs/storage/metaclient"
@@ -227,6 +228,15 @@ func WithStorageServerOptions(o ...grpc.ServerOption) StorageOption {
 func WithStorageCapacity(bytes uint64) StorageOption {
 	return func(s *StorageSetup) {
 		s.CapacityBytes = bytes
+	}
+}
+
+// WithStorageLocation sets the storage node's location, as DFS_ZONE,
+// DFS_REGION and DFS_GEO would. Combine with ForStorageNode to place one
+// node only.
+func WithStorageLocation(loc topology.Location) StorageOption {
+	return func(s *StorageSetup) {
+		s.Config.Location = loc
 	}
 }
 

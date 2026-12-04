@@ -158,6 +158,8 @@ message RegisterNodeRequest {
   // committed after it are never evicted for being absent. Zero means the
   // time the request was received.
   int64 report_time_unix_ms = 5;
+  // Where the node runs. Every field is optional.
+  Location location = 6;
 }
 
 message RegisterNodeResponse {
@@ -261,4 +263,20 @@ message NodeInfo {
   string node_id = 1;
   string address = 2;
   int64 free_space = 3;
+  Location location = 4;
+}
+
+// A point on the globe in decimal degrees: lat in [-90, 90], lon in
+// [-180, 180].
+message GeoPoint {
+  double lat = 1;
+  double lon = 2;
+}
+
+// Where a node runs. Every field is optional: a node without geo is shown
+// as unplaced.
+message Location {
+  string zone = 1;
+  string region = 2;
+  GeoPoint geo = 3;
 }

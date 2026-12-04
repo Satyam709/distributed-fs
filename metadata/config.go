@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/satyam709/distributed-fs/internal/pipeline"
+	"github.com/satyam709/distributed-fs/internal/topology"
 )
 
 const (
@@ -120,6 +121,10 @@ type NodeConfig struct {
 	UploadLeaseTTL   time.Duration `json:"upload_lease_ttl"`
 	GCInterval       time.Duration `json:"gc_interval"`
 	DeleteBatchLimit int           `json:"delete_batch_limit"`
+
+	// Location is where this node runs, from DFS_ZONE, DFS_REGION and
+	// DFS_GEO (JSON keys zone, region and geo). Every field is optional.
+	Location topology.Location `json:"-"`
 }
 
 func DefaultNodeConfig() NodeConfig {
@@ -272,6 +277,10 @@ func (c *NodeConfig) ApplyJSON(path string) error {
 		UploadLeaseTTL   json.RawMessage `json:"upload_lease_ttl"`
 		GCInterval       json.RawMessage `json:"gc_interval"`
 		DeleteBatchLimit *int            `json:"delete_batch_limit"`
+
+		Zone   *string `json:"zone"`
+		Region *string `json:"region"`
+		Geo    *string `json:"geo"`
 	}
 
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -319,6 +328,19 @@ func (c *NodeConfig) ApplyJSON(path string) error {
 	}
 	if raw.DeleteBatchLimit != nil {
 		c.DeleteBatchLimit = *raw.DeleteBatchLimit
+	}
+	if raw.Zone != nil {
+		c.Location.Zone = *raw.Zone
+	}
+	if raw.Region != nil {
+		c.Location.Region = *raw.Region
+	}
+	if raw.Geo != nil {
+		geo, err := topology.ParseGeo(*raw.Geo)
+		if err != nil {
+			return fmt.Errorf("config: geo: %w", err)
+		}
+		c.Location.Geo = geo
 	}
 
 	if err := applyDurationJSON(raw.SuspectTimeout, &c.SuspectTimeout); err != nil {
@@ -468,7 +490,7 @@ func (c *NodeConfig) ApplyEnv() error {
 		}
 		c.DeleteBatchLimit = parsed
 	}
-	return nil
+	return c.Location.ApplyEnv()
 }
 
 func applyDurationJSON(raw json.RawMessage, target *time.Duration) error {

@@ -345,6 +345,7 @@ func (a *MetadataApp) registerInFSM() {
 		NodeID:   a.Config.NodeID,
 		RaftAddr: a.Config.RaftAdvertiseAddr(),
 		GrpcAddr: grpcAddr,
+		Location: a.Config.Location,
 	})
 	if err != nil {
 		a.logger.Error("failed to build RegisterMetadataNode command", err)

@@ -49,6 +49,7 @@ func (s *StorageNodeRegisterer) RegisterWithMetadata(ctx context.Context) error 
 		FreeSpace:        int64(s.nodeinfo.GetFreeSpace()),
 		ChunkIds:         chunkIDs,
 		ReportTimeUnixMs: reportTime.UnixMilli(),
+		Location:         s.nodeinfo.GetLocation().ToProto(),
 	})
 	if err != nil {
 		return err

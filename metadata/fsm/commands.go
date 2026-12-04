@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/raft"
+	"github.com/satyam709/distributed-fs/internal/topology"
 )
 
 // MetadataCmdType identifies the kind of mutation being applied to the FSM.
@@ -118,6 +119,8 @@ type CommandRegisterNode struct {
 	FreeSpace  uint64    `json:"freespace"`
 	ChunkCount uint64    `json:"chunkcount"`
 	CreatedAt  time.Time `json:"created_at"`
+	// Location is stored verbatim; a re-register overwrites it.
+	Location topology.Location `json:"location"`
 }
 
 // CommandDeregisterNode marks a node as draining (graceful shutdown).
@@ -287,6 +290,8 @@ type CommandRegisterMetadataNode struct {
 	NodeID   string `json:"node_id"`
 	RaftAddr string `json:"raft_addr"`
 	GrpcAddr string `json:"grpc_addr"`
+	// Location is stored verbatim; a re-register overwrites it.
+	Location topology.Location `json:"location"`
 }
 
 // CommandDeregisterMetadataNode removes a metadata node from the address

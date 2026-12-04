@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/satyam709/distributed-fs/internal/topology"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -81,6 +82,65 @@ func TestHandleCmdRegisterNode(t *testing.T) {
 			tc.assertPost(t, m)
 		})
 	}
+}
+
+// A register stores the location verbatim; a re-register overwrites it,
+// including clearing the geo.
+func TestRegisterNode_StoresLocation(t *testing.T) {
+	m := newTestFSM(t)
+	now := time.Now()
+
+	applyOK(t, m, CmdRegisterNode, CommandRegisterNode{
+		NodeID: "node-1", Address: "a:1", CreatedAt: now,
+		Location: topology.Location{Zone: "z1", Region: "r1", Geo: &topology.Geo{Lat: 1, Lon: 2}},
+	})
+	n, err := m.GetNode("node-1")
+	require.NoError(t, err)
+	assert.Equal(t, "z1", n.Zone)
+	assert.Equal(t, "r1", n.Region)
+	assert.Equal(t, &topology.Geo{Lat: 1, Lon: 2}, n.Geo)
+
+	applyOK(t, m, CmdRegisterNode, CommandRegisterNode{
+		NodeID: "node-1", Address: "a:1", CreatedAt: now.Add(time.Second),
+		Location: topology.Location{Zone: "z2"},
+	})
+	n, err = m.GetNode("node-1")
+	require.NoError(t, err)
+	assert.Equal(t, "z2", n.Zone)
+	assert.Empty(t, n.Region)
+	assert.Nil(t, n.Geo)
+}
+
+func TestRegisterMetadataNode_StoresLocation(t *testing.T) {
+	m := newTestFSM(t)
+	applyOK(t, m, CmdRegisterMetadataNode, CommandRegisterMetadataNode{
+		NodeID: "meta-1", RaftAddr: "r:1", GrpcAddr: "g:1",
+		Location: topology.Location{Zone: "z1", Region: "r1", Geo: &topology.Geo{Lat: 3, Lon: 4}},
+	})
+	e, err := m.GetMetadataNodeByRaftAddr("r:1")
+	require.NoError(t, err)
+	assert.Equal(t, "z1", e.Zone)
+	assert.Equal(t, "r1", e.Region)
+	assert.Equal(t, &topology.Geo{Lat: 3, Lon: 4}, e.Geo)
+
+	applyOK(t, m, CmdRegisterMetadataNode, CommandRegisterMetadataNode{
+		NodeID: "meta-1", RaftAddr: "r:1", GrpcAddr: "g:1",
+	})
+	e, err = m.GetMetadataNodeByRaftAddr("r:1")
+	require.NoError(t, err)
+	assert.Empty(t, e.Zone)
+	assert.Nil(t, e.Geo)
+}
+
+func TestNodeEntryClone_DeepCopiesGeo(t *testing.T) {
+	orig := NodeEntry{NodeID: "n", Zone: "z", Geo: &topology.Geo{Lat: 1, Lon: 2}}
+	c := orig.Clone()
+	require.NotNil(t, c.Geo)
+	assert.NotSame(t, orig.Geo, c.Geo)
+	c.Geo.Lat = 50
+	assert.InDelta(t, 1.0, orig.Geo.Lat, 0)
+
+	assert.Nil(t, NodeEntry{NodeID: "n"}.Clone().Geo)
 }
 
 func TestHandleCmdDeregisterNode(t *testing.T) {
