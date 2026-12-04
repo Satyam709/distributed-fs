@@ -564,34 +564,79 @@ func (iv *Invariants) readReplica(ctx context.Context, addr, chunkID string) {
 	}
 }
 
-// CheckFlipsRepaired polls until no flipped node still holds its flipped
-// chunk with corrupt bytes: each one has the chunk no longer (quarantined
-// or removed), or holds it with content matching its index again
-// (re-replicated), or the chunk is no longer live (deleted, so its bytes
-// are garbage awaiting collection). It fails if that does not happen by
-// deadline (Review Focus 4). Call it only once the Injector has stopped.
+// CheckFlipsRepaired polls until every flipped chunk still live (in the
+// FSM and not being deleted) has a sound replica set, and fails if that
+// does not happen by deadline (Review Focus 4):
+//
+//   - at least ReplicationFactor serving replicas;
+//   - every listed replica present on its node and passing Store.Verify;
+//   - the flipped node not listed unless its copy verifies again, and not
+//     holding its corrupt copy unlisted either.
+//
+// "The flipped node no longer holds the chunk" is not enough: a quarantine
+// alone produces that state, and FSM chunk health counts the replica as
+// serving until the eviction the node reports (asynchronously, through
+// raft) lands, so CheckReplication may pass before any repair. A
+// quarantined replica that is never re-replicated leaves fewer than RF
+// serving replicas, or a listed replica its node does not hold. Call it
+// only once the Injector has stopped.
 func (iv *Invariants) CheckFlipsRepaired(ctx context.Context, flips []Flip, deadline time.Time) error {
 	return pollUntil(ctx, deadline, func(context.Context) error {
 		f := iv.c.LeaderFSM()
 		if f == nil {
 			return errors.New("no metadata leader")
 		}
+		index := map[string]int{} // node ID -> storage index
+		for i := range NumStorage {
+			index[iv.c.StorageNodeID(i)] = i
+		}
 		var errs []error
 		for _, fl := range flips {
-			st := iv.c.Store(fl.Node)
-			if !st.Exists(fl.ChunkID) {
-				continue
+			if err := iv.flipRepaired(f, index, fl); err != nil {
+				errs = append(errs, fmt.Errorf("chunk %s flipped on %s: %w", fl.ChunkID, iv.c.StorageNodeID(fl.Node), err))
 			}
-			if _, err := st.Verify(fl.ChunkID); err == nil {
-				continue
-			}
-			if rec, err := f.GetChunk(fl.ChunkID); err != nil || rec.Status == fsm.ChunkStatusDeleting {
-				continue
-			}
-			errs = append(errs, fmt.Errorf("%s still holds chunk %s with the flipped byte", iv.c.StorageNodeID(fl.Node), fl.ChunkID))
 		}
 		return errors.Join(errs...)
 	})
+}
+
+// flipRepaired checks one flip (see CheckFlipsRepaired).
+func (iv *Invariants) flipRepaired(f *fsm.MetadataFSM, index map[string]int, fl Flip) error {
+	rec, err := f.GetChunk(fl.ChunkID)
+	if err != nil || rec.Status == fsm.ChunkStatusDeleting {
+		return nil // deleted: its bytes are garbage awaiting collection
+	}
+	view, err := f.ReplicaView(fl.ChunkID)
+	if err != nil {
+		return nil // deleted meanwhile
+	}
+	var errs []error
+	if view.Durable < ReplicationFactor {
+		errs = append(errs, fmt.Errorf("%d serving replicas, want %d (replicas %v)", view.Durable, ReplicationFactor, view.Replicas))
+	}
+	listed := false
+	for _, id := range view.Replicas {
+		i, ok := index[id]
+		if !ok {
+			errs = append(errs, fmt.Errorf("replica on unknown node %s", id))
+			continue
+		}
+		listed = listed || i == fl.Node
+		st := iv.c.Store(i)
+		if !st.Exists(fl.ChunkID) {
+			errs = append(errs, fmt.Errorf("listed on %s, which does not hold it", id))
+			continue
+		}
+		if _, err := st.Verify(fl.ChunkID); err != nil {
+			errs = append(errs, fmt.Errorf("listed on %s, whose copy is corrupt: %w", id, err))
+		}
+	}
+	if st := iv.c.Store(fl.Node); !listed && st.Exists(fl.ChunkID) {
+		if _, err := st.Verify(fl.ChunkID); err != nil {
+			errs = append(errs, errors.New("the flipped node still holds its corrupt copy, unlisted"))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // ---------------------------------------------------------------------------

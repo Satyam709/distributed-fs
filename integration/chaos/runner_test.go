@@ -411,3 +411,52 @@ func TestPinnedFile(t *testing.T) {
 	assert.Equal(t, a, pinnedPayload(7), "seeded")
 	assert.NotEqual(t, a, pinnedPayload(8))
 }
+
+// TestInvariants_QuarantinedButNotRepaired: a replica quarantined on its
+// node whose eviction and repair never happened (here quarantined straight
+// in the store, so nothing is reported) leaves the flipped node without the
+// chunk while FSM chunk health still counts it as serving: CheckReplication
+// passes, and so would "the flipped node no longer holds it". The replica
+// set is not sound, and CheckFlipsRepaired must fail (Review Focus 4).
+func TestInvariants_QuarantinedButNotRepaired(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a cluster")
+	}
+	const seed = 12
+	ctx := context.Background()
+	c := StartCluster(t, seed)
+	iv := NewInvariants(t, c, seed)
+	require.NoError(t, waitReady(ctx, iv.admin))
+
+	cl, err := NewSDKClient(ctx, c.NewClient(t), c.MetaAddrs())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cl.Close() })
+	data := make([]byte, ChunkSize/2)
+	for i := range data {
+		data[i] = byte(i * 11)
+	}
+	fileID, err := cl.Put(ctx, Name(seed, 0, 0), data)
+	require.NoError(t, err)
+	recs, err := c.LeaderFSM().GetFileChunks(fileID)
+	require.NoError(t, err)
+	require.Len(t, recs, 1)
+	chunkID := recs[0].ChunkID
+	node := -1
+	for i := range NumStorage {
+		if c.Store(i).Exists(chunkID) {
+			node = i
+			break
+		}
+	}
+	require.GreaterOrEqual(t, node, 0)
+	require.NoError(t, iv.CheckReplication(ctx, time.Now().Add(ConvergeTimeout)))
+	flips := []Flip{{Node: node, ChunkID: chunkID}}
+
+	// Quarantined, never reported: no eviction, no repair. One look each,
+	// before a block report could reveal the missing replica.
+	require.NoError(t, c.Store(node).Quarantine(chunkID))
+	require.NoError(t, iv.CheckReplication(ctx, time.Now()), "FSM chunk health still counts the replica")
+	err = iv.CheckFlipsRepaired(ctx, flips, time.Now())
+	require.Error(t, err, "a quarantined replica that was never re-replicated passed")
+	assert.Contains(t, err.Error(), "does not hold it")
+}
