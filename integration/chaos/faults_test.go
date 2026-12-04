@@ -356,6 +356,8 @@ func TestInjector_BoundsConcurrentFaults(t *testing.T) {
 	require.NoError(t, in.Heal("storage", 2))
 	require.NoError(t, in.Heal("storage", 3))
 	assert.Zero(t, c.Storage[3].Delay(), "Heal clears a slow link")
+	assert.ElementsMatch(t, []int{f0, f1}, in.EverFaulted("meta"))
+	assert.Equal(t, []int{0, 1, 2}, in.EverFaulted("storage"), "refused and slow-link targets do not count")
 
 	// Bad arguments.
 	require.Error(t, in.Isolate("disk", 0))

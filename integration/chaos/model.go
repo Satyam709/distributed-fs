@@ -44,12 +44,17 @@ func (k OpKind) String() string {
 
 // Input is what an operation asked: Put(Name, SHA), Stat(Name),
 // Delete(FileID) of the file Stat found under Name, or List(Prefix).
+//
+// Partition sets the rest: on a List's projection into the partition of
+// one name, Name is that name; on a Stat, ForeignID reports that the
+// FileID it found belongs to another name.
 type Input struct {
-	Kind   OpKind
-	Name   string
-	FileID string
-	SHA    [32]byte
-	Prefix string
+	Kind      OpKind
+	Name      string
+	FileID    string
+	SHA       [32]byte
+	Prefix    string
+	ForeignID bool `json:",omitempty"`
 }
 
 // Output is what an operation answered.
@@ -72,6 +77,9 @@ type Output struct {
 	FileID    string
 	SHA       [32]byte
 	Names     []string
+	// Err is the error of a failed or ambiguous op, for the saved
+	// history; the model ignores it.
+	Err string
 }
 
 // entry is a complete file in the model. FileID is empty when the file
@@ -123,9 +131,13 @@ func (s modelState) equal(o modelState) bool {
 // ambiguous Delete, which steps like a successful one. Hence a model state
 // replayed from a linearization may hold files of ambiguous Puts that
 // never took effect, and lack files an ambiguous Delete never removed.
+//
+// The history is checked per name (see partition), so a state holds one
+// name at most.
 func Model() porcupine.Model {
 	return porcupine.Model{
-		Init: func() any { return newModelState() },
+		Partition: partition,
+		Init:      func() any { return newModelState() },
 		Step: func(state, input, output any) (bool, any) {
 			return step(state.(modelState), input.(Input), output.(Output))
 		},
@@ -175,7 +187,7 @@ func step(s modelState, in Input, out Output) (bool, modelState) {
 		e, found := s.files[in.Name]
 		switch {
 		case out.OK:
-			if !found {
+			if !found || in.ForeignID {
 				return false, s
 			}
 			if e.FileID == "" {
@@ -219,6 +231,104 @@ func step(s modelState, in Input, out Output) (bool, modelState) {
 	return false, s
 }
 
+// partition splits a history into one partition per name, which Porcupine
+// checks on its own: a history is linearizable if every partition is.
+//
+//   - A Put, Stat or Delete goes to the partition of its Name (a Delete's
+//     Name is that of the Stat that found its file).
+//   - A List is projected into the partition of every name under its
+//     prefix, and of every name it returned: the projection's Names hold
+//     that name if the List returned it, nothing otherwise. Each
+//     projection is a membership observation of one name.
+//   - A Stat that found a FileID claimed by another name gets ForeignID,
+//     which fails it: FileIDs are unique, and a file never changes names.
+//     A FileID belongs to the name whose Put returned it, else to the
+//     names whose Stats found it. (Unpartitioned, the seen-FileID guard
+//     caught this whenever the other name's op linearized first.)
+//
+// Linearizability is compositional, so for Put, Stat and Delete, each on
+// one name, this is exact. It drops one constraint: that the per-name
+// observations of a single List come from one snapshot of the namespace.
+// A List that mixes two moments, each name right at some point of the
+// List's interval, passes.
+func partition(history []porcupine.Operation) [][]porcupine.Operation {
+	names := map[string]bool{}
+	putOwner := map[string]string{}            // FileID -> name of the Put that returned it
+	statOwners := map[string]map[string]bool{} // FileID -> names whose Stats found it
+	for _, op := range history {
+		in, out := op.Input.(Input), op.Output.(Output)
+		switch in.Kind {
+		case OpPut:
+			names[in.Name] = true
+			if out.FileID != "" {
+				putOwner[out.FileID] = in.Name
+			}
+		case OpStat:
+			names[in.Name] = true
+			if out.OK {
+				if statOwners[out.FileID] == nil {
+					statOwners[out.FileID] = map[string]bool{}
+				}
+				statOwners[out.FileID][in.Name] = true
+			}
+		case OpDelete:
+			names[in.Name] = true
+		case OpList:
+			for _, n := range out.Names {
+				names[n] = true
+			}
+		}
+	}
+	foreign := func(name, fileID string) bool {
+		if owner, ok := putOwner[fileID]; ok {
+			return owner != name
+		}
+		for n := range statOwners[fileID] {
+			if n != name {
+				return true
+			}
+		}
+		return false
+	}
+
+	sorted := slices.Sorted(maps.Keys(names))
+	parts := map[string][]porcupine.Operation{}
+	for _, op := range history {
+		in, out := op.Input.(Input), op.Output.(Output)
+		if in.Kind != OpList {
+			if in.Kind == OpStat && out.OK && foreign(in.Name, out.FileID) {
+				in.ForeignID = true
+				op.Input = in
+			}
+			parts[in.Name] = append(parts[in.Name], op)
+			continue
+		}
+		returned := map[string]bool{}
+		for _, n := range out.Names {
+			returned[n] = true
+		}
+		for _, n := range sorted {
+			if !strings.HasPrefix(n, in.Prefix) && !returned[n] {
+				continue
+			}
+			pin, pout := in, out
+			pin.Name = n
+			pout.Names = []string{}
+			if returned[n] {
+				pout.Names = []string{n}
+			}
+			proj := op
+			proj.Input, proj.Output = pin, pout
+			parts[n] = append(parts[n], proj)
+		}
+	}
+	out := make([][]porcupine.Operation, 0, len(parts))
+	for _, n := range slices.Sorted(maps.Keys(parts)) {
+		out = append(out, parts[n])
+	}
+	return out
+}
+
 // hashState hashes the files only; equal states have equal files, so
 // equal hashes.
 func hashState(state any) uint64 {
@@ -241,6 +351,9 @@ func describeOperation(input, output any) string {
 		call = fmt.Sprintf("delete(%s, %s)", in.Name, in.FileID)
 	case OpList:
 		call = fmt.Sprintf("list(%s)", in.Prefix)
+		if in.Name != "" {
+			call = fmt.Sprintf("list(%s)[%s]", in.Prefix, in.Name)
+		}
 	default:
 		call = fmt.Sprintf("%s(%s)", in.Kind, in.Name)
 	}
@@ -249,16 +362,25 @@ func describeOperation(input, output any) string {
 	switch {
 	case out.Ambiguous:
 		res = "ambiguous"
+		if out.Err != "" {
+			res += " (" + out.Err + ")"
+		}
 	case out.NameTaken:
 		res = "name taken"
 	case out.NotFound:
 		res = "not found"
 	case !out.OK:
 		res = "failed"
+		if out.Err != "" {
+			res += " (" + out.Err + ")"
+		}
 	case in.Kind == OpList:
 		res = fmt.Sprint(slices.Sorted(slices.Values(out.Names)))
 	case out.FileID != "":
 		res = "ok " + out.FileID
+		if in.ForeignID {
+			res += " (another name's file)"
+		}
 	default:
 		res = "ok"
 	}
@@ -339,10 +461,6 @@ func (h *History) Operations() []porcupine.Operation {
 	return ops
 }
 
-// visualizeTimeout bounds the linearizability check Save runs to draw the
-// visualization; a check that times out still draws what it found.
-const visualizeTimeout = time.Minute
-
 // savedOp is an operation as Save writes it.
 type savedOp struct {
 	ClientID int    `json:"client_id"`
@@ -354,8 +472,9 @@ type savedOp struct {
 }
 
 // Save writes the history as JSON to path and Porcupine's visualization
-// of it next to it, at path with its extension replaced by .html.
-func (h *History) Save(path string) error {
+// of it next to it, at path with its extension replaced by .html. info is
+// what the linearizability check of h.Operations() returned.
+func (h *History) Save(path string, info porcupine.LinearizationInfo) error {
 	ops := h.Operations()
 	saved := make([]savedOp, 0, len(ops))
 	for _, op := range ops {
@@ -377,7 +496,6 @@ func (h *History) Save(path string) error {
 	}
 
 	model := Model()
-	_, info := porcupine.CheckOperationsVerbose(model, ops, visualizeTimeout)
 	htmlPath := strings.TrimSuffix(path, filepath.Ext(path)) + ".html"
 	if err := porcupine.VisualizePath(model, info, htmlPath); err != nil {
 		return fmt.Errorf("chaos: visualize history: %w", err)

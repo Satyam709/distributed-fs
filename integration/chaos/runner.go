@@ -1,0 +1,660 @@
+//go:build chaos || integration
+
+package chaos
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/anishathalye/porcupine"
+	pb_meta "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
+)
+
+// Run shape.
+const (
+	// FaultPhase is how long the workload runs under faults.
+	FaultPhase = 25 * time.Second
+	// QuietTail is how long it runs on after every fault is healed.
+	QuietTail = 5 * time.Second
+	// ConvergeTimeout is how long, once the workload has stopped, the
+	// cluster has to converge (see Invariants).
+	ConvergeTimeout = 90 * time.Second
+	// CheckTimeout bounds the linearizability check; running out of time
+	// is a failure.
+	CheckTimeout = 60 * time.Second
+	// StatusPollInterval is how often the runner polls ClusterStatus for
+	// the node liveness log.
+	StatusPollInterval = 500 * time.Millisecond
+
+	// One fault action every 2-4 s, healed 1-3 s later.
+	minFaultInterval = 2 * time.Second
+	maxFaultInterval = 4 * time.Second
+	minHealAfter     = 1 * time.Second
+	maxHealAfter     = 3 * time.Second
+	// A slow link adds 200-800 ms.
+	minSlowLink = 200 * time.Millisecond
+	maxSlowLink = 800 * time.Millisecond
+
+	// readyTimeout bounds the wait for a fresh cluster to have a leader
+	// and every storage node alive.
+	readyTimeout = 60 * time.Second
+)
+
+// OutRoot is where a failed run saves its history and fault log, in
+// <scenario>-<seed>/; relative to the package directory under go test.
+const OutRoot = "out"
+
+// FaultKind is a kind of fault action.
+type FaultKind string
+
+// Fault kinds.
+const (
+	FaultKillStorage    FaultKind = "kill-storage"    // KillStorage, healed by RestartStorage
+	FaultIsolateStorage FaultKind = "isolate-storage" // Isolate a storage node, healed by Heal
+	FaultIsolateLeader  FaultKind = "isolate-leader"  // Isolate the metadata leader, healed by Heal
+	FaultKillMeta       FaultKind = "kill-meta"       // KillMeta, healed by RestartMeta
+	FaultSlowLink       FaultKind = "slow-link"       // SlowLink of 200-800 ms on any node, then removed
+	FaultFlipByte       FaultKind = "flip-byte"       // FlipByte on a storage node; nothing to heal
+)
+
+// ScenarioNames are the scenarios, in the order they run by default.
+var ScenarioNames = []string{"kill-storage", "isolate-storage", "isolate-leader", "kill-meta", "slow-link", "flip-byte", "mixed"}
+
+// Scenarios maps each scenario to the fault kinds its actions draw from.
+var Scenarios = map[string][]FaultKind{
+	"kill-storage":    {FaultKillStorage},
+	"isolate-storage": {FaultIsolateStorage},
+	"isolate-leader":  {FaultIsolateLeader},
+	"kill-meta":       {FaultKillMeta},
+	"slow-link":       {FaultSlowLink},
+	"flip-byte":       {FaultFlipByte},
+	"mixed":           {FaultKillStorage, FaultIsolateStorage, FaultIsolateLeader, FaultKillMeta, FaultSlowLink, FaultFlipByte},
+}
+
+// SelectScenarios returns the scenario named name, or every scenario if
+// name is empty.
+func SelectScenarios(name string) ([]string, error) {
+	if name == "" {
+		return slices.Clone(ScenarioNames), nil
+	}
+	if _, ok := Scenarios[name]; !ok {
+		return nil, fmt.Errorf("unknown scenario %q (want one of %s)", name, strings.Join(ScenarioNames, ", "))
+	}
+	return []string{name}, nil
+}
+
+// ParseSeeds parses a seed list: N, A-B (inclusive, A <= B) or a comma
+// list of N.
+func ParseSeeds(s string) ([]uint64, error) {
+	s = strings.TrimSpace(s)
+	if lo, hi, ok := strings.Cut(s, "-"); ok {
+		a, errA := strconv.ParseUint(strings.TrimSpace(lo), 10, 64)
+		b, errB := strconv.ParseUint(strings.TrimSpace(hi), 10, 64)
+		if errA != nil || errB != nil || a > b {
+			return nil, fmt.Errorf("bad seed range %q: want A-B with A <= B", s)
+		}
+		seeds := make([]uint64, 0, b-a+1)
+		for n := a; n <= b; n++ {
+			seeds = append(seeds, n)
+		}
+		return seeds, nil
+	}
+	var seeds []uint64
+	for _, part := range strings.Split(s, ",") {
+		n, err := strconv.ParseUint(strings.TrimSpace(part), 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("bad seed %q in %q", part, s)
+		}
+		seeds = append(seeds, n)
+	}
+	return seeds, nil
+}
+
+// Result is the outcome of one run.
+type Result struct {
+	Scenario string
+	Seed     uint64
+	// Ops and Ambiguous count the recorded operations, and those of them
+	// whose outcome is unknown.
+	Ops, Ambiguous int
+	// Faults counts the fault actions applied (refused ones excluded).
+	Faults int
+	// Check is the linearizability verdict.
+	Check porcupine.CheckResult
+	// Failures are the failed checks, one line each; empty if it passed.
+	Failures []string
+	// OutDir is where the history and fault log were saved, if it failed.
+	OutDir   string
+	Duration time.Duration
+}
+
+// Passed reports whether every check passed.
+func (r Result) Passed() bool { return len(r.Failures) == 0 }
+
+// Line is a one-line summary of r.
+func (r Result) Line() string {
+	verdict := "PASS"
+	if !r.Passed() {
+		verdict = "FAIL"
+	}
+	return fmt.Sprintf("%-16s seed=%-3d %s ops=%d ambiguous=%d faults=%d check=%s %.1fs",
+		r.Scenario, r.Seed, verdict, r.Ops, r.Ambiguous, r.Faults, r.Check, r.Duration.Seconds())
+}
+
+// Summary collects the results of several runs.
+type Summary struct {
+	mu      sync.Mutex
+	results []Result
+}
+
+// Add records a result.
+func (s *Summary) Add(r Result) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.results = append(s.results, r)
+}
+
+// Len returns the number of results.
+func (s *Summary) Len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.results)
+}
+
+// String renders one line per run, failures with their reasons, and a
+// count.
+func (s *Summary) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var b strings.Builder
+	passed := 0
+	for _, r := range s.results {
+		fmt.Fprintln(&b, r.Line())
+		if r.Passed() {
+			passed++
+			continue
+		}
+		for _, f := range r.Failures {
+			fmt.Fprintf(&b, "    %s\n", f)
+		}
+		if r.OutDir != "" {
+			fmt.Fprintf(&b, "    saved: %s\n", r.OutDir)
+		}
+	}
+	fmt.Fprintf(&b, "chaos: %d/%d runs passed\n", passed, len(s.results))
+	return b.String()
+}
+
+// Write writes the summary to root/summary.txt.
+func (s *Summary) Write(root string) error {
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(root, "summary.txt"), []byte(s.String()), 0o644)
+}
+
+// Run runs scenario with seed against a fresh cluster and fails the test
+// if any check fails:
+//
+//  1. start the cluster;
+//  2. start the workers;
+//  3. run the fault loop for FaultPhase;
+//  4. heal everything;
+//  5. run the QuietTail;
+//  6. stop the workers (each finishes its current op) and the node
+//     liveness log Guarantee 5 is judged on;
+//  7. check the history for linearizability (CheckTimeout);
+//  8. check the invariants.
+//
+// A failed run saves its history and fault log under OutRoot, and the
+// failure message names the directory and the make command that
+// reproduces the run.
+func Run(t *testing.T, scenario string, seed uint64) Result {
+	t.Helper()
+	return RunInto(t, scenario, seed, nil)
+}
+
+// RunInto is Run that also adds the result to sum (if not nil) before the
+// test can fail.
+func RunInto(t *testing.T, scenario string, seed uint64, sum *Summary) Result {
+	t.Helper()
+	kinds, ok := Scenarios[scenario]
+	if !ok {
+		t.Fatalf("chaos: unknown scenario %q", scenario)
+	}
+	r := newRun(scenario, seed, OutRoot, time.Now(), t.Logf)
+	r.summary = sum
+	ctx := context.Background()
+
+	// 1. The cluster.
+	c := StartCluster(t, seed)
+	iv := NewInvariants(t, c, seed)
+	if err := waitReady(ctx, iv.admin); err != nil {
+		t.Fatalf("chaos %s seed %d: cluster not ready: %v", scenario, seed, err)
+	}
+	rng := rand.New(rand.NewPCG(seed, 0x5eed))
+	in := NewInjector(c, rng, r.log.Logf)
+	in.start = r.start // one clock for the whole fault log
+	status := NewStatusLog(r.start)
+	stopPoller := r.pollStatus(iv.admin, status)
+	defer stopPoller()
+
+	// 2. The workers.
+	stopWorkers := r.startWorkers(t, c)
+	defer stopWorkers()
+
+	// 3-5. Faults, heal, quiet tail.
+	r.faultLoop(in, rng, kinds, FaultPhase)
+	r.log.note("heal everything")
+	if err := in.HealAll(); err != nil {
+		r.failf("heal", "%v", err)
+	}
+	r.log.note("quiet tail")
+	time.Sleep(QuietTail)
+
+	// 6. Stop the workers, and the liveness log with them: Guarantee 5 is
+	// judged over the run (faults and tail). The checks below are no part
+	// of it, and the linearizability check, a few seconds of CPU in this
+	// process, can starve heartbeats past FastLiveness's dead timeout on
+	// a small machine.
+	r.log.note("stop workers")
+	stopWorkers()
+	stopPoller()
+	r.log.note("workers stopped")
+
+	// 7. Linearizability.
+	info := r.linearize()
+
+	// 8. Invariants.
+	final, err := ExpectedState(r.hist)
+	if err != nil {
+		r.failf("expected state", "%v", err)
+	}
+	required, optional := 0, 0
+	for _, e := range final {
+		if e.Required != nil {
+			required++
+		}
+		if len(e.Maybe) > 0 || e.Unknown != nil {
+			optional++
+		}
+	}
+	r.log.note("expected state: %d names must hold a file, %d may", required, optional)
+	deadline := time.Now().Add(ConvergeTimeout)
+	r.runChecks(ctx, []namedCheck{
+		{"CheckDownloads", func(ctx context.Context) error { return iv.CheckDownloads(ctx, final, deadline) }},
+		{"CheckReplication", func(ctx context.Context) error { return iv.CheckReplication(ctx, deadline) }},
+		{"CheckNoOrphans", func(ctx context.Context) error { return iv.CheckNoOrphans(ctx, deadline) }},
+	})
+	faulted := map[string]bool{}
+	for _, i := range in.EverFaulted(storageKind) {
+		faulted[c.StorageNodeID(i)] = true
+	}
+	r.runChecks(ctx, []namedCheck{
+		{"CheckNoFalseDeaths", func(ctx context.Context) error { return CheckNoFalseDeaths(ctx, status.Events(), faulted) }},
+	})
+	return r.finish(t, info)
+}
+
+// waitReady waits until the cluster has a raft leader and every storage
+// node is alive.
+func waitReady(ctx context.Context, admin pb_meta.AdminServiceClient) error {
+	return pollUntil(ctx, time.Now().Add(readyTimeout), func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, rpcTimeout)
+		defer cancel()
+		resp, err := admin.ClusterStatus(ctx, &pb_meta.ClusterStatusRequest{})
+		if err != nil {
+			return err
+		}
+		alive := 0
+		for _, n := range resp.GetStorageNodes() {
+			if n.GetStatus() == "alive" {
+				alive++
+			}
+		}
+		if resp.GetRaft().GetLeaderId() == "" || alive < NumStorage {
+			return fmt.Errorf("leader %q, %d of %d storage nodes alive", resp.GetRaft().GetLeaderId(), alive, NumStorage)
+		}
+		return nil
+	})
+}
+
+// namedCheck is a named invariant check.
+type namedCheck struct {
+	name string
+	fn   func(context.Context) error
+}
+
+// fataler is the part of testing.TB that finish needs.
+type fataler interface {
+	Helper()
+	Fatalf(format string, args ...any)
+	Logf(format string, args ...any)
+}
+
+// run is the state of one scenario run.
+type run struct {
+	scenario string
+	seed     uint64
+	outRoot  string
+	start    time.Time
+	log      *faultLog
+	hist     *History
+	res      Result
+	summary  *Summary
+}
+
+func newRun(scenario string, seed uint64, outRoot string, start time.Time, logf func(string, ...any)) *run {
+	return &run{
+		scenario: scenario,
+		seed:     seed,
+		outRoot:  outRoot,
+		start:    start,
+		log:      &faultLog{start: start, logf: logf},
+		hist:     &History{},
+		res:      Result{Scenario: scenario, Seed: seed},
+	}
+}
+
+// failf records a failed check.
+func (r *run) failf(name, format string, args ...any) {
+	line := name + ": " + fmt.Sprintf(format, args...)
+	r.res.Failures = append(r.res.Failures, line)
+	r.log.note("FAILED %s", line)
+}
+
+// runChecks runs checks in order, recording each failure.
+func (r *run) runChecks(ctx context.Context, checks []namedCheck) {
+	for _, c := range checks {
+		r.log.note("%s", c.name)
+		began := time.Now()
+		if err := c.fn(ctx); err != nil {
+			r.failf(c.name, "%v", err)
+			continue
+		}
+		r.log.note("%s passed in %.1fs", c.name, time.Since(began).Seconds())
+	}
+}
+
+// linearize checks the history for linearizability, recording a failure
+// unless it is linearizable, and returns the checker's info for the
+// visualization.
+func (r *run) linearize() porcupine.LinearizationInfo {
+	ops := r.hist.Operations()
+	r.log.note("linearizability check of %d ops", len(ops))
+	began := time.Now()
+	res, info := porcupine.CheckOperationsVerbose(Model(), ops, CheckTimeout)
+	r.res.Check = res
+	switch res {
+	case porcupine.Ok:
+		r.log.note("linearizable (%.1fs)", time.Since(began).Seconds())
+	case porcupine.Unknown:
+		r.failf("linearizability", "check of %d ops timed out after %v", len(ops), CheckTimeout)
+	default:
+		r.failf("linearizability", "history of %d ops is not linearizable (see history.html)", len(ops))
+	}
+	return info
+}
+
+// finish completes the result and, if a check failed, saves the history
+// and fault log and fails the test with a message that names the seed,
+// the make command reproducing the run and the saved files.
+func (r *run) finish(tb fataler, info porcupine.LinearizationInfo) Result {
+	tb.Helper()
+	for _, op := range r.hist.Operations() {
+		r.res.Ops++
+		if op.Output.(Output).Ambiguous {
+			r.res.Ambiguous++
+		}
+	}
+	r.res.Duration = time.Since(r.start)
+	if r.res.Passed() {
+		tb.Logf("chaos: %s", r.res.Line())
+		if r.summary != nil {
+			r.summary.Add(r.res)
+		}
+		return r.res
+	}
+
+	dir, saveErr := r.save(info)
+	r.res.OutDir = dir
+	if r.summary != nil {
+		r.summary.Add(r.res)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "chaos %s seed %d failed:\n", r.scenario, r.seed)
+	for _, f := range r.res.Failures {
+		fmt.Fprintf(&b, "  - %s\n", f)
+	}
+	fmt.Fprintf(&b, "reproduce: make chaos SEED=%d SCENARIO=%s\n", r.seed, r.scenario)
+	if saveErr != nil {
+		fmt.Fprintf(&b, "saving the history and fault log to %s failed: %v", dir, saveErr)
+	} else {
+		fmt.Fprintf(&b, "history and fault log: %s", dir)
+	}
+	tb.Fatalf("%s", b.String())
+	return r.res
+}
+
+// save writes the history (JSON and visualization), the fault log and the
+// failures to outRoot/<scenario>-<seed>/ and returns that directory as an
+// absolute path.
+func (r *run) save(info porcupine.LinearizationInfo) (string, error) {
+	dir := filepath.Join(r.outRoot, fmt.Sprintf("%s-%d", r.scenario, r.seed))
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return dir, err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return dir, err
+	}
+	var errs []error
+	errs = append(errs, r.hist.Save(filepath.Join(dir, "history.json"), info))
+	errs = append(errs, os.WriteFile(filepath.Join(dir, "faults.log"), []byte(r.log.String()), 0o644))
+	errs = append(errs, os.WriteFile(filepath.Join(dir, "failures.txt"), []byte(strings.Join(r.res.Failures, "\n")+"\n"), 0o644))
+	return dir, errors.Join(errs...)
+}
+
+// startWorkers starts NumWorkers workers, each with its own SDK client,
+// recording into r.hist. The returned function stops them, letting each
+// finish its current op, and waits; it may be called more than once.
+func (r *run) startWorkers(t *testing.T, c *Cluster) (stop func()) {
+	t.Helper()
+	var wg sync.WaitGroup
+	var workers []*Worker
+	for k := range NumWorkers {
+		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+		cl, err := NewSDKClient(ctx, c.NewClient(t), c.MetaAddrs())
+		cancel()
+		if err != nil {
+			for _, w := range workers {
+				w.Stop()
+			}
+			wg.Wait()
+			t.Fatalf("chaos: worker %d: %v", k, err)
+		}
+		t.Cleanup(func() { _ = cl.Close() })
+		w := NewWorker(k, r.seed, cl)
+		workers = append(workers, w)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.Run(context.Background(), r.hist)
+		}()
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			for _, w := range workers {
+				w.Stop()
+			}
+			wg.Wait()
+		})
+	}
+}
+
+// pollStatus polls ClusterStatus every StatusPollInterval into status,
+// logging its events, until the returned function is called (which may
+// be called more than once). Failed polls are skipped: the leader may be
+// down or changing.
+func (r *run) pollStatus(admin pb_meta.AdminServiceClient, status *StatusLog) (stop func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(StatusPollInterval)
+		defer ticker.Stop()
+		for {
+			pollCtx, pollCancel := context.WithTimeout(ctx, 2*StatusPollInterval)
+			resp, err := admin.ClusterStatus(pollCtx, &pb_meta.ClusterStatusRequest{})
+			pollCancel()
+			if err == nil {
+				for _, ev := range status.Observe(resp) {
+					r.log.Logf("%s", ev)
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cancel()
+			<-done
+		})
+	}
+}
+
+// heal is a pending heal of a fault action.
+type heal struct {
+	at time.Time
+	fn func() error
+}
+
+// faultLoop applies one fault action, drawn from kinds, every
+// minFaultInterval-maxFaultInterval, each healed minHealAfter-maxHealAfter
+// later, for d. Heals still pending at the end are left to HealAll. It
+// runs on the calling goroutine.
+func (r *run) faultLoop(in *Injector, rng *rand.Rand, kinds []FaultKind, d time.Duration) {
+	end := time.Now().Add(d)
+	next := time.Now().Add(randDuration(rng, minFaultInterval, maxFaultInterval))
+	var pending []heal
+	for {
+		wake := next
+		if len(pending) > 0 && pending[0].at.Before(wake) {
+			wake = pending[0].at
+		}
+		if wake.After(end) {
+			time.Sleep(time.Until(end))
+			return
+		}
+		time.Sleep(time.Until(wake))
+
+		now := time.Now()
+		for len(pending) > 0 && !pending[0].at.After(now) {
+			_ = pending[0].fn() // logged by the injector
+			pending = pending[1:]
+		}
+		if next.After(now) {
+			continue
+		}
+		next = now.Add(randDuration(rng, minFaultInterval, maxFaultInterval))
+		kind := kinds[rng.IntN(len(kinds))]
+		fn, err := r.apply(in, rng, kind)
+		if err != nil {
+			continue // logged by the injector (or apply)
+		}
+		r.res.Faults++
+		if fn != nil {
+			pending = append(pending, heal{at: now.Add(randDuration(rng, minHealAfter, maxHealAfter)), fn: fn})
+			slices.SortStableFunc(pending, func(a, b heal) int { return a.at.Compare(b.at) })
+		}
+	}
+}
+
+// apply applies one fault action of kind and returns its heal, nil if it
+// needs none.
+func (r *run) apply(in *Injector, rng *rand.Rand, kind FaultKind) (func() error, error) {
+	switch kind {
+	case FaultKillStorage:
+		i := rng.IntN(NumStorage)
+		return func() error { return in.RestartStorage(i) }, in.KillStorage(i)
+	case FaultIsolateStorage:
+		i := rng.IntN(NumStorage)
+		return func() error { return in.Heal(storageKind, i) }, in.Isolate(storageKind, i)
+	case FaultIsolateLeader:
+		i := in.LeaderIndex()
+		if i < 0 {
+			r.log.note("isolate leader skipped: no leader")
+			return nil, errors.New("no leader")
+		}
+		return func() error { return in.Heal(metaKind, i) }, in.Isolate(metaKind, i)
+	case FaultKillMeta:
+		i := rng.IntN(NumMeta)
+		return func() error { return in.RestartMeta(i) }, in.KillMeta(i)
+	case FaultSlowLink:
+		kind, i := metaKind, rng.IntN(NumMeta+NumStorage)
+		if i >= NumMeta {
+			kind, i = storageKind, i-NumMeta
+		}
+		d := randDuration(rng, minSlowLink, maxSlowLink)
+		// Removing the delay with SlowLink(0), not Heal, leaves an
+		// isolation of the same node (mixed) to its own heal.
+		return func() error { return in.SlowLink(kind, i, 0) }, in.SlowLink(kind, i, d)
+	case FaultFlipByte:
+		_, err := in.FlipByte(rng.IntN(NumStorage))
+		return nil, err
+	}
+	return nil, fmt.Errorf("chaos: unknown fault kind %q", kind)
+}
+
+// randDuration returns a duration uniform in [lo, hi].
+func randDuration(rng *rand.Rand, lo, hi time.Duration) time.Duration {
+	return lo + time.Duration(rng.Int64N(int64(hi-lo)+1))
+}
+
+// faultLog is the run's log of fault actions, status events and phases:
+// kept for saving and passed on to the test log.
+type faultLog struct {
+	start time.Time
+	logf  func(string, ...any)
+
+	mu    sync.Mutex
+	lines []string
+}
+
+// Logf adds a line.
+func (l *faultLog) Logf(format string, args ...any) {
+	line := fmt.Sprintf(format, args...)
+	l.mu.Lock()
+	l.lines = append(l.lines, line)
+	l.mu.Unlock()
+	l.logf("%s", line)
+}
+
+// note adds a runner line, stamped with the time since the run started.
+func (l *faultLog) note(format string, args ...any) {
+	l.Logf("run   [%8.3fs] "+format, append([]any{time.Since(l.start).Seconds()}, args...)...)
+}
+
+func (l *faultLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Join(l.lines, "\n") + "\n"
+}

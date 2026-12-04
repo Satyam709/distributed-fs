@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"sync/atomic"
 	"time"
 
 	"github.com/satyam709/distributed-fs/client/dfsclient"
@@ -107,6 +108,8 @@ type Worker struct {
 	// CreateFile leaves the name reserved until its upload lease expires,
 	// and the model knows nothing of that reservation.
 	retired map[string]bool
+	// stopped ends Run between operations (see Stop).
+	stopped atomic.Bool
 }
 
 // NewWorker returns worker k of the run with seed; its random stream is
@@ -122,10 +125,12 @@ func NewWorker(k int, seed uint64, c Client) *Worker {
 }
 
 // Run runs operations one after another, recording them in hist, until
-// ctx is done. An op still running when ctx ends is recorded as
-// ambiguous, like any other op whose outcome is unknown.
+// Stop is called or ctx is done. Stop lets the running op finish; an op
+// still running when ctx ends is recorded as ambiguous, like any other op
+// whose outcome is unknown, so stopping with Stop keeps the history
+// smaller for the checker.
 func (w *Worker) Run(ctx context.Context, hist *History) {
-	for ctx.Err() == nil {
+	for ctx.Err() == nil && !w.stopped.Load() {
 		switch r := w.rng.IntN(100); {
 		case r < weightPut:
 			w.put(ctx, hist)
@@ -138,6 +143,10 @@ func (w *Worker) Run(ctx context.Context, hist *History) {
 		}
 	}
 }
+
+// Stop makes Run return once its current operation is done. It is safe
+// to call from another goroutine.
+func (w *Worker) Stop() { w.stopped.Store(true) }
 
 // anyName picks a name of any worker.
 func (w *Worker) anyName() string {
@@ -172,9 +181,9 @@ func (w *Worker) put(ctx context.Context, hist *History) {
 	case isNameTaken(err):
 		out = Output{NameTaken: true}
 	case putFailedDefinitely(err):
-		// Failed without effect; Output{} says so.
+		out = Output{Err: err.Error()} // failed without effect
 	default:
-		out = Output{Ambiguous: true, FileID: id}
+		out = Output{Ambiguous: true, FileID: id, Err: err.Error()}
 	}
 	if err != nil && !out.NameTaken {
 		w.retired[name] = true
@@ -234,9 +243,9 @@ func (w *Worker) delete(ctx context.Context, hist *History) {
 	case err == nil:
 		out = Output{OK: true}
 	case Classify(err):
-		// Failed without effect.
+		out = Output{Err: err.Error()} // failed without effect
 	default:
-		out = Output{Ambiguous: true}
+		out = Output{Ambiguous: true, Err: err.Error()}
 	}
 	hist.Record(w.id, Input{Kind: OpDelete, Name: name, FileID: found.FileID}, call, ret, out)
 }

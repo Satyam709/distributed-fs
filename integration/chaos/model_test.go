@@ -285,7 +285,8 @@ func TestHistory_Save(t *testing.T) {
 	s.add(1, statIn("p/a"), Output{OK: true, FileID: "A"})
 
 	path := filepath.Join(t.TempDir(), "history.json")
-	require.NoError(t, s.h.Save(path))
+	_, info := porcupine.CheckOperationsVerbose(Model(), s.h.Operations(), time.Minute)
+	require.NoError(t, s.h.Save(path, info))
 
 	raw, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -296,4 +297,103 @@ func TestHistory_Save(t *testing.T) {
 	html, err := os.ReadFile(filepath.Join(filepath.Dir(path), "history.html"))
 	require.NoError(t, err)
 	assert.Contains(t, string(html), "put(p/a)")
+}
+
+func TestModel_PartitionsPerName(t *testing.T) {
+	s := newSeqHistory()
+	s.add(0, putIn("p/a", shaA), Output{OK: true, FileID: "A"})
+	s.add(1, statIn("p/b"), Output{NotFound: true})
+	s.add(1, deleteIn("p/a", "A"), Output{OK: true})
+	s.add(2, listIn("p/"), Output{OK: true, Names: []string{"p/b", "q/z"}})
+
+	parts := Model().Partition(s.h.Operations())
+	got := map[string][]string{}
+	for _, part := range parts {
+		var name string
+		var ops []string
+		for _, op := range part {
+			in := op.Input.(Input)
+			if name == "" {
+				name = in.Name
+			}
+			assert.Equal(t, name, in.Name, "an op in another name's partition")
+			ops = append(ops, describeOperation(op.Input, op.Output))
+		}
+		got[name] = ops
+	}
+	assert.Equal(t, map[string][]string{
+		"p/a": {"put(p/a) -> ok A", "delete(p/a, A) -> ok", "list(p/)[p/a] -> []"},
+		"p/b": {"stat(p/b) -> not found", "list(p/)[p/b] -> [p/b]"},
+		// Not under the prefix, but returned: a membership the List
+		// claims, which the model rejects.
+		"q/z": {"list(p/)[q/z] -> [q/z]"},
+	}, got)
+}
+
+func TestModel_PartitionedListCatchesStaleName(t *testing.T) {
+	// Both files are complete before the List; it misses p/a only.
+	s := newSeqHistory()
+	s.add(0, putIn("p/a", shaA), Output{OK: true, FileID: "A"})
+	s.add(1, putIn("p/b", shaB), Output{OK: true, FileID: "B"})
+	s.add(2, listIn("p/"), Output{OK: true, Names: []string{"p/b"}})
+	res, info := porcupine.CheckOperationsVerbose(Model(), s.h.Operations(), time.Minute)
+	assert.Equal(t, porcupine.Illegal, res)
+	assert.Len(t, info.PartialLinearizations(), 2, "checked per name")
+
+	// And a deleted name a later List still returns.
+	s = newSeqHistory()
+	s.add(0, putIn("p/a", shaA), Output{OK: true, FileID: "A"})
+	s.add(1, putIn("p/b", shaB), Output{OK: true, FileID: "B"})
+	s.add(1, deleteIn("p/a", "A"), Output{OK: true})
+	s.add(2, listIn("p/"), Output{OK: true, Names: []string{"p/a", "p/b"}})
+	assert.False(t, s.linearizable())
+}
+
+func TestModel_PartitionKeepsCrossNameViolations(t *testing.T) {
+	// A Stat of p/a finds p/b's file, which p/b's Put returned, in either
+	// order and whether or not p/a's Put learned its ID.
+	for _, tc := range []struct {
+		name   string
+		fileID string
+	}{{"id unknown", ""}, {"id known", "A"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSeqHistory()
+			s.add(0, putIn("p/a", shaA), Output{Ambiguous: true, FileID: tc.fileID})
+			s.add(1, statIn("p/a"), Output{OK: true, FileID: "B"})
+			s.add(2, putIn("p/b", shaB), Output{OK: true, FileID: "B"})
+			assert.False(t, s.linearizable())
+		})
+	}
+
+	// Two names' Stats find the same file, which no Put returned.
+	s := newSeqHistory()
+	s.add(0, putIn("p/a", shaA), Output{Ambiguous: true})
+	s.add(0, putIn("p/b", shaB), Output{Ambiguous: true})
+	s.add(1, statIn("p/a"), Output{OK: true, FileID: "X"})
+	s.add(2, statIn("p/b"), Output{OK: true, FileID: "X"})
+	assert.False(t, s.linearizable())
+
+	// Its own name's Stats of the file stay fine.
+	s = newSeqHistory()
+	s.add(0, putIn("p/a", shaA), Output{Ambiguous: true})
+	s.add(1, statIn("p/a"), Output{OK: true, FileID: "X"})
+	s.add(2, statIn("p/a"), Output{OK: true, FileID: "X"})
+	assert.True(t, s.linearizable())
+}
+
+func TestModel_PartitionDropsListSnapshot(t *testing.T) {
+	// The known weakening: a List concurrent with a Delete of p/a and a
+	// later Put of p/b returns both names. No one moment holds both, but
+	// per name each answer is right at some point of the List (p/a before
+	// its Delete, p/b after its Put), so the per-name check passes.
+	var h History
+	t0 := time.Unix(1_000, 0)
+	h.Record(0, putIn("p/a", shaA), t0, t0.Add(time.Second), Output{OK: true, FileID: "A"})
+	h.Record(1, listIn("p/"), t0.Add(2*time.Second), t0.Add(9*time.Second), Output{OK: true, Names: []string{"p/a", "p/b"}})
+	h.Record(0, deleteIn("p/a", "A"), t0.Add(3*time.Second), t0.Add(4*time.Second), Output{OK: true})
+	h.Record(2, putIn("p/b", shaB), t0.Add(5*time.Second), t0.Add(6*time.Second), Output{OK: true, FileID: "B"})
+	unpartitioned := Model()
+	unpartitioned.Partition = nil
+	assert.False(t, porcupine.CheckOperations(unpartitioned, h.Operations()))
+	assert.True(t, porcupine.CheckOperations(Model(), h.Operations()))
 }

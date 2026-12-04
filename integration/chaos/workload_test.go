@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/satyam709/distributed-fs/client/dfsclient"
 	"github.com/stretchr/testify/assert"
@@ -233,4 +234,29 @@ func (s *scopeClient) List(_ context.Context, prefix string) ([]string, error) {
 	s.tick()
 	s.prefixes = append(s.prefixes, prefix)
 	return nil, nil
+}
+
+func TestWorker_StopFinishesCurrentOp(t *testing.T) {
+	fc := &fakeClient{limit: 50}
+	w := NewWorker(0, 5, fc)
+	fc.cancel = w.Stop // called from inside the 50th op
+	var hist History
+	done := make(chan struct{})
+	go func() {
+		w.Run(context.Background(), &hist)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after Stop")
+	}
+	fc.mu.Lock()
+	served := fc.served
+	fc.mu.Unlock()
+	// A Delete is a Stat and a Delete: Stop may land between them.
+	assert.LessOrEqual(t, served, 51, "Run kept going after Stop")
+	for _, op := range hist.Operations() {
+		assert.False(t, op.Output.(Output).Ambiguous, "an op stopped by Stop is not cut short: %v", op)
+	}
 }

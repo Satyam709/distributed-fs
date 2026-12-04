@@ -10,10 +10,12 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/satyam709/distributed-fs/client/dfsclient"
 	testutil "github.com/satyam709/distributed-fs/integration/testutil"
 	"github.com/satyam709/distributed-fs/metadata"
+	"github.com/satyam709/distributed-fs/metadata/fsm"
 	"github.com/satyam709/distributed-fs/storage/store"
 )
 
@@ -26,6 +28,14 @@ const (
 	// ChunkSize is the clients' chunk size: small, so files span several
 	// chunks.
 	ChunkSize = 128 << 10
+	// UploadLeaseTTL is the metadata nodes' upload lease: twice OpTimeout,
+	// so no upload a worker is still waiting for expires, yet uploads that
+	// faults cut short are collected (their chunks no longer allocated)
+	// well within the convergence deadline. The default, an hour, would
+	// leave them allocated for the rest of the run.
+	UploadLeaseTTL = 2 * OpTimeout
+	// GCInterval is how often the leader collects expired uploads.
+	GCInterval = time.Second
 )
 
 // Cluster is a FullCluster whose every node has a Switch: Meta[i] guards
@@ -60,6 +70,8 @@ func StartCluster(t testutil.TB, seed uint64) *Cluster {
 			func(cfg *metadata.NodeConfig) {
 				cfg.ReplicationFactor = ReplicationFactor
 				cfg.MinWriteReplicas = MinWriteReplicas
+				cfg.UploadLeaseTTL = UploadLeaseTTL
+				cfg.GCInterval = GCInterval
 			},
 		},
 		Storage: []testutil.StorageOption{testutil.FastStorage},
@@ -105,6 +117,25 @@ func (c *Cluster) LeaderIndex() int {
 		}
 	}
 	return -1
+}
+
+// LeaderFSM returns the FSM of the metadata node LeaderIndex names, or nil
+// if there is no leader.
+func (c *Cluster) LeaderFSM() *fsm.MetadataFSM {
+	i := c.LeaderIndex()
+	if i < 0 {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Full.MetaCluster.Apps[i].FSM
+}
+
+// StorageNodeID returns the node ID of storage node i.
+func (c *Cluster) StorageNodeID(i int) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Full.NodeID(i)
 }
 
 // MetaAddrs returns the metadata nodes' gRPC addresses.

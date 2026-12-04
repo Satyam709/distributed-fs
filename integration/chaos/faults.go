@@ -6,10 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -286,6 +288,8 @@ type Injector struct {
 	rng      *rand.Rand
 	killed   map[string]map[int]bool
 	isolated map[string]map[int]bool
+	// faulted holds every node ever killed or isolated, healed or not.
+	faulted map[string]map[int]bool
 }
 
 // NewInjector returns an injector for c that draws its random choices from
@@ -295,7 +299,17 @@ func NewInjector(c *Cluster, rng *rand.Rand, log func(string, ...any)) *Injector
 		c: c, logf: log, start: time.Now(), rng: rng,
 		killed:   map[string]map[int]bool{metaKind: {}, storageKind: {}},
 		isolated: map[string]map[int]bool{metaKind: {}, storageKind: {}},
+		faulted:  map[string]map[int]bool{metaKind: {}, storageKind: {}},
 	}
+}
+
+// EverFaulted returns the sorted indices of the nodes of kind that were
+// ever killed or isolated, whether or not they have recovered since. A
+// slow link does not count.
+func (in *Injector) EverFaulted(kind string) []int {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return slices.Sorted(maps.Keys(in.faulted[kind]))
 }
 
 func (in *Injector) log(format string, args ...any) {
@@ -391,6 +405,7 @@ func (in *Injector) kill(kind string, i int, stop func(testutil.TB)) error {
 		return err
 	}
 	in.killed[kind][i] = true
+	in.faulted[kind][i] = true
 	return nil
 }
 
@@ -452,6 +467,7 @@ func (in *Injector) Isolate(kind string, i int) error {
 	in.log("%s", action)
 	sw.SetIsolated(true)
 	in.isolated[kind][i] = true
+	in.faulted[kind][i] = true
 	return nil
 }
 

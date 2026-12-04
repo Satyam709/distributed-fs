@@ -34,3 +34,6 @@ console/web/dist/
 
 # native local cluster state (scripts/local-cluster.sh)
 .local-cluster/
+
+# chaos run output (histories, fault logs, summary)
+integration/chaos/out/

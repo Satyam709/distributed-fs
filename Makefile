@@ -4,7 +4,7 @@
 .PHONY: fmt go-fmt pb-fmt
 .PHONY: fmt-check go-fmt-check pb-fmt-check
 .PHONY: lint go-lint pb-lint
-.PHONY: check-tools run-cluster demo
+.PHONY: check-tools run-cluster demo chaos
 proto-gen: check-buf     # regenerate all pb.go files from protos
 	buf generate
 build-storage:   # build storage node binary
@@ -28,6 +28,15 @@ test-all:        # all tests (unit + component, excludes integration)
 
 integration-test: # run integration tests (metadata + storage cluster)
 	go test -tags integration -race -count=1 -timeout 600s -v ./integration/...
+# chaos: seeded in-process chaos runs (integration/chaos). SEEDS is N, A-B
+# or a comma list; SEED=<n> SCENARIO=<name> reproduces one run.
+SEEDS ?= 1-20
+SCENARIO ?=
+chaos:           # run the chaos scenarios: make chaos [SEEDS=1-20] [SEED=n] [SCENARIO=name]
+	@mkdir -p integration/chaos/out; rm -f integration/chaos/out/summary.txt; \
+	go test -tags chaos -race -count=1 -timeout 3600s ./integration/chaos -run TestChaos \
+		-chaos.seeds=$(if $(SEED),$(SEED),$(SEEDS)) $(if $(SCENARIO),-chaos.scenario=$(SCENARIO)); \
+	status=$$?; cat integration/chaos/out/summary.txt 2>/dev/null; exit $$status
 run-cluster:     # start cluster via docker compose
 	./scripts/run-cluster.sh -m 1 -s 3 up -d --build
 demo:            # build + run cluster + show logs
