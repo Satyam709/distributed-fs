@@ -52,6 +52,7 @@ type StorageNode struct {
 	journal            *service.Journal
 	heartbeatSender    *service.HeartbeatSender
 	serverOpts         []grpc.ServerOption
+	dialOpts           []grpc.DialOption
 	stopOnce           sync.Once
 }
 
@@ -63,6 +64,16 @@ type NodeOption func(*StorageNode)
 func WithServerOptions(o ...grpc.ServerOption) NodeOption {
 	return func(s *StorageNode) {
 		s.serverOpts = append(s.serverOpts, o...)
+	}
+}
+
+// WithDialOptions adds gRPC dial options to the node's PeerDialer, applied
+// after its own (for example interceptors, used by tests to inject
+// failures). The metadata client is built by the caller: pass the same
+// options to metaclient.NewMetadataClient so they reach it too.
+func WithDialOptions(o ...grpc.DialOption) NodeOption {
+	return func(s *StorageNode) {
+		s.dialOpts = append(s.dialOpts, o...)
 	}
 }
 
@@ -84,27 +95,24 @@ func NewStorageNode(cfg StorageNodeConfig, logger *logging.CLogger, store store.
 		return nil, errors.New("StorageNode: journal must not be nil")
 	}
 
-	dialer := replication.NewPeerDialer()
-	manager := replication.NewReplicationManager(dialer, store, metaClient, cfg.NodeID)
-	stage := pipeline.NewStage(pipeline.StageConfig{
-		NodeID:     cfg.NodeID,
-		Window:     cfg.PipelineWindow,
-		AckTimeout: cfg.PipelineAckTimeout,
-	}, store, dialer, pipeline.NewRegistry(), logger)
-
 	node := &StorageNode{
-		config:             cfg,
-		store:              store,
-		logger:             logger,
-		metaClient:         metaClient,
-		journal:            journal,
-		peerDialer:         dialer,
-		replicationManager: manager,
-		stage:              stage,
+		config:     cfg,
+		store:      store,
+		logger:     logger,
+		metaClient: metaClient,
+		journal:    journal,
 	}
 	for _, opt := range opts {
 		opt(node)
 	}
+
+	node.peerDialer = replication.NewPeerDialer(node.dialOpts...)
+	node.replicationManager = replication.NewReplicationManager(node.peerDialer, store, metaClient, cfg.NodeID)
+	node.stage = pipeline.NewStage(pipeline.StageConfig{
+		NodeID:     cfg.NodeID,
+		Window:     cfg.PipelineWindow,
+		AckTimeout: cfg.PipelineAckTimeout,
+	}, store, node.peerDialer, pipeline.NewRegistry(), logger)
 	return node, nil
 }
 

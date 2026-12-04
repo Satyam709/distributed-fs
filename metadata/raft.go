@@ -13,7 +13,16 @@ type RaftConfig struct {
 	FSM         raft.FSM
 	LogStore    raft.LogStore
 	StableStore raft.StableStore
+	// WrapStreamLayer, when set, wraps the transport's TCP stream layer
+	// (see WithRaftStreamLayer). Nil uses the TCP stream layer as is.
+	WrapStreamLayer StreamLayerWrapper
 }
+
+// Raft transport settings.
+const (
+	raftTransportMaxPool = 3
+	raftTransportTimeout = 10 * time.Second
+)
 
 func NewRaftNode(r RaftConfig) (*raft.Raft, error) {
 
@@ -31,16 +40,20 @@ func NewRaftNode(r RaftConfig) (*raft.Raft, error) {
 		return nil, fmt.Errorf("resolve raft addr: %w", err)
 	}
 
-	transport, err := raft.NewTCPTransport(
-		r.Config.RaftAddr,
-		addr,
-		3,              // maxPool
-		10*time.Second, // timeout
-		nil,            // logger (nil = discard)
-	)
+	stream, err := newTCPStreamLayer(r.Config.RaftAddr, addr)
 	if err != nil {
 		return nil, fmt.Errorf("create transport: %w", err)
 	}
+	if r.WrapStreamLayer != nil {
+		stream = r.WrapStreamLayer(stream)
+	}
+	transport := raft.NewNetworkTransportWithConfig(&raft.NetworkTransportConfig{
+		Stream:  stream,
+		MaxPool: raftTransportMaxPool,
+		Timeout: raftTransportTimeout,
+		// A nil Logger is raft's default "raft-net" logger to stderr, as
+		// raft.NewTCPTransport with a nil log output gives.
+	})
 
 	snapshotStore, err := raft.NewFileSnapshotStore(
 		r.Config.RaftDir,

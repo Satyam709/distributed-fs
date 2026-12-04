@@ -152,11 +152,11 @@ func withPort(hostPort, port string) string {
 // out to be taken (EADDRINUSE), it moves the raft address, and the raft
 // advertise address if set, to a fresh port and tries again. The returned
 // app's Config holds the addresses it bound.
-func newMetadataApp(cfg metadata.NodeConfig) (*metadata.MetadataApp, error) {
+func newMetadataApp(cfg metadata.NodeConfig, appOpts ...metadata.AppOption) (*metadata.MetadataApp, error) {
 	var err error
 	for range raftBindAttempts {
 		var app *metadata.MetadataApp
-		app, err = metadata.NewMetadataApp(cfg)
+		app, err = metadata.NewMetadataApp(cfg, appOpts...)
 		if !errors.Is(err, syscall.EADDRINUSE) {
 			return app, err
 		}
@@ -197,6 +197,47 @@ func ForMetaNode(i int, opts ...MetaOption) MetaOption {
 	}
 }
 
+// pendingAppOpts collects the app options WithMetaAppOptions adds to a
+// config while a cluster constructor applies its MetaOptions to it (see
+// applyMetaOptions).
+var (
+	pendingAppOptsMu sync.Mutex
+	pendingAppOpts   = map[*metadata.NodeConfig]*[]metadata.AppOption{}
+)
+
+// applyMetaOptions applies opts to cfg and returns the app options that
+// WithMetaAppOptions among them added for this node.
+func applyMetaOptions(cfg *metadata.NodeConfig, opts []MetaOption) []metadata.AppOption {
+	var appOpts []metadata.AppOption
+	pendingAppOptsMu.Lock()
+	pendingAppOpts[cfg] = &appOpts
+	pendingAppOptsMu.Unlock()
+	defer func() {
+		pendingAppOptsMu.Lock()
+		delete(pendingAppOpts, cfg)
+		pendingAppOptsMu.Unlock()
+	}()
+	for _, opt := range opts {
+		opt(cfg)
+	}
+	return appOpts
+}
+
+// WithMetaAppOptions passes opts (for example metadata.WithRaftStreamLayer
+// or metadata.WithGRPCServerOptions) to metadata.NewMetadataApp. Combine
+// with ForMetaNode to give one node its own. It takes effect only in
+// StartMultiMetadataCluster and StartFullClusterWith; elsewhere (for
+// example BuildMetaConfig) it does nothing.
+func WithMetaAppOptions(opts ...metadata.AppOption) MetaOption {
+	return func(c *metadata.NodeConfig) {
+		pendingAppOptsMu.Lock()
+		defer pendingAppOptsMu.Unlock()
+		if p, ok := pendingAppOpts[c]; ok {
+			*p = append(*p, opts...)
+		}
+	}
+}
+
 // WithMetaLocation sets the metadata node's location, as DFS_ZONE,
 // DFS_REGION and DFS_GEO would. Combine with ForMetaNode to place one node
 // only.
@@ -217,6 +258,9 @@ type StorageSetup struct {
 	CapacityBytes uint64
 	// NodeOptions are passed to storage.NewStorageNode.
 	NodeOptions []storage.NodeOption
+	// DialOptions are added to both of the node's gRPC clients: its
+	// metadata client and its PeerDialer.
+	DialOptions []grpc.DialOption
 }
 
 // StorageOption adjusts a storage node before it is built.
@@ -242,6 +286,14 @@ func ForStorageNode(i int, opts ...StorageOption) StorageOption {
 func WithStorageServerOptions(o ...grpc.ServerOption) StorageOption {
 	return func(s *StorageSetup) {
 		s.NodeOptions = append(s.NodeOptions, storage.WithServerOptions(o...))
+	}
+}
+
+// WithStorageDialOptions adds gRPC dial options (for example interceptors)
+// to the storage node's metadata client and PeerDialer.
+func WithStorageDialOptions(o ...grpc.DialOption) StorageOption {
+	return func(s *StorageSetup) {
+		s.DialOptions = append(s.DialOptions, o...)
 	}
 }
 
@@ -491,13 +543,21 @@ type MultiMetaCluster struct {
 	Conns    []*grpc.ClientConn
 	Clients  []pb_meta.MetadataServiceClient
 	cleanups []func()
+
+	// appOpts[i] are node i's app options, kept for RestartMetaNode;
+	// stopped[i] reports node i stopped by StopMetaNode.
+	appOpts [][]metadata.AppOption
+	stopped []bool
 }
 
 func (m *MultiMetaCluster) Shutdown() {
 	for _, conn := range m.Conns {
 		_ = conn.Close()
 	}
-	for _, app := range m.Apps {
+	for i, app := range m.Apps {
+		if m.isStopped(i) {
+			continue
+		}
 		_ = app.Shutdown(context.Background())
 	}
 	for i := len(m.cleanups) - 1; i >= 0; i-- {
@@ -526,6 +586,8 @@ func StartMultiMetadataCluster(t TB, numNodes int, metaOpts ...MetaOption) *Mult
 	// final address of every peer, including any that newMetadataApp moved
 	// to a fresh port.
 	mc.Apps = make([]*metadata.MetadataApp, numNodes)
+	mc.appOpts = make([][]metadata.AppOption, numNodes)
+	mc.stopped = make([]bool, numNodes)
 	for i := numNodes - 1; i >= 0; i-- {
 		nodeID := fmt.Sprintf("meta-test-%d", i+1)
 		raftDir := t.TempDir()
@@ -565,14 +627,13 @@ func StartMultiMetadataCluster(t TB, numNodes int, metaOpts ...MetaOption) *Mult
 			GCInterval:       metadata.DefaultGCInterval,
 			DeleteBatchLimit: metadata.DefaultDeleteBatchLimit,
 		}
-		for _, opt := range metaOpts {
-			opt(&metaCfg)
-		}
+		appOpts := applyMetaOptions(&metaCfg, metaOpts)
 
-		app, err := newMetadataApp(metaCfg)
+		app, err := newMetadataApp(metaCfg, appOpts...)
 		if err != nil {
 			t.Fatalf("NewMetadataApp %d: %v", i, err)
 		}
+		mc.appOpts[i] = appOpts
 		raftAddrs[nodeID] = app.Config.RaftAdvertiseAddr()
 		mc.Apps[i] = app
 	}
@@ -627,8 +688,13 @@ func StartMultiMetadataCluster(t TB, numNodes int, metaOpts ...MetaOption) *Mult
 	return mc
 }
 
+// LeaderIndex returns the index of the running node that is raft leader,
+// or -1 if there is none.
 func (m *MultiMetaCluster) LeaderIndex() int {
 	for i := range m.Apps {
+		if m.isStopped(i) {
+			continue
+		}
 		leaderAddr := m.Apps[i].LeaderRaftAddr()
 		if leaderAddr != "" && leaderAddr == m.Apps[i].Config.RaftAdvertiseAddr() {
 			return i
@@ -637,15 +703,75 @@ func (m *MultiMetaCluster) LeaderIndex() int {
 	return -1
 }
 
+// FollowerIndices returns the indices of the running nodes that are not
+// leader.
 func (m *MultiMetaCluster) FollowerIndices() []int {
 	leader := m.LeaderIndex()
 	var followers []int
 	for i := range m.Apps {
-		if i != leader {
+		if i != leader && !m.isStopped(i) {
 			followers = append(followers, i)
 		}
 	}
 	return followers
+}
+
+func (m *MultiMetaCluster) isStopped(i int) bool {
+	return i < len(m.stopped) && m.stopped[i]
+}
+
+// StopMetaNode shuts metadata node i down, keeping its raft dir, so
+// RestartMetaNode can bring it back. Its client connection stays open (and
+// fails) until then. Stopping a stopped node does nothing.
+func (m *MultiMetaCluster) StopMetaNode(i int) {
+	if m.isStopped(i) {
+		return
+	}
+	_ = m.Apps[i].Shutdown(context.Background())
+	m.stopped[i] = true
+}
+
+// RestartMetaNode starts a fresh app for metadata node i, stopping it first
+// if it is running, on the same raft dir, raft address and app options. It
+// rejoins the raft group from its persisted state. Its gRPC address may
+// change: Addrs[i], Conns[i] and Clients[i] are updated.
+func (m *MultiMetaCluster) RestartMetaNode(t TB, i int) {
+	t.Helper()
+	m.StopMetaNode(i)
+
+	cfg := *m.Apps[i].Config
+	cfg.GRPCAddr = "127.0.0.1:0"
+	var (
+		app *metadata.MetadataApp
+		err error
+	)
+	// The raft port was just released; retry briefly in case the old
+	// listener's close has not settled. The address must not move.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		app, err = metadata.NewMetadataApp(cfg, m.appOpts[i]...)
+		if !errors.Is(err, syscall.EADDRINUSE) || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("restart metadata node %d: %v", i, err)
+	}
+	if err := app.Run(context.Background()); err != nil {
+		_ = app.Shutdown(context.Background())
+		t.Fatalf("restart metadata node %d: run: %v", i, err)
+	}
+
+	conn, client, err := DialMeta(app.BoundGRPCAddr())
+	if err != nil {
+		_ = app.Shutdown(context.Background())
+		t.Fatalf("restart metadata node %d: %v", i, err)
+	}
+	_ = m.Conns[i].Close()
+	m.Apps[i], m.Addrs[i], m.Conns[i], m.Clients[i] = app, app.BoundGRPCAddr(), conn, client
+	m.stopped[i] = false
+	t.Logf("metadata node %q restarted: gRPC on %s raft on %s", cfg.NodeID, m.Addrs[i], cfg.RaftAdvertiseAddr())
 }
 
 // ---------------------------------------------------------------------------
@@ -791,12 +917,16 @@ func (s *storageSpec) start(t TB, logger *logging.CLogger, cleanups *[]func()) (
 	t.Logf("storage node %d recovery: %+v", i, report)
 
 	rp := retry.Policy{MaxAttempts: 3, Base: 100 * time.Millisecond, Max: 5 * time.Second, Multiplier: 2.0}
-	mc, err := metaclient.NewMetadataClient(metaAddrs, rp, 10*time.Second)
+	mc, err := metaclient.NewMetadataClient(metaAddrs, rp, 10*time.Second, setup.DialOptions...)
 	if err != nil {
 		t.Fatalf("metaclient %d: %v", i, err)
 	}
 
-	node, err := storage.NewStorageNode(cfg, logger, ds, mc, journal, setup.NodeOptions...)
+	nodeOpts := setup.NodeOptions
+	if len(setup.DialOptions) > 0 {
+		nodeOpts = append(slices.Clone(nodeOpts), storage.WithDialOptions(setup.DialOptions...))
+	}
+	node, err := storage.NewStorageNode(cfg, logger, ds, mc, journal, nodeOpts...)
 	if err != nil {
 		t.Fatalf("NewStorageNode %d: %v", i, err)
 	}

@@ -61,6 +61,11 @@ type MetadataApp struct {
 
 	sourcePlacement placement.PlacementStrategy
 	targetPlacement placement.PlacementStrategy
+
+	// wrapStreamLayer and grpcServerOpts are fault-injection hooks (see
+	// WithRaftStreamLayer and WithGRPCServerOptions); unset by default.
+	wrapStreamLayer StreamLayerWrapper
+	grpcServerOpts  []grpc.ServerOption
 }
 
 type AppOption func(*MetadataApp)
@@ -80,6 +85,24 @@ func WithSourcePlacement(strategy placement.PlacementStrategy) AppOption {
 func WithTargetPlacement(strategy placement.PlacementStrategy) AppOption {
 	return func(a *MetadataApp) {
 		a.targetPlacement = strategy
+	}
+}
+
+// WithRaftStreamLayer wraps the raft transport's TCP stream layer with w,
+// so every raft dial and accept goes through it (tests use it to cut a node
+// off from its peers). Without it the TCP stream layer is used as is.
+func WithRaftStreamLayer(w StreamLayerWrapper) AppOption {
+	return func(a *MetadataApp) {
+		a.wrapStreamLayer = w
+	}
+}
+
+// WithGRPCServerOptions adds gRPC server options, applied after the
+// server's own (for example interceptors, used by tests to inject
+// failures).
+func WithGRPCServerOptions(opts ...grpc.ServerOption) AppOption {
+	return func(a *MetadataApp) {
+		a.grpcServerOpts = append(a.grpcServerOpts, opts...)
 	}
 }
 
@@ -149,10 +172,11 @@ func (a *MetadataApp) initStore() error {
 
 func (a *MetadataApp) initRaft() error {
 	raftIns, err := NewRaftNode(RaftConfig{
-		Config:      *a.Config,
-		FSM:         a.FSM,
-		LogStore:    a.store,
-		StableStore: a.store,
+		Config:          *a.Config,
+		FSM:             a.FSM,
+		LogStore:        a.store,
+		StableStore:     a.store,
+		WrapStreamLayer: a.wrapStreamLayer,
 	})
 	if err != nil {
 		return err
@@ -234,7 +258,7 @@ func (a *MetadataApp) Run(ctx context.Context) error {
 		MinWriteReplicas:  a.Config.MinWriteReplicas,
 		DeleteBatchLimit:  a.Config.DeleteBatchLimit,
 	}
-	a.grpcServer = server.NewGRPCServer(deps)
+	a.grpcServer = server.NewGRPCServer(deps, a.grpcServerOpts...)
 	go func() {
 		if err := a.grpcServer.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 			a.logger.Error("gRPC server exited", err)

@@ -10,8 +10,10 @@ import (
 	"google.golang.org/grpc/keepalive"
 )
 
-func NewGRPCServer(deps *HandlerDeps) *grpc.Server {
-	grpcServer := grpc.NewServer(
+// NewGRPCServer builds the metadata gRPC server with its services
+// registered; extra options are applied after its own.
+func NewGRPCServer(deps *HandlerDeps, extra ...grpc.ServerOption) *grpc.Server {
+	opts := []grpc.ServerOption{
 		grpc.KeepaliveParams(keepalive.ServerParameters{
 			MaxConnectionIdle:     5 * time.Minute,
 			MaxConnectionAge:      30 * time.Minute,
@@ -23,7 +25,8 @@ func NewGRPCServer(deps *HandlerDeps) *grpc.Server {
 			MinTime:             10 * time.Second,
 			PermitWithoutStream: true,
 		}),
-	)
+	}
+	grpcServer := grpc.NewServer(append(opts, extra...)...)
 	handler := NewMetadataServiceHandler(deps)
 	pb.RegisterMetadataServiceServer(grpcServer, handler)
 	pb.RegisterAdminServiceServer(grpcServer, NewAdminServiceHandler(deps))

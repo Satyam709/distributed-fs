@@ -37,12 +37,13 @@ type StorageMetadataClient struct {
 
 // NewMetadataClient creates a metadata client that connects to the first
 // reachable address from seedAddrs. Redirects are followed transparently;
-// connectivity failures are retried according to the retry policy.
-func NewMetadataClient(seedAddrs []string, rp retry.Policy, timeout time.Duration) (*StorageMetadataClient, error) {
+// connectivity failures are retried according to the retry policy. opts are
+// added to every connection it dials (tests use them to inject faults).
+func NewMetadataClient(seedAddrs []string, rp retry.Policy, timeout time.Duration, opts ...grpc.DialOption) (*StorageMetadataClient, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	lc, err := leaderclient.New(ctx, seedAddrs, rp)
+	lc, err := leaderclient.New(ctx, seedAddrs, rp, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("new metadata client: %w", err)
 	}
