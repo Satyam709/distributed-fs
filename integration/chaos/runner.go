@@ -133,6 +133,9 @@ type Result struct {
 	// CheckDownloads verified.
 	PutsOK    int
 	Downloads Downloads
+	// Flips counts the bytes flipped, FlipsLive those whose chunk was still
+	// live at the end, the ones ReadFlippedReplicas read (Review Focus 4).
+	Flips, FlipsLive int
 	// Check is the linearizability verdict.
 	Check porcupine.CheckResult
 	// Failures are the failed checks, one line each; empty if it passed.
@@ -151,9 +154,9 @@ func (r Result) Line() string {
 	if !r.Passed() {
 		verdict = "FAIL"
 	}
-	return fmt.Sprintf("%-16s seed=%-3d %s ops=%d ambiguous=%d puts_ok=%d faults=%d check=%s downloads=%d+%d %.1fs",
+	return fmt.Sprintf("%-16s seed=%-3d %s ops=%d ambiguous=%d puts_ok=%d faults=%d check=%s downloads=%d+%d flips_live=%d/%d %.1fs",
 		r.Scenario, r.Seed, verdict, r.Ops, r.Ambiguous, r.PutsOK, r.Faults, r.Check,
-		r.Downloads.Required, r.Downloads.Optional, r.Duration.Seconds())
+		r.Downloads.Required, r.Downloads.Optional, r.FlipsLive, r.Flips, r.Duration.Seconds())
 }
 
 // Summary collects the results of several runs.
@@ -305,8 +308,17 @@ func RunInto(t *testing.T, scenario string, seed uint64, sum *Summary) Result {
 				iv.Verified.Required, iv.Verified.Optional, iv.Verified.Empty)
 			return err
 		}},
+		// Review Focus 4: only a read finds a corrupt replica, so read the
+		// flipped ones before replication must converge.
+		{"ReadFlippedReplicas", func(ctx context.Context) error {
+			live, n, err := iv.ReadFlippedReplicas(ctx, r.flips)
+			r.res.Flips, r.res.FlipsLive = len(r.flips), live
+			r.log.note("read %d replicas of the %d of %d flipped chunks still live", n, live, len(r.flips))
+			return err
+		}},
 		{"CheckReplication", func(ctx context.Context) error { return iv.CheckReplication(ctx, deadline) }},
 		{"CheckNoOrphans", func(ctx context.Context) error { return iv.CheckNoOrphans(ctx, deadline) }},
+		{"CheckFlipsRepaired", func(ctx context.Context) error { return iv.CheckFlipsRepaired(ctx, r.flips, deadline) }},
 	})
 	faulted := map[string]bool{}
 	for _, i := range in.EverFaulted(storageKind) {
@@ -362,8 +374,10 @@ type run struct {
 	start    time.Time
 	log      *faultLog
 	hist     *History
-	res      Result
-	summary  *Summary
+	// flips are the bytes the fault loop flipped (Review Focus 4).
+	flips   []Flip
+	res     Result
+	summary *Summary
 }
 
 func newRun(scenario string, seed uint64, outRoot string, start time.Time, logf func(string, ...any)) *run {
@@ -636,7 +650,11 @@ func (r *run) apply(in *Injector, rng *rand.Rand, kind FaultKind) (func() error,
 		// isolation of the same node (mixed) to its own heal.
 		return func() error { return in.SlowLink(kind, i, 0) }, in.SlowLink(kind, i, d)
 	case FaultFlipByte:
-		_, err := in.FlipByte(rng.IntN(NumStorage))
+		i := rng.IntN(NumStorage)
+		id, err := in.FlipByte(i)
+		if err == nil {
+			r.flips = append(r.flips, Flip{Node: i, ChunkID: id})
+		}
 		return nil, err
 	}
 	return nil, fmt.Errorf("chaos: unknown fault kind %q", kind)

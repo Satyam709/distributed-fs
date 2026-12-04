@@ -156,6 +156,14 @@ func (c *Cluster) NameReuseDelay() time.Duration {
 	return lease + sweep + reuseMargin
 }
 
+// StorageAddr returns the gRPC address of storage node i (its current
+// incarnation: a restart moves it).
+func (c *Cluster) StorageAddr(i int) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Full.StorageAddrs[i]
+}
+
 // StorageNodeID returns the node ID of storage node i.
 func (c *Cluster) StorageNodeID(i int) string {
 	c.mu.Lock()

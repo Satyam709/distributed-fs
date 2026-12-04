@@ -19,9 +19,13 @@ import (
 	"github.com/satyam709/distributed-fs/client/dfsclient"
 	"github.com/satyam709/distributed-fs/console"
 	pb_meta "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
+	pb_storage "github.com/satyam709/distributed-fs/gen/proto/storage/v1"
 	"github.com/satyam709/distributed-fs/internal/leaderclient"
 	"github.com/satyam709/distributed-fs/internal/retry"
+	"github.com/satyam709/distributed-fs/metadata/fsm"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
@@ -459,6 +463,110 @@ func (iv *Invariants) CheckNoOrphans(ctx context.Context, deadline time.Time) er
 				slices.Sort(orphans)
 				errs = append(errs, fmt.Errorf("%s stores %d chunks the FSM does not list on it: %v", nodeID, len(orphans), orphans))
 			}
+		}
+		return errors.Join(errs...)
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Flipped replicas (Review Focus 4)
+// ---------------------------------------------------------------------------
+
+// Flip is a byte the injector flipped: in chunk ChunkID's file on storage
+// node Node (an index).
+type Flip struct {
+	Node    int
+	ChunkID string
+}
+
+// ReadFlippedReplicas reads every replica of every flipped chunk still live
+// (in the FSM and not being deleted) through the storage node that holds
+// it, the flipped node included whether or not the FSM still lists it, and
+// returns how many flipped chunks were still live and how many reads it
+// made.
+//
+// Review Focus 4 asks that a corrupt replica be repaired, and only a read
+// finds one: there is no scrubber, the workload never downloads, and a
+// download reads one replica per chunk. A node that reads a corrupt
+// replica quarantines it and reports it, and the leader re-replicates the
+// chunk, which CheckReplication then waits for; CheckFlipsRepaired checks
+// the outcome. A read's own error (DataLoss for the corrupt replica) is
+// expected and ignored.
+func (iv *Invariants) ReadFlippedReplicas(ctx context.Context, flips []Flip) (live, reads int, err error) {
+	f := iv.c.LeaderFSM()
+	if f == nil {
+		return 0, 0, errors.New("no metadata leader")
+	}
+	index := map[string]int{} // node ID -> storage index
+	for i := range NumStorage {
+		index[iv.c.StorageNodeID(i)] = i
+	}
+	for _, fl := range flips {
+		rec, err := f.GetChunk(fl.ChunkID)
+		if err != nil || rec.Status == fsm.ChunkStatusDeleting {
+			continue // deleted: nothing to repair
+		}
+		live++
+		nodes := map[int]bool{fl.Node: true}
+		for _, id := range rec.Replicas {
+			if i, ok := index[id]; ok {
+				nodes[i] = true
+			}
+		}
+		for _, i := range slices.Sorted(maps.Keys(nodes)) {
+			iv.readReplica(ctx, iv.c.StorageAddr(i), fl.ChunkID)
+			reads++
+		}
+	}
+	return live, reads, nil
+}
+
+// readReplica reads chunkID from the storage node at addr to its end,
+// ignoring the outcome.
+func (iv *Invariants) readReplica(ctx context.Context, addr, chunkID string) {
+	ctx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	defer cancel()
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return
+	}
+	defer func() { _ = conn.Close() }()
+	stream, err := pb_storage.NewStorageServiceClient(conn).GetChunk(ctx, &pb_storage.GetChunkRequest{ChunkId: chunkID})
+	if err != nil {
+		return
+	}
+	for {
+		if _, err := stream.Recv(); err != nil {
+			return
+		}
+	}
+}
+
+// CheckFlipsRepaired polls until no flipped node still holds its flipped
+// chunk with corrupt bytes: each one has the chunk no longer (quarantined
+// or removed), or holds it with content matching its index again
+// (re-replicated), or the chunk is no longer live (deleted, so its bytes
+// are garbage awaiting collection). It fails if that does not happen by
+// deadline (Review Focus 4). Call it only once the Injector has stopped.
+func (iv *Invariants) CheckFlipsRepaired(ctx context.Context, flips []Flip, deadline time.Time) error {
+	return pollUntil(ctx, deadline, func(context.Context) error {
+		f := iv.c.LeaderFSM()
+		if f == nil {
+			return errors.New("no metadata leader")
+		}
+		var errs []error
+		for _, fl := range flips {
+			st := iv.c.Store(fl.Node)
+			if !st.Exists(fl.ChunkID) {
+				continue
+			}
+			if _, err := st.Verify(fl.ChunkID); err == nil {
+				continue
+			}
+			if rec, err := f.GetChunk(fl.ChunkID); err != nil || rec.Status == fsm.ChunkStatusDeleting {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("%s still holds chunk %s with the flipped byte", iv.c.StorageNodeID(fl.Node), fl.ChunkID))
 		}
 		return errors.Join(errs...)
 	})

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -309,4 +310,54 @@ func TestCheckNoFalseDeaths(t *testing.T) {
 	assert.NotContains(t, err.Error(), "storage-0")
 	assert.NoError(t, CheckNoFalseDeaths(context.Background(), events, map[string]bool{"storage-0": true, "storage-2": true}))
 	assert.True(t, strings.Contains(log.String(), "storage-1"), "the log renders the events")
+}
+
+// TestInvariants_FlippedReplicaRepair checks the Review Focus 4 invariant:
+// a flipped replica nobody reads stays corrupt (nothing scrubs), so
+// CheckFlipsRepaired fails; once ReadFlippedReplicas has read it, the node
+// quarantines and reports it, replication converges and the check passes.
+func TestInvariants_FlippedReplicaRepair(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a cluster")
+	}
+	const seed = 11
+	ctx := context.Background()
+	c := StartCluster(t, seed)
+	iv := NewInvariants(t, c, seed)
+	require.NoError(t, waitReady(ctx, iv.admin))
+
+	cl, err := NewSDKClient(ctx, c.NewClient(t), c.MetaAddrs())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cl.Close() })
+	data := make([]byte, 3*ChunkSize/2)
+	for i := range data {
+		data[i] = byte(i * 7)
+	}
+	_, err = cl.Put(ctx, Name(seed, 0, 0), data)
+	require.NoError(t, err)
+
+	node := -1
+	for i := range NumStorage {
+		if ids, err := c.Store(i).List(); err == nil && len(ids) > 0 {
+			node = i
+			break
+		}
+	}
+	require.GreaterOrEqual(t, node, 0, "no storage node holds a chunk")
+	in := NewInjector(c, rand.New(rand.NewPCG(seed, 0x5eed)), t.Logf)
+	id, err := in.FlipByte(node)
+	require.NoError(t, err)
+	flips := []Flip{{Node: node, ChunkID: id}}
+
+	// Nothing reads the replica: it stays corrupt.
+	err = iv.CheckFlipsRepaired(ctx, flips, time.Now().Add(3*time.Second))
+	require.Error(t, err, "a flipped replica was repaired without being read")
+	assert.Contains(t, err.Error(), id)
+
+	live, n, err := iv.ReadFlippedReplicas(ctx, flips)
+	require.NoError(t, err)
+	assert.Equal(t, 1, live)
+	assert.GreaterOrEqual(t, n, ReplicationFactor, "every replica of the chunk is read")
+	require.NoError(t, iv.CheckReplication(ctx, time.Now().Add(ConvergeTimeout)))
+	require.NoError(t, iv.CheckFlipsRepaired(ctx, flips, time.Now().Add(ConvergeTimeout)))
 }
