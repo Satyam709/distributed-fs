@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"errors"
 	"sync"
+	"sync/atomic"
 
 	"github.com/hashicorp/raft"
 	pb "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
@@ -53,6 +55,10 @@ type MetadataServiceHandler struct {
 	// term is the raft term the leader-local state belongs to.
 	term            uint64
 	heartbeatsCount map[string]int
+	// appliedTerm is the latest raft term in which this node, as leader,
+	// saw its FSM apply a barrier: everything committed before it became
+	// leader is in its local state (see verifyLeader).
+	appliedTerm atomic.Uint64
 }
 
 func NewMetadataServiceHandler(deps *HandlerDeps) *MetadataServiceHandler {
@@ -109,13 +115,51 @@ func (h *MetadataServiceHandler) leaderRedirect(ctx context.Context) error {
 // leaderRedirect so clients re-resolve the leader. Followers fail
 // VerifyLeader immediately, so no separate isLeader check is needed.
 //
-// The wait needs no ctx bound: a leader that cannot reach a quorum steps
-// down after LeaderLeaseTimeout, which answers every pending verification,
-// and MetadataApp.Shutdown drains gRPC before shutting raft down (a raft
-// that is already shut down may never answer).
+// Being the leader is not enough: a newly elected leader may not have
+// applied to its FSM entries that were committed, and acknowledged by an
+// earlier leader, before it took over (a restarted node starts from its
+// last snapshot and learns the commit index only once it leads). So the
+// first read of each term waits for a raft barrier, which is applied only
+// after every earlier entry. Later reads in the term need no barrier: an
+// entry committed in the term is acknowledged only once this FSM applied
+// it.
+//
+// The VerifyLeader wait needs no ctx bound: a leader that cannot reach a
+// quorum steps down after LeaderLeaseTimeout, which answers every pending
+// verification, and MetadataApp.Shutdown drains gRPC before shutting raft
+// down (a raft that is already shut down may never answer).
 func (h *MetadataServiceHandler) verifyLeader(ctx context.Context) error {
 	if err := h.deps.Raft.VerifyLeader().Error(); err != nil {
 		return h.leaderRedirect(ctx)
 	}
-	return nil
+	return h.awaitApplied(ctx)
+}
+
+// awaitApplied makes sure, once per term, that this leader's FSM has
+// applied everything committed before the term began (see verifyLeader).
+func (h *MetadataServiceHandler) awaitApplied(ctx context.Context) error {
+	term := h.deps.Raft.CurrentTerm()
+	if h.appliedTerm.Load() >= term {
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() { done <- h.deps.Raft.Barrier(0).Error() }()
+	select {
+	case <-ctx.Done():
+		return status.FromContextError(ctx.Err()).Err()
+	case err := <-done:
+		switch {
+		case errors.Is(err, raft.ErrNotLeader), errors.Is(err, raft.ErrLeadershipLost):
+			return h.leaderRedirect(ctx)
+		case err != nil:
+			return status.Errorf(codes.Unavailable, "waiting for the log to apply: %v", err)
+		}
+	}
+	// A term only grows; keep the highest one seen.
+	for {
+		cur := h.appliedTerm.Load()
+		if cur >= term || h.appliedTerm.CompareAndSwap(cur, term) {
+			return nil
+		}
+	}
 }
