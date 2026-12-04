@@ -129,14 +129,64 @@ export function downloadUrl(fileId: string): string {
   return `/api/files/${encodeURIComponent(fileId)}/download`;
 }
 
-export async function uploadFile(file: Blob, name?: string): Promise<UploadResult> {
+/** Upload progress: bytes of the request body sent so far, of total. */
+export type UploadProgress = (sent: number, total: number) => void;
+
+/**
+ * Uploads a file as multipart/form-data (field "file", optional "name").
+ * It uses XMLHttpRequest rather than fetch so onProgress can report the
+ * request body as it is sent. Errors behave as for every other call: a
+ * non-2xx answer rejects with an ApiError (413 over the size cap, 409 for
+ * a taken name), and a 401 routes to /login.
+ */
+export function uploadFile(file: Blob, name?: string, onProgress?: UploadProgress): Promise<UploadResult> {
   const form = new FormData();
-  form.append("file", file);
   if (name) {
     form.append("name", name);
   }
-  const res = await mutate("POST", "/api/files", form);
-  return (await res.json()) as UploadResult;
+  form.append("file", file);
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/files");
+    // A same-origin XHR sends the session cookie, as credentials:
+    // "same-origin" does for fetch; withCredentials stays false.
+    for (const [k, v] of Object.entries(MUTATION_HEADERS)) {
+      xhr.setRequestHeader(k, v);
+    }
+    if (onProgress) {
+      xhr.upload.onprogress = (e) => onProgress(e.loaded, e.lengthComputable ? e.total : file.size);
+    }
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText) as UploadResult);
+        } catch {
+          reject(new ApiError(xhr.status, "Unreadable upload response."));
+        }
+        return;
+      }
+      if (xhr.status === 401) {
+        unauthorizedHandler();
+      }
+      reject(new ApiError(xhr.status, xhrErrorMessage(xhr)));
+    };
+    xhr.onerror = () => reject(new Error("The upload failed: the console is unreachable."));
+    xhr.onabort = () => reject(new Error("The upload was aborted."));
+    xhr.send(form);
+  });
+}
+
+function xhrErrorMessage(xhr: XMLHttpRequest): string {
+  try {
+    const body = JSON.parse(xhr.responseText) as { error?: unknown };
+    if (typeof body.error === "string" && body.error !== "") {
+      return body.error;
+    }
+  } catch {
+    // Not JSON: fall back to the status text.
+  }
+  return xhr.statusText || `HTTP ${xhr.status}`;
 }
 
 export async function deleteFile(fileId: string): Promise<void> {

@@ -1,10 +1,13 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { BrowserRouter, Navigate, NavLink, Outlet, Route, Routes, useNavigate } from "react-router";
 import { checkSession, logout, setUnauthorizedHandler } from "./api";
+import FileDetail from "./pages/FileDetail";
+import Files from "./pages/Files";
 import Login from "./pages/Login";
 import MapPage from "./pages/Map";
+import Nodes from "./pages/Nodes";
 import Overview from "./pages/Overview";
-import Placeholder from "./pages/Placeholder";
+import Repairs from "./pages/Repairs";
 import { ClusterContext, useCluster } from "./store";
 
 export default function App() {
@@ -17,9 +20,10 @@ export default function App() {
           <Route index element={<Navigate to="/overview" replace />} />
           <Route path="map" element={<MapPage />} />
           <Route path="overview" element={<Overview />} />
-          <Route path="files" element={<Placeholder title="Files" />} />
-          <Route path="nodes" element={<Placeholder title="Nodes" />} />
-          <Route path="repairs" element={<Placeholder title="Repairs" />} />
+          <Route path="files" element={<Files />} />
+          <Route path="files/:id" element={<FileDetail />} />
+          <Route path="nodes" element={<Nodes />} />
+          <Route path="repairs" element={<Repairs />} />
           <Route path="*" element={<Navigate to="/overview" replace />} />
         </Route>
       </Routes>

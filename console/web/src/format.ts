@@ -13,16 +13,40 @@ export function toNumber(v: Int64 | number | null | undefined): number {
 
 const BYTE_UNITS = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
 
-/** Formats a byte count with binary units, e.g. 1536 -> "1.5 KiB". */
-export function formatBytes(v: Int64 | number): string {
-  let n = toNumber(v);
+/**
+ * Formats a byte count with binary (1024-step) units and one decimal,
+ * e.g. 1536 -> "1.5 KiB"; plain bytes have no decimal: 0 -> "0 B".
+ */
+export function bytes(n: number): string {
   let unit = 0;
   while (n >= 1024 && unit < BYTE_UNITS.length - 1) {
     n /= 1024;
     unit++;
   }
-  const digits = unit === 0 || n >= 100 ? 0 : 1;
-  return `${n.toFixed(digits)} ${BYTE_UNITS[unit]}`;
+  return unit === 0 ? `${Math.round(n)} B` : `${n.toFixed(1)} ${BYTE_UNITS[unit]}`;
+}
+
+/**
+ * How long ago a Unix-millisecond timestamp was, relative to now:
+ * "just now" under 5 s (or in the future, under clock skew), then
+ * "12s ago", "3m ago", "2h ago". 0 means it never happened: "never".
+ */
+export function ago(unixMs: number, now: number): string {
+  if (unixMs === 0) {
+    return "never";
+  }
+  const secs = Math.floor((now - unixMs) / 1000);
+  if (secs < 5) {
+    return "just now";
+  }
+  if (secs < 60) {
+    return `${secs}s ago`;
+  }
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) {
+    return `${mins}m ago`;
+  }
+  return `${Math.floor(mins / 60)}h ago`;
 }
 
 /** Formats a count with thousands separators. */

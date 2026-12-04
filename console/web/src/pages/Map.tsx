@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router";
 import { getFileLayout, listFiles } from "../api";
-import { formatBytes } from "../format";
+import { bytes, toNumber } from "../format";
 import { chainArcs, pins, repairArcs } from "../map/geo";
 import WorldMap from "../map/WorldMap";
 import { statusColour } from "../status";
@@ -137,7 +137,7 @@ export default function MapPage() {
                         {chunk && (
                           <>
                             <div className="muted num">
-                              {formatBytes(chunk.size)} · {chunk.status}
+                              {bytes(toNumber(chunk.size))} · {chunk.status}
                             </div>
                             <ol className="chain-list">
                               {chunk.replicas.map((r) => (
@@ -232,7 +232,7 @@ function FilePicker({ selected, onSelect }: { selected: string; onSelect: (id: s
                 onClick={() => onSelect(f.file_id)}
               >
                 <span>{f.file_name}</span>
-                <span className="muted num">{formatBytes(f.file_size)}</span>
+                <span className="muted num">{bytes(toNumber(f.file_size))}</span>
               </button>
             </li>
           ))}

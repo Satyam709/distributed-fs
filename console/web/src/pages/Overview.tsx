@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { describeEvent, formatBytes, formatCount, formatTime, toNumber } from "../format";
+import { bytes, describeEvent, formatCount, formatTime, toNumber } from "../format";
 import { useClusterState } from "../store";
 
 function Tile({
@@ -54,7 +54,7 @@ export default function Overview() {
         />
         <Tile
           label="Capacity free"
-          value={formatBytes(freeSpace)}
+          value={bytes(freeSpace)}
           sub={`${alive} of ${nodes.length} storage nodes alive`}
         />
         <Tile label="Healthy chunks" tone="alive" value={formatCount(health?.healthy ?? "0")} />
