@@ -1,4 +1,4 @@
-.PHONY: proto-gen build-storage build-metadata build-client build-all
+.PHONY: proto-gen build-storage build-metadata build-client build-console build-all
 .PHONY: test-storage test-all integration-test
 .PHONY: fmt go-fmt pb-fmt
 .PHONY: fmt-check go-fmt-check pb-fmt-check
@@ -13,7 +13,9 @@ build-metadata:  # build metadata node binary
 build-client: build-dfs-cli
 build-dfs-cli:    # build client binary
 	go build -o bin/client/dfs-cli ./client/cmd/dfs-cli
-build-all: 	build-storage build-client build-metadata      # all three
+build-console:   # build web console binary
+	go build -o bin/dfs-console ./console/cmd/dfs-console
+build-all: 	build-storage build-client build-metadata build-console
 test-storage:    # run storage package tests
 
 test-all:        # all tests (unit + component, excludes integration)
