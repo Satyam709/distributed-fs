@@ -76,9 +76,14 @@ func runServe(_ *cobra.Command, _ []string) error {
 	}
 	defer func() { _ = backend.Close() }()
 
+	hubCtx, stopHub := context.WithCancel(context.Background())
+	defer stopHub()
+	hub := console.NewHub(backend, cfg.PollInterval, logger)
+	go hub.Run(hubCtx)
+
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
-		Handler:           console.NewServer(cfg, backend, nil, nil),
+		Handler:           console.NewServer(cfg, backend, nil, nil, console.WithHub(hub)),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -99,6 +104,9 @@ func runServe(_ *cobra.Command, _ []string) error {
 		logger.Info("shutdown signal received", slog.String("signal", sig.String()))
 	}
 
+	// Stop the hub first: open SSE streams never finish on their own, so
+	// Shutdown would wait out its timeout for them.
+	stopHub()
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelShutdown()
 	if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {

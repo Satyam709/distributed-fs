@@ -44,12 +44,22 @@ type server struct {
 	files    FileOps
 	static   fs.FS
 	sessions *Sessions
+	hub      *Hub
+}
+
+// Option configures NewServer.
+type Option func(*server)
+
+// WithHub serves the hub's live events at GET /api/events. Without it the
+// route is not registered.
+func WithHub(h *Hub) Option {
+	return func(s *server) { s.hub = h }
 }
 
 // NewServer returns the console's HTTP handler: the JSON API under /api/
 // and the single-page UI from static for every other path. files may be
 // nil, in which case the file routes are not registered; static may be nil.
-func NewServer(cfg Config, b Backend, files FileOps, static fs.FS) http.Handler {
+func NewServer(cfg Config, b Backend, files FileOps, static fs.FS, opts ...Option) http.Handler {
 	if static == nil {
 		static = emptyFS{}
 	}
@@ -59,6 +69,9 @@ func NewServer(cfg Config, b Backend, files FileOps, static fs.FS) http.Handler 
 		files:    files,
 		static:   static,
 		sessions: NewSessions(cfg.SessionTTL, time.Now),
+	}
+	for _, o := range opts {
+		o(s)
 	}
 
 	api := http.NewServeMux()
@@ -72,6 +85,9 @@ func NewServer(cfg Config, b Backend, files FileOps, static fs.FS) http.Handler 
 	api.HandleFunc("GET /api/files", s.handleListFiles)
 	api.HandleFunc("GET /api/files/{id}/layout", s.handleFileLayout)
 	api.HandleFunc("POST /api/nodes/{id}/drain", s.handleDrain)
+	if s.hub != nil {
+		api.HandleFunc("GET /api/events", s.hub.handleEvents)
+	}
 	api.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not found")
 	})
