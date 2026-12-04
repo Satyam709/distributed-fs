@@ -579,3 +579,31 @@ func TestHeartbeatRPCTimeout(t *testing.T) {
 	assert.Equal(t, 10*time.Second, heartbeatRPCTimeout(30*time.Second), "capped at 10s")
 	assert.Equal(t, 10*time.Second, heartbeatRPCTimeout(time.Minute), "capped at 10s")
 }
+
+// TestHeartbeatSender_RetriesFailedStartupRegistration is the regression
+// test for a restarted storage node that metadata kept at its old address
+// (chaos mixed, seed 1): its registration at startup failed, and as
+// metadata knew its ID, its heartbeats succeeded and never prompted
+// another, so repairs were sent to the dead address for good.
+func TestHeartbeatSender_RetriesFailedStartupRegistration(t *testing.T) {
+	h := newHarness()
+	h.reg.registerErr = errors.New("leader unreachable")
+	hs := h.sender()
+	hs.RegisterPending()
+
+	beats(hs, 2)
+	assert.Equal(t, 2, h.reg.calls(), "each beat retries the registration")
+	assert.Len(t, h.client.sent(), 2, "heartbeats still go out meanwhile")
+
+	h.reg.mu.Lock()
+	h.reg.registerErr = nil
+	h.reg.mu.Unlock()
+	beats(hs, 3)
+	assert.Equal(t, 3, h.reg.calls(), "registered once, then never again")
+	assert.Len(t, h.client.sent(), 5)
+
+	// A node registered at startup does not register on its beats.
+	h2 := newHarness()
+	beats(h2.sender(), 3)
+	assert.Zero(t, h2.reg.calls())
+}

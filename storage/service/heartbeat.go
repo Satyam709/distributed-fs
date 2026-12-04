@@ -69,6 +69,9 @@ type HeartbeatSender struct {
 	// Owned by the beat loop.
 	fullDue  bool
 	lastFull time.Time
+	// registerPending: the node has not registered since it started, so
+	// metadata may hold an old address for it (see RegisterPending).
+	registerPending bool
 
 	wg     sync.WaitGroup
 	ctx    context.Context
@@ -91,6 +94,17 @@ func NewHeartbeatSender(cfg HeartbeatConfig, client metaclient.StorageMetadataCl
 		logger:     logging.NewCLogger().With(slog.String("component", "HeartbeatSender")),
 		fullDue:    true,
 	}
+}
+
+// RegisterPending tells the sender that this node's registration at
+// startup failed: every beat first tries to register again, until one
+// succeeds. Metadata knows a restarted node by its ID, so its heartbeats
+// succeed regardless and never prompt a registration (only a NotFound
+// does); without this, a node that restarts on a new address while
+// metadata is unreachable keeps its old address in metadata, and repairs
+// and reads are sent there. Call it before Start.
+func (hs *HeartbeatSender) RegisterPending() {
+	hs.registerPending = hs.registerer != nil
 }
 
 func (hs *HeartbeatSender) Start(ctx context.Context) {
@@ -135,8 +149,20 @@ func (hs *HeartbeatSender) run(ctx context.Context) {
 	}
 }
 
-// beat sends one heartbeat and acts on its response.
+// beat sends one heartbeat and acts on its response, registering first
+// while a registration is pending. The heartbeat goes out either way: the
+// node is alive.
 func (hs *HeartbeatSender) beat(ctx context.Context) {
+	if hs.registerPending {
+		regCtx, cancel := context.WithTimeout(ctx, heartbeatRPCTimeout(hs.cfg.Interval))
+		err := hs.registerer.RegisterWithMetadata(regCtx)
+		cancel()
+		if err != nil {
+			hs.logger.Warn("heartbeat: registration still pending", slog.String("err", err.Error()))
+		} else {
+			hs.registerPending = false
+		}
+	}
 	req := hs.buildRequest(time.Now())
 	reqCtx, cancel := context.WithTimeout(ctx, heartbeatRPCTimeout(hs.cfg.Interval))
 	res, err := hs.client.Heartbeat(reqCtx, req)

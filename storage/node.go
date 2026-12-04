@@ -236,9 +236,10 @@ func (s *StorageNode) Start() (err error) {
 	ctx := context.Background()
 	s.registerer = service.NewStorageNodeRegisterer(s, s.metaClient)
 
-	if err := s.registerer.RegisterWithMetadata(ctx); err != nil {
+	registerErr := s.registerer.RegisterWithMetadata(ctx)
+	if registerErr != nil {
 		s.logger.Warn("StorageNode: failed to register with metadata, will retry on heartbeat",
-			slog.String("err", err.Error()))
+			slog.String("err", registerErr.Error()))
 	}
 
 	// 4. Start heartbeat loop.
@@ -254,6 +255,9 @@ func (s *StorageNode) Start() (err error) {
 		s.journal,
 		s.store,
 	)
+	if registerErr != nil {
+		s.heartbeatSender.RegisterPending()
+	}
 	s.heartbeatSender.Start(ctx)
 
 	s.logger.Info("StorageNode: server is up and accepting connections",
