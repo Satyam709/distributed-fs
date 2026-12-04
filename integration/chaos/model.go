@@ -1,0 +1,353 @@
+//go:build chaos || integration
+
+package chaos
+
+import (
+	"encoding/json"
+	"fmt"
+	"hash/fnv"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/anishathalye/porcupine"
+)
+
+// OpKind is the kind of a workload operation.
+type OpKind int
+
+// Workload operations.
+const (
+	OpPut OpKind = iota
+	OpStat
+	OpDelete
+	OpList
+)
+
+func (k OpKind) String() string {
+	switch k {
+	case OpPut:
+		return "put"
+	case OpStat:
+		return "stat"
+	case OpDelete:
+		return "delete"
+	case OpList:
+		return "list"
+	}
+	return fmt.Sprintf("op(%d)", int(k))
+}
+
+// Input is what an operation asked: Put(Name, SHA), Stat(Name),
+// Delete(FileID) of the file Stat found under Name, or List(Prefix).
+type Input struct {
+	Kind   OpKind
+	Name   string
+	FileID string
+	SHA    [32]byte
+	Prefix string
+}
+
+// Output is what an operation answered.
+//
+//   - Ambiguous: the outcome is unknown (see Classify); no other field but
+//     FileID, for a Put that learned it, means anything.
+//   - OK: it succeeded; FileID is the Put's or the Stat's file, Names the
+//     List's names.
+//   - NameTaken: a Put found the name taken.
+//   - NotFound: a Stat found no complete file under the name.
+//   - none of them: it failed definitely, without effect.
+//
+// SHA is not set: the metadata service does not store a whole-file
+// checksum for uploads (see Client.Stat), so Stat checks FileID only.
+type Output struct {
+	Ambiguous bool
+	OK        bool
+	NameTaken bool
+	NotFound  bool
+	FileID    string
+	SHA       [32]byte
+	Names     []string
+}
+
+// entry is a complete file in the model. FileID is empty when the file
+// came from an ambiguous Put that never learned its ID; the first Stat
+// that finds it fills it in.
+type entry struct {
+	FileID string
+	SHA    [32]byte
+}
+
+// modelState maps names to complete files. Steps never mutate a state:
+// they return a changed copy.
+type modelState map[string]entry
+
+func (s modelState) with(name string, e entry) modelState {
+	next := maps.Clone(s)
+	next[name] = e
+	return next
+}
+
+// Model is the linearizability model of the namespace: a map from names to
+// complete files.
+//
+// An ambiguous op is recorded as open until after the history ends (see
+// History.Operations), so the checker may linearize it at any point after
+// its call, the end included. That is how "it took effect, or it did not"
+// is modelled without a nondeterministic step: an ambiguous Put adds the
+// file when the name is free and changes nothing when it is taken (where
+// it could not have taken effect), and one that never took effect is
+// linearized last, where nothing observes it. The same goes for an
+// ambiguous Delete, which steps like a successful one. Hence a model state
+// replayed from a linearization may hold files of ambiguous Puts that
+// never took effect, and lack files an ambiguous Delete never removed.
+func Model() porcupine.Model {
+	return porcupine.Model{
+		Init: func() any { return modelState{} },
+		Step: func(state, input, output any) (bool, any) {
+			return step(state.(modelState), input.(Input), output.(Output))
+		},
+		Equal: func(a, b any) bool {
+			return maps.Equal(a.(modelState), b.(modelState))
+		},
+		Hash:              hashState,
+		DescribeOperation: describeOperation,
+		DescribeState:     describeState,
+	}
+}
+
+// step applies one operation to s, reporting whether s could have
+// answered out.
+func step(s modelState, in Input, out Output) (bool, modelState) {
+	switch in.Kind {
+	case OpPut:
+		_, taken := s[in.Name]
+		switch {
+		case out.OK:
+			if taken {
+				return false, s
+			}
+			return true, s.with(in.Name, entry{FileID: out.FileID, SHA: in.SHA})
+		case out.Ambiguous:
+			if taken {
+				return true, s
+			}
+			return true, s.with(in.Name, entry{FileID: out.FileID, SHA: in.SHA})
+		case out.NameTaken:
+			return taken, s
+		default: // definite failure
+			return true, s
+		}
+
+	case OpStat:
+		e, found := s[in.Name]
+		switch {
+		case out.OK:
+			if !found {
+				return false, s
+			}
+			if e.FileID == "" {
+				e.FileID = out.FileID
+				return true, s.with(in.Name, e)
+			}
+			return e.FileID == out.FileID, s
+		case out.NotFound:
+			return !found, s
+		default: // ambiguous or failed: no information
+			return true, s
+		}
+
+	case OpDelete:
+		if !out.OK && !out.Ambiguous {
+			return true, s
+		}
+		next := maps.Clone(s)
+		maps.DeleteFunc(next, func(_ string, e entry) bool {
+			return e.FileID != "" && e.FileID == in.FileID
+		})
+		return true, next
+
+	case OpList:
+		if !out.OK {
+			return true, s
+		}
+		var want []string
+		for name := range s {
+			if strings.HasPrefix(name, in.Prefix) {
+				want = append(want, name)
+			}
+		}
+		slices.Sort(want)
+		got := slices.Sorted(slices.Values(out.Names))
+		return slices.Equal(want, got), s
+	}
+	return false, s
+}
+
+func hashState(state any) uint64 {
+	s := state.(modelState)
+	h := fnv.New64a()
+	for _, name := range slices.Sorted(maps.Keys(s)) {
+		_, _ = h.Write([]byte(name))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(s[name].FileID))
+		_, _ = h.Write([]byte{0})
+	}
+	return h.Sum64()
+}
+
+func describeOperation(input, output any) string {
+	in, out := input.(Input), output.(Output)
+	var call string
+	switch in.Kind {
+	case OpDelete:
+		call = fmt.Sprintf("delete(%s, %s)", in.Name, in.FileID)
+	case OpList:
+		call = fmt.Sprintf("list(%s)", in.Prefix)
+	default:
+		call = fmt.Sprintf("%s(%s)", in.Kind, in.Name)
+	}
+
+	var res string
+	switch {
+	case out.Ambiguous:
+		res = "ambiguous"
+	case out.NameTaken:
+		res = "name taken"
+	case out.NotFound:
+		res = "not found"
+	case !out.OK:
+		res = "failed"
+	case in.Kind == OpList:
+		res = fmt.Sprint(slices.Sorted(slices.Values(out.Names)))
+	case out.FileID != "":
+		res = "ok " + out.FileID
+	default:
+		res = "ok"
+	}
+	return call + " -> " + res
+}
+
+func describeState(state any) string {
+	s := state.(modelState)
+	parts := make([]string, 0, len(s))
+	for _, name := range slices.Sorted(maps.Keys(s)) {
+		id := s[name].FileID
+		if id == "" {
+			id = "?"
+		}
+		parts = append(parts, name+"="+id)
+	}
+	return "{" + strings.Join(parts, ", ") + "}"
+}
+
+// History is a concurrent record of workload operations.
+type History struct {
+	mu  sync.Mutex
+	ops []record
+}
+
+type record struct {
+	client    int
+	in        Input
+	call, ret time.Time
+	out       Output
+}
+
+// Record adds an operation by clientID that was called at call and
+// returned at ret.
+func (h *History) Record(clientID int, in Input, call, ret time.Time, out Output) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.ops = append(h.ops, record{client: clientID, in: in, call: call, ret: ret, out: out})
+}
+
+// ambiguousGrace is how long after the history's end an ambiguous op is
+// taken to return: it may have taken effect at any time after its call.
+const ambiguousGrace = time.Hour
+
+// Operations returns the history for Porcupine, timestamps in nanoseconds
+// since the first call. An ambiguous op returns ambiguousGrace after the
+// last return of any op, so it is concurrent with everything after its
+// call.
+func (h *History) Operations() []porcupine.Operation {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.ops) == 0 {
+		return nil
+	}
+	start, end := h.ops[0].call, h.ops[0].ret
+	for _, r := range h.ops {
+		if r.call.Before(start) {
+			start = r.call
+		}
+		if r.ret.After(end) {
+			end = r.ret
+		}
+	}
+	ops := make([]porcupine.Operation, 0, len(h.ops))
+	for _, r := range h.ops {
+		ret := r.ret
+		if r.out.Ambiguous {
+			ret = end.Add(ambiguousGrace)
+		}
+		ops = append(ops, porcupine.Operation{
+			ClientId: r.client,
+			Input:    r.in,
+			Call:     int64(r.call.Sub(start)),
+			Output:   r.out,
+			Return:   int64(ret.Sub(start)),
+		})
+	}
+	return ops
+}
+
+// visualizeTimeout bounds the linearizability check Save runs to draw the
+// visualization; a check that times out still draws what it found.
+const visualizeTimeout = time.Minute
+
+// savedOp is an operation as Save writes it.
+type savedOp struct {
+	ClientID int    `json:"client_id"`
+	Call     int64  `json:"call_ns"`
+	Return   int64  `json:"return_ns"`
+	Input    Input  `json:"input"`
+	Output   Output `json:"output"`
+	Describe string `json:"describe"`
+}
+
+// Save writes the history as JSON to path and Porcupine's visualization
+// of it next to it, at path with its extension replaced by .html.
+func (h *History) Save(path string) error {
+	ops := h.Operations()
+	saved := make([]savedOp, 0, len(ops))
+	for _, op := range ops {
+		saved = append(saved, savedOp{
+			ClientID: op.ClientId,
+			Call:     op.Call,
+			Return:   op.Return,
+			Input:    op.Input.(Input),
+			Output:   op.Output.(Output),
+			Describe: describeOperation(op.Input, op.Output),
+		})
+	}
+	raw, err := json.MarshalIndent(saved, "", "  ")
+	if err != nil {
+		return fmt.Errorf("chaos: encode history: %w", err)
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		return fmt.Errorf("chaos: save history: %w", err)
+	}
+
+	model := Model()
+	_, info := porcupine.CheckOperationsVerbose(model, ops, visualizeTimeout)
+	htmlPath := strings.TrimSuffix(path, filepath.Ext(path)) + ".html"
+	if err := porcupine.VisualizePath(model, info, htmlPath); err != nil {
+		return fmt.Errorf("chaos: visualize history: %w", err)
+	}
+	return nil
+}
