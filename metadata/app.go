@@ -47,6 +47,9 @@ type MetadataApp struct {
 	// leadershipDone then reports finished.
 	stopLeadership context.CancelFunc
 	leadershipDone chan struct{}
+	// registerDone reports the follower registration loop (see
+	// registerWithLeaders), also ended by stopLeadership, finished.
+	registerDone chan struct{}
 
 	watcher   *watcher.NodeWatcher
 	Scheduler *scheduler.RepairScheduler
@@ -248,6 +251,11 @@ func (a *MetadataApp) Run(ctx context.Context) error {
 		a.onLeadershipGained(leaderCtx)
 	}
 	go a.watchLeadership(leaderCtx)
+	a.registerDone = make(chan struct{})
+	go func() {
+		defer close(a.registerDone)
+		a.registerWithLeaders(leaderCtx)
+	}()
 
 	a.logger.Info("metadata app started", "grpcAddr", a.BoundGRPCAddr())
 	return nil
@@ -332,8 +340,9 @@ func (a *MetadataApp) LeaderRaftAddr() string {
 }
 
 // registerInFSM proposes a RegisterMetadataNode command to persist this
-// node's raft→gRPC address mapping in the replicated FSM. Only the leader
-// should call this; followers silently ignore the proposal.
+// node's raft→gRPC address mapping and location in the replicated FSM.
+// Only the leader calls this; followers register through the leader (see
+// registerWithLeaders).
 func (a *MetadataApp) registerInFSM() {
 	if !raftutil.IsLeader(a.raft) {
 		return
@@ -403,6 +412,9 @@ func (a *MetadataApp) Shutdown(ctx context.Context) error {
 	}
 	if a.leadershipDone != nil {
 		<-a.leadershipDone
+	}
+	if a.registerDone != nil {
+		<-a.registerDone
 	}
 
 	if a.store != nil {

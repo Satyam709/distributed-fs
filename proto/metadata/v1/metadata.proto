@@ -34,6 +34,13 @@ service MetadataService {
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
 
   rpc ReportRepairResult(ReportRepairResultRequest) returns (ReportRepairResultResponse);
+
+  // RegisterMetadataNode records a metadata node's raft and gRPC addresses
+  // and its location. A follower calls it on the leader for itself, at
+  // startup and after each leader change; the leader registers itself
+  // directly. Only members of the raft configuration may register. It is
+  // idempotent.
+  rpc RegisterMetadataNode(RegisterMetadataNodeRequest) returns (RegisterMetadataNodeResponse);
 }
 
 message CreateFileRequest {
@@ -165,6 +172,16 @@ message RegisterNodeRequest {
 message RegisterNodeResponse {
   string node_id = 1; // assigned node ID (could be same as request or generated)
 }
+
+message RegisterMetadataNodeRequest {
+  string node_id = 1; // the node's raft server ID
+  string raft_addr = 2; // its advertised raft address
+  string grpc_addr = 3; // its advertised gRPC address
+  // Where the node runs. Every field is optional.
+  Location location = 4;
+}
+
+message RegisterMetadataNodeResponse {}
 
 message DeregisterNodeRequest {
   string node_id = 1;

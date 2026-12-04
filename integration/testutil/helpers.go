@@ -183,6 +183,29 @@ const (
 // MetaOption adjusts a metadata node's config before the node is built.
 type MetaOption func(*metadata.NodeConfig)
 
+// ForMetaNode applies opts to metadata node i of a StartMultiMetadataCluster
+// (node ID meta-test-<i+1>) only.
+func ForMetaNode(i int, opts ...MetaOption) MetaOption {
+	id := fmt.Sprintf("meta-test-%d", i+1)
+	return func(c *metadata.NodeConfig) {
+		if c.NodeID != id {
+			return
+		}
+		for _, opt := range opts {
+			opt(c)
+		}
+	}
+}
+
+// WithMetaLocation sets the metadata node's location, as DFS_ZONE,
+// DFS_REGION and DFS_GEO would. Combine with ForMetaNode to place one node
+// only.
+func WithMetaLocation(loc topology.Location) MetaOption {
+	return func(c *metadata.NodeConfig) {
+		c.Location = loc
+	}
+}
+
 // StorageSetup is how one storage node of a test cluster is built.
 type StorageSetup struct {
 	// Index is the node's position in the cluster (storage-<Index>).

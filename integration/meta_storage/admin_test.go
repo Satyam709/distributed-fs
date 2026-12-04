@@ -143,6 +143,61 @@ func TestClusterStatus_FollowerRedirects(t *testing.T) {
 	assert.Equal(t, 1, leaders)
 }
 
+// TestClusterStatus_EveryMetadataNodeLocated gives each of three metadata
+// nodes its own location: every peer, followers included, must report it.
+func TestClusterStatus_EveryMetadataNodeLocated(t *testing.T) {
+	locs := make(map[string]topology.Location, 3)
+	var opts []testutil.MetaOption
+	for i := range 3 {
+		loc := topology.Location{
+			Zone:   fmt.Sprintf("meta-zone-%d", i),
+			Region: fmt.Sprintf("meta-region-%d", i),
+			Geo:    &topology.Geo{Lat: float64(-20 + i), Lon: float64(100 + i)},
+		}
+		locs[fmt.Sprintf("meta-test-%d", i+1)] = loc
+		opts = append(opts, testutil.ForMetaNode(i, testutil.WithMetaLocation(loc)))
+	}
+	mc := testutil.StartMultiMetadataCluster(t, 3, opts...)
+	t.Cleanup(mc.Shutdown)
+	require.GreaterOrEqual(t, mc.LeaderIndex(), 0, "cluster must have a leader")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	rp := retry.Policy{MaxAttempts: 5, Base: 100 * time.Millisecond, Max: time.Second, Multiplier: 2}
+	lc, err := leaderclient.New(ctx, mc.Addrs, rp)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lc.Close() })
+	admin := pb_meta.NewAdminServiceClient(lc)
+
+	grpcAddrs := make(map[string]string, 3)
+	for i, app := range mc.Apps {
+		grpcAddrs[app.Config.NodeID] = mc.Addrs[i]
+	}
+	var resp *pb_meta.ClusterStatusResponse
+	located := assert.Eventually(t, func() bool {
+		resp, err = admin.ClusterStatus(ctx, &pb_meta.ClusterStatusRequest{})
+		if err != nil || len(resp.GetMetadataNodes()) != 3 {
+			return false
+		}
+		for _, p := range resp.GetMetadataNodes() {
+			if p.GetLocation().GetZone() == "" || p.GetGrpcAddr() == "" {
+				return false
+			}
+		}
+		return true
+	}, 20*time.Second, 200*time.Millisecond, "every metadata node registers its location")
+	require.True(t, located, "last ClusterStatus: %v (err %v)", resp, err)
+
+	for _, p := range resp.GetMetadataNodes() {
+		want := locs[p.GetNodeId()]
+		assert.Equal(t, want.Zone, p.GetLocation().GetZone(), p.GetNodeId())
+		assert.Equal(t, want.Region, p.GetLocation().GetRegion(), p.GetNodeId())
+		assert.InDelta(t, want.Geo.Lat, p.GetLocation().GetGeo().GetLat(), 0, p.GetNodeId())
+		assert.InDelta(t, want.Geo.Lon, p.GetLocation().GetGeo().GetLon(), 0, p.GetNodeId())
+		assert.Equal(t, grpcAddrs[p.GetNodeId()], p.GetGrpcAddr(), p.GetNodeId())
+	}
+}
+
 func TestFileLayout_ByNameAndID(t *testing.T) {
 	c, admin := startAdminCluster(t, 3, 3)
 	const name = "admin/layout.bin"

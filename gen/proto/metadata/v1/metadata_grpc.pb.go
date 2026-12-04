@@ -19,20 +19,21 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	MetadataService_CreateFile_FullMethodName          = "/proto.metadata.v1.MetadataService/CreateFile"
-	MetadataService_GetFile_FullMethodName             = "/proto.metadata.v1.MetadataService/GetFile"
-	MetadataService_StatFile_FullMethodName            = "/proto.metadata.v1.MetadataService/StatFile"
-	MetadataService_DeleteFile_FullMethodName          = "/proto.metadata.v1.MetadataService/DeleteFile"
-	MetadataService_ListFiles_FullMethodName           = "/proto.metadata.v1.MetadataService/ListFiles"
-	MetadataService_CommitFile_FullMethodName          = "/proto.metadata.v1.MetadataService/CommitFile"
-	MetadataService_CommitChunk_FullMethodName         = "/proto.metadata.v1.MetadataService/CommitChunk"
-	MetadataService_GetChunkLocations_FullMethodName   = "/proto.metadata.v1.MetadataService/GetChunkLocations"
-	MetadataService_ReportCorruption_FullMethodName    = "/proto.metadata.v1.MetadataService/ReportCorruption"
-	MetadataService_ReplacePipelineNode_FullMethodName = "/proto.metadata.v1.MetadataService/ReplacePipelineNode"
-	MetadataService_RegisterNode_FullMethodName        = "/proto.metadata.v1.MetadataService/RegisterNode"
-	MetadataService_DeregisterNode_FullMethodName      = "/proto.metadata.v1.MetadataService/DeregisterNode"
-	MetadataService_Heartbeat_FullMethodName           = "/proto.metadata.v1.MetadataService/Heartbeat"
-	MetadataService_ReportRepairResult_FullMethodName  = "/proto.metadata.v1.MetadataService/ReportRepairResult"
+	MetadataService_CreateFile_FullMethodName           = "/proto.metadata.v1.MetadataService/CreateFile"
+	MetadataService_GetFile_FullMethodName              = "/proto.metadata.v1.MetadataService/GetFile"
+	MetadataService_StatFile_FullMethodName             = "/proto.metadata.v1.MetadataService/StatFile"
+	MetadataService_DeleteFile_FullMethodName           = "/proto.metadata.v1.MetadataService/DeleteFile"
+	MetadataService_ListFiles_FullMethodName            = "/proto.metadata.v1.MetadataService/ListFiles"
+	MetadataService_CommitFile_FullMethodName           = "/proto.metadata.v1.MetadataService/CommitFile"
+	MetadataService_CommitChunk_FullMethodName          = "/proto.metadata.v1.MetadataService/CommitChunk"
+	MetadataService_GetChunkLocations_FullMethodName    = "/proto.metadata.v1.MetadataService/GetChunkLocations"
+	MetadataService_ReportCorruption_FullMethodName     = "/proto.metadata.v1.MetadataService/ReportCorruption"
+	MetadataService_ReplacePipelineNode_FullMethodName  = "/proto.metadata.v1.MetadataService/ReplacePipelineNode"
+	MetadataService_RegisterNode_FullMethodName         = "/proto.metadata.v1.MetadataService/RegisterNode"
+	MetadataService_DeregisterNode_FullMethodName       = "/proto.metadata.v1.MetadataService/DeregisterNode"
+	MetadataService_Heartbeat_FullMethodName            = "/proto.metadata.v1.MetadataService/Heartbeat"
+	MetadataService_ReportRepairResult_FullMethodName   = "/proto.metadata.v1.MetadataService/ReportRepairResult"
+	MetadataService_RegisterMetadataNode_FullMethodName = "/proto.metadata.v1.MetadataService/RegisterMetadataNode"
 )
 
 // MetadataServiceClient is the client API for MetadataService service.
@@ -65,6 +66,12 @@ type MetadataServiceClient interface {
 	DeregisterNode(ctx context.Context, in *DeregisterNodeRequest, opts ...grpc.CallOption) (*DeregisterNodeResponse, error)
 	Heartbeat(ctx context.Context, in *HeartbeatRequest, opts ...grpc.CallOption) (*HeartbeatResponse, error)
 	ReportRepairResult(ctx context.Context, in *ReportRepairResultRequest, opts ...grpc.CallOption) (*ReportRepairResultResponse, error)
+	// RegisterMetadataNode records a metadata node's raft and gRPC addresses
+	// and its location. A follower calls it on the leader for itself, at
+	// startup and after each leader change; the leader registers itself
+	// directly. Only members of the raft configuration may register. It is
+	// idempotent.
+	RegisterMetadataNode(ctx context.Context, in *RegisterMetadataNodeRequest, opts ...grpc.CallOption) (*RegisterMetadataNodeResponse, error)
 }
 
 type metadataServiceClient struct {
@@ -215,6 +222,16 @@ func (c *metadataServiceClient) ReportRepairResult(ctx context.Context, in *Repo
 	return out, nil
 }
 
+func (c *metadataServiceClient) RegisterMetadataNode(ctx context.Context, in *RegisterMetadataNodeRequest, opts ...grpc.CallOption) (*RegisterMetadataNodeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RegisterMetadataNodeResponse)
+	err := c.cc.Invoke(ctx, MetadataService_RegisterMetadataNode_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // MetadataServiceServer is the server API for MetadataService service.
 // All implementations must embed UnimplementedMetadataServiceServer
 // for forward compatibility.
@@ -245,6 +262,12 @@ type MetadataServiceServer interface {
 	DeregisterNode(context.Context, *DeregisterNodeRequest) (*DeregisterNodeResponse, error)
 	Heartbeat(context.Context, *HeartbeatRequest) (*HeartbeatResponse, error)
 	ReportRepairResult(context.Context, *ReportRepairResultRequest) (*ReportRepairResultResponse, error)
+	// RegisterMetadataNode records a metadata node's raft and gRPC addresses
+	// and its location. A follower calls it on the leader for itself, at
+	// startup and after each leader change; the leader registers itself
+	// directly. Only members of the raft configuration may register. It is
+	// idempotent.
+	RegisterMetadataNode(context.Context, *RegisterMetadataNodeRequest) (*RegisterMetadataNodeResponse, error)
 	mustEmbedUnimplementedMetadataServiceServer()
 }
 
@@ -296,6 +319,9 @@ func (UnimplementedMetadataServiceServer) Heartbeat(context.Context, *HeartbeatR
 }
 func (UnimplementedMetadataServiceServer) ReportRepairResult(context.Context, *ReportRepairResultRequest) (*ReportRepairResultResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReportRepairResult not implemented")
+}
+func (UnimplementedMetadataServiceServer) RegisterMetadataNode(context.Context, *RegisterMetadataNodeRequest) (*RegisterMetadataNodeResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RegisterMetadataNode not implemented")
 }
 func (UnimplementedMetadataServiceServer) mustEmbedUnimplementedMetadataServiceServer() {}
 func (UnimplementedMetadataServiceServer) testEmbeddedByValue()                         {}
@@ -570,6 +596,24 @@ func _MetadataService_ReportRepairResult_Handler(srv interface{}, ctx context.Co
 	return interceptor(ctx, in, info, handler)
 }
 
+func _MetadataService_RegisterMetadataNode_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RegisterMetadataNodeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MetadataServiceServer).RegisterMetadataNode(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MetadataService_RegisterMetadataNode_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MetadataServiceServer).RegisterMetadataNode(ctx, req.(*RegisterMetadataNodeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // MetadataService_ServiceDesc is the grpc.ServiceDesc for MetadataService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -632,6 +676,10 @@ var MetadataService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ReportRepairResult",
 			Handler:    _MetadataService_ReportRepairResult_Handler,
+		},
+		{
+			MethodName: "RegisterMetadataNode",
+			Handler:    _MetadataService_RegisterMetadataNode_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
