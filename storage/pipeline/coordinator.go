@@ -7,6 +7,7 @@ import (
 	"time"
 
 	pb "github.com/satyam709/distributed-fs/gen/proto/storage/v1"
+	wire "github.com/satyam709/distributed-fs/internal/pipeline"
 	"google.golang.org/grpc/status"
 )
 
@@ -39,13 +40,19 @@ func (r *run) coordinate() (*pb.WriteAck, error) {
 	)
 	timeout := r.st.cfg.AckTimeout
 	hasDS := len(r.hdr.GetDownstream()) > 0
+	// dsTimeout scales with the downstream length so that the deepest
+	// waiter of the chain times out first (see wire.ChainAckTimeout).
+	dsTimeout := wire.ChainAckTimeout(timeout, len(r.hdr.GetDownstream()))
 
 	// dsTimer runs while a forwarded packet awaits its downstream ack.
-	dsTimer := time.NewTimer(timeout)
+	dsTimer := time.NewTimer(dsTimeout)
 	dsTimer.Stop()
 	defer dsTimer.Stop()
 	// idle runs mid-chunk while nothing is owed upstream: the upstream
-	// should be sending.
+	// should be sending. It never runs while a packet is unacked upstream,
+	// which covers every packet still awaiting a downstream ack, so a
+	// stalled downstream is left to dsTimer and a healthy upstream that
+	// stopped at a full window is never blamed for its silence.
 	idle := time.NewTimer(timeout)
 	idleArmed := true
 	defer idle.Stop()
@@ -98,7 +105,7 @@ func (r *run) coordinate() (*pb.WriteAck, error) {
 				r.toForward <- ev.pkt
 				dsWait = append(dsWait, p)
 				if len(dsWait) == 1 {
-					dsTimer.Reset(timeout)
+					dsTimer.Reset(dsTimeout)
 				}
 			}
 
@@ -131,13 +138,13 @@ func (r *run) coordinate() (*pb.WriteAck, error) {
 			p.ds = ev.ack.GetStatuses()
 			dsDone = p.last
 			if len(dsWait) > 0 {
-				dsTimer.Reset(timeout)
+				dsTimer.Reset(dsTimeout)
 			} else {
 				dsTimer.Stop()
 			}
 
 		case <-dsTimer.C:
-			fail := r.unreachable(fmt.Sprintf("no ack for packet %d within %s", dsWait[0].seqno, timeout))
+			fail := r.unreachable(fmt.Sprintf("no ack for packet %d within %s", dsWait[0].seqno, dsTimeout))
 			if ack := downstreamFailed(fail); ack != nil {
 				return ack, nil
 			}

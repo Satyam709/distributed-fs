@@ -27,7 +27,7 @@ Configuration is loaded at startup from environment variables. There is no confi
 | `RETRY_MAX_BACKOFF` | duration | `5s` | Maximum backoff between a chunk's attempts |
 | `RPC_TIMEOUT` | duration | `10s` | Per-RPC call timeout |
 | `PIPELINE_WINDOW` | int | `16` | Most `WriteChunk` packets (64 KiB each) in flight per chunk upload; must be > 0 |
-| `PIPELINE_ACK_TIMEOUT` | duration | `30s` | How long the oldest unacked `WriteChunk` packet may wait for its ack before the chain's first node is reported unreachable; must be > 0 |
+| `PIPELINE_ACK_TIMEOUT` | duration | `30s` | Base ack timeout: the oldest unacked `WriteChunk` packet may wait `base + (n-1)*base/2` for its ack on a chain of `n` nodes before the chain's first node is reported unreachable; must be > 0 |
 
 `OUTPUT_DIR` and `MANIFEST_DIR` are the SDK's `WithOutputDir` and
 `WithManifestDir`; `PIPELINE_WINDOW` is `WithPipelineWindow`. Unparseable

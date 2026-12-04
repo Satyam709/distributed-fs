@@ -35,7 +35,7 @@ The Storage Node is the data plane component of the distributed file system. It 
 | `STORAGE_RETRY_BASE_BACKOFF` | duration | `100ms` | Initial retry backoff |
 | `STORAGE_RETRY_MAX_BACKOFF` | duration | `5s` | Maximum retry backoff |
 | `STORAGE_PIPELINE_WINDOW` | int | `16` | Most WriteChunk packets a pipeline stage holds received but not yet acked upstream |
-| `STORAGE_PIPELINE_ACK_TIMEOUT` | duration | `30s` | How long a pipeline stage waits for a downstream ack, or mid-chunk for the next upstream packet |
+| `STORAGE_PIPELINE_ACK_TIMEOUT` | duration | `30s` | Base ack timeout of a pipeline stage: it waits `base + (d-1)*base/2` for a downstream ack (`d` downstream nodes), or `base` mid-chunk for the next upstream packet |
 | `STORAGE_CONFIG` | string | — | Path to JSON config file |
 
 ### JSON Config Example
@@ -257,11 +257,26 @@ The authoritative protocol rules are the comments in
   client starts at generation 1 and increments it on every retry of a
   chunk; repair copies use a clock-based generation. A committed chunk is
   protected by the store's idempotent commit, not by the generation.
-- **Ack timeout** (`STORAGE_PIPELINE_ACK_TIMEOUT`, default 30s): how long a
-  stage waits for each downstream ack before reporting the next node
-  `UNREACHABLE`, and, mid-chunk, how long it waits for the next packet from
-  upstream before aborting. The writer applies its own ack timeout (client
-  `PIPELINE_ACK_TIMEOUT`, default 30s) to the oldest unacked packet.
+- **Ack timeout** (`STORAGE_PIPELINE_ACK_TIMEOUT`, default 30s): the base
+  of every ack wait. A stage waits for each downstream ack before reporting
+  the next node `UNREACHABLE`, and, mid-chunk while it owes upstream no ack,
+  waits base for the next packet from upstream before aborting. The writer
+  applies its own base (client `PIPELINE_ACK_TIMEOUT`, default 30s) to the
+  oldest unacked packet.
+- **Effective timeouts grow up the chain.** A waiter on a sub-chain of `n`
+  nodes waits `base + (n-1)*base/2` (`pipeline.ChainAckTimeout`): the
+  writer waits on the whole chain (`n` = chain length), a stage on its
+  downstream nodes (`n` = downstream length), and the tail waits on no one.
+  For a 3-node chain with base 30s the writer waits 60s, the head 45s and
+  the middle node 30s. So the deepest waiter, the one next to a hung node,
+  always fires first, with a margin of base/2 per hop, and the hung node is
+  the one blamed rather than a healthy node above it. This holds when the
+  client and storage bases are equal (the defaults) or the client's is
+  larger.
+- A stage's upstream-silence timer only runs while no packet is unacked
+  upstream. A healthy upstream node that stopped sending because its window
+  is full of packets awaiting downstream acks is therefore never timed out;
+  the stalled downstream is left to the downstream timer.
 - Whatever the outcome, a stage aborts its partial write unless the chunk
   was committed, closes its downstream stream and releases its generation
   claim before sending its last ack.

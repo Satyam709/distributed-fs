@@ -514,6 +514,59 @@ func TestStage_WindowBoundsAndAckTimeout(t *testing.T) {
 	requireCleanedUp(t, 2*time.Second, n1)
 }
 
+// TestStage_HungTailBlamedWithEqualTimeouts gives the sender and every stage
+// the same base ack timeout. The waits grow up the chain (ChainAckTimeout),
+// so the deepest waiter, n2, fires first and blames the hung tail; the
+// healthy nodes above it report ABORTED and are not blamed.
+func TestStage_HungTailBlamedWithEqualTimeouts(t *testing.T) {
+	const base = 400 * time.Millisecond
+	nodes := startChain(t, 2, withWindow(4), withAckTimeout(base))
+	fake := &silentServer{}
+	lis := listen(t)
+	srv := grpc.NewServer()
+	pb.RegisterStorageServiceServer(srv, fake)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	chain := append(chainOf(nodes), wire.Node{ID: "n3", Addr: lis.Addr().String()})
+	data := payload(40 * wire.PacketSize)
+	res, err := wire.Send(context.Background(), dial(t, nodes[0].addr), chain, header("chunk-hung-tail", 1, data),
+		wire.BytesSource(data), wire.Options{Window: 4, AckTimeout: base})
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"n1=ABORTED", "n2=ABORTED", "n3=UNREACHABLE"}, codesOf(res))
+	require.Len(t, res.Blamed(), 1)
+	assert.Equal(t, "n3", res.Blamed()[0].ID)
+	assert.False(t, res.Final)
+	requireCleanedUp(t, 2*time.Second, nodes...)
+}
+
+// TestStage_HungMiddleBlamedWithEqualTimeouts: with equal base timeouts and
+// a hung middle node, the head (waiting on two nodes) fires before the
+// sender (waiting on three) and blames the middle node, not itself.
+func TestStage_HungMiddleBlamedWithEqualTimeouts(t *testing.T) {
+	const base = 400 * time.Millisecond
+	n1 := startNode(t, "n1", withWindow(4), withAckTimeout(base))
+	n3 := startNode(t, "n3", withWindow(4), withAckTimeout(base))
+	fake := &silentServer{}
+	lis := listen(t)
+	srv := grpc.NewServer()
+	pb.RegisterStorageServiceServer(srv, fake)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	chain := []wire.Node{{ID: "n1", Addr: n1.addr}, {ID: "n2", Addr: lis.Addr().String()}, {ID: "n3", Addr: n3.addr}}
+	data := payload(40 * wire.PacketSize)
+	res, err := wire.Send(context.Background(), dial(t, n1.addr), chain, header("chunk-hung-middle", 1, data),
+		wire.BytesSource(data), wire.Options{Window: 4, AckTimeout: base})
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"n1=ABORTED", "n2=UNREACHABLE"}, codesOf(res))
+	require.Len(t, res.Blamed(), 1)
+	assert.Equal(t, "n2", res.Blamed()[0].ID)
+	requireCleanedUp(t, 2*time.Second, n1, n3)
+}
+
 func TestStage_UpstreamCancelCleansUp(t *testing.T) {
 	nodes := startChain(t, 3)
 	rec := newAckRecorder()

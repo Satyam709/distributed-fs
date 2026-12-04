@@ -24,7 +24,10 @@ type Header struct {
 type Options struct {
 	// Window is the most packets sent but not yet acked.
 	Window int
-	// AckTimeout is how long the oldest unacked packet may wait for its ack.
+	// AckTimeout is the base ack timeout. Send waits
+	// ChainAckTimeout(AckTimeout, len(chain)) for the ack of the oldest
+	// unacked packet, so that a stage further down the chain times out
+	// first and blames the node that is actually silent.
 	AckTimeout time.Duration
 }
 
@@ -67,7 +70,7 @@ func Send(ctx context.Context, c pb.StorageServiceClient, chain []Node, h Header
 		srcErr:  make(chan error, 1),
 		sendErr: make(chan error, 1),
 		acks:    make(chan recvResult),
-		timeout: o.AckTimeout,
+		timeout: ChainAckTimeout(o.AckTimeout, len(chain)),
 	}
 	var wg sync.WaitGroup
 	wg.Go(func() { s.sendLoop(h, src) })
@@ -108,7 +111,7 @@ type sender struct {
 	srcErr  chan error
 	sendErr chan error // a non-EOF stream Send error
 	acks    chan recvResult
-	timeout time.Duration
+	timeout time.Duration // the ack wait: ChainAckTimeout of the base
 }
 
 type sentPacket struct {
@@ -122,7 +125,7 @@ type recvResult struct {
 }
 
 // sendLoop sends the header, then the packets of src while fewer than
-// Window are unacked. A failed stream Send is left for recvLoop to report.
+// Window are unacked. A failed stream Send goes to sendFailed.
 func (s *sender) sendLoop(h Header, src Source) {
 	downstream := make([]*pb.NodeInfo, 0, len(s.chain)-1)
 	for _, n := range s.chain[1:] {
@@ -232,12 +235,10 @@ func (s *sender) coordinate(ctx context.Context) (Result, error) {
 			return unreachable(s.chain, "send: "+err.Error()), nil
 
 		case <-s.ctx.Done():
-			// Only the caller's ctx cancels the stream while coordinate runs;
-			// the fallback keeps coordinate from ever outliving the stream.
-			if ctx.Err() != nil {
-				return res, ctx.Err()
-			}
-			return unreachable(s.chain, "stream cancelled"), nil
+			// Only the caller's ctx cancels the stream while coordinate
+			// runs, so this is ctx's cancellation seen first through the
+			// stream context; it keeps coordinate from outliving the stream.
+			return res, ctx.Err()
 
 		case p := <-s.sent:
 			unacked = append(unacked, p)

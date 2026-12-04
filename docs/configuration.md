@@ -130,7 +130,9 @@ The JSON keys are `capacity_bytes`, `heartbeat_interval`, `full_block_report_int
 | Setting | Default | Purpose |
 |---|---|---|
 | `STORAGE_PIPELINE_WINDOW` | `16` | Most `WriteChunk` packets (64 KiB each) a pipeline stage holds received but not yet acked upstream |
-| `STORAGE_PIPELINE_ACK_TIMEOUT` | `30s` | How long a stage waits for each downstream ack before reporting the next node unreachable, and, mid-chunk, for the next packet from upstream before aborting |
+| `STORAGE_PIPELINE_ACK_TIMEOUT` | `30s` | Base ack timeout: a stage waits `base + (d-1)*base/2` for each downstream ack, `d` being its number of downstream nodes, before reporting the next node unreachable, and, mid-chunk while it owes upstream no ack, `base` for the next packet from upstream before aborting |
+
+Effective ack timeouts grow up the chain: a waiter on a sub-chain of `n` nodes waits `base + (n-1)*base/2`. The deepest waiter, next to a hung node, therefore fires first (with a margin of base/2 per hop) and blames that node rather than a healthy one above it. Keep the client's `PIPELINE_ACK_TIMEOUT` equal to or larger than `STORAGE_PIPELINE_ACK_TIMEOUT` (both default to 30s).
 
 The JSON keys are `pipeline_window` and `pipeline_ack_timeout`; both must be positive. See [storage.md](storage.md#write-path-the-writechunk-pipeline) for the protocol.
 
@@ -167,7 +169,7 @@ Full config reference: [docs/storage.md](storage.md)
 | Setting | Default | Purpose |
 |---|---|---|
 | `PIPELINE_WINDOW` | `16` | Most `WriteChunk` packets in flight per chunk upload (> 0) |
-| `PIPELINE_ACK_TIMEOUT` | `30s` | How long the oldest unacked packet may wait for its ack (> 0) |
+| `PIPELINE_ACK_TIMEOUT` | `30s` | Base ack timeout (> 0): the oldest unacked packet may wait `base + (n-1)*base/2` for its ack on a chain of `n` nodes |
 | `RETRY_ATTEMPTS` | `5` | Write attempts per chunk; failed nodes are replaced between attempts |
 | `MANIFEST_DIR` | `<UserCacheDir>/dfs/manifests` (else `.dfs/manifests`) | Resumable-upload manifests (`dfs-cli upload --resume`) |
 | `OUTPUT_DIR` | `.` | Default download directory; must exist |

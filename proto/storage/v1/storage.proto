@@ -100,7 +100,10 @@ message NodeInfo {
    - An error ack carries the failing node's own status: ERROR,
      CHECKSUM_MISMATCH, NO_SPACE, CONFLICT or STALE_GENERATION.
    - A stage reports UNREACHABLE for its first downstream node when that
-     stream broke or did not ack within AckTimeout.
+     stream broke or did not ack within its ack timeout.
+   - Ack timeouts grow up the chain: a waiter on a sub-chain of n nodes
+     waits base + (n-1)*base/2, so the deepest waiter, next to a silent
+     node, fires first and blames that node rather than a healthy one.
    - Before the final packet, nodes upstream of the failure report ABORTED
      for themselves: they abandon the write because something downstream
      failed. Nodes downstream of the failure are omitted.

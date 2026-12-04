@@ -30,8 +30,9 @@ type Config struct {
 	RPCTimeout           time.Duration
 	// PipelineWindow is the most WriteChunk packets in flight per chunk.
 	PipelineWindow int
-	// PipelineAckTimeout is how long the oldest unacked WriteChunk packet
-	// may wait for its ack before the write is given up.
+	// PipelineAckTimeout is the base ack timeout: the oldest unacked
+	// WriteChunk packet may wait pipeline.ChainAckTimeout(base, len(chain))
+	// for its ack before the write is given up.
 	PipelineAckTimeout time.Duration
 }
 

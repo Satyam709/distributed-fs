@@ -90,8 +90,9 @@ type StorageNodeConfig struct {
 	// PipelineWindow is the most WriteChunk packets a pipeline stage holds
 	// received but not yet acked upstream.
 	PipelineWindow int `json:"pipeline_window"`
-	// PipelineAckTimeout is how long a pipeline stage waits for a
-	// downstream ack, and for the next packet from upstream mid-chunk.
+	// PipelineAckTimeout is the base ack timeout of a pipeline stage: it
+	// waits pipeline.ChainAckTimeout(base, len(downstream)) for a downstream
+	// ack, and base for the next packet from upstream mid-chunk.
 	PipelineAckTimeout time.Duration `json:"pipeline_ack_timeout"`
 }
 

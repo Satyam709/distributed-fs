@@ -27,8 +27,10 @@ type StageConfig struct {
 	NodeID string
 	// Window is the most packets received but not yet acked upstream.
 	Window int
-	// AckTimeout bounds the wait for each downstream ack and, mid-chunk,
-	// for the next packet from upstream.
+	// AckTimeout is the base ack timeout. The wait for each downstream ack
+	// is wire.ChainAckTimeout(AckTimeout, len(downstream)); mid-chunk, the
+	// wait for the next packet from upstream while nothing is owed upstream
+	// is AckTimeout.
 	AckTimeout time.Duration
 }
 

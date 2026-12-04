@@ -3,6 +3,7 @@ package pipeline
 import (
 	"bytes"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -50,4 +51,13 @@ func TestBytesSource_Boundaries(t *testing.T) {
 func TestCRC_Castagnoli(t *testing.T) {
 	// The standard CRC-32C check value.
 	assert.Equal(t, uint32(0xE3069283), CRC([]byte("123456789")))
+}
+
+func TestChainAckTimeout(t *testing.T) {
+	const base = 400 * time.Millisecond
+	assert.Equal(t, base, ChainAckTimeout(base, 0))
+	assert.Equal(t, base, ChainAckTimeout(base, 1))
+	assert.Equal(t, 600*time.Millisecond, ChainAckTimeout(base, 2))
+	assert.Equal(t, 800*time.Millisecond, ChainAckTimeout(base, 3))
+	assert.Equal(t, 1800*time.Millisecond, ChainAckTimeout(base, MaxChainLength))
 }
