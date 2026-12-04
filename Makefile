@@ -28,15 +28,27 @@ test-all:        # all tests (unit + component, excludes integration)
 
 integration-test: # run integration tests (metadata + storage cluster)
 	go test -tags integration -race -count=1 -timeout 600s -v ./integration/...
-# chaos: seeded in-process chaos runs (integration/chaos). SEEDS is N, A-B
-# or a comma list; SEED=<n> SCENARIO=<name> reproduces one run.
+# chaos: seeded in-process chaos runs (integration/chaos), one go test per
+# scenario (each with its own -timeout 3600s). SEEDS is N, A-B or a comma
+# list; SEED=<n> SCENARIO=<name> reproduces one run. Each run's result is
+# appended to $(CHAOS_SUMMARY) as soon as it finishes, so a timed-out
+# scenario keeps the results before it; the last line totals every run.
 SEEDS ?= 1-20
 SCENARIO ?=
+CHAOS_SCENARIOS := kill-storage isolate-storage isolate-leader kill-meta slow-link flip-byte mixed
+CHAOS_SUMMARY := integration/chaos/out/summary.txt
 chaos:           # run the chaos scenarios: make chaos [SEEDS=1-20] [SEED=n] [SCENARIO=name]
-	@mkdir -p integration/chaos/out; rm -f integration/chaos/out/summary.txt; \
-	go test -tags chaos -race -count=1 -timeout 3600s ./integration/chaos -run TestChaos \
-		-chaos.seeds=$(if $(SEED),$(SEED),$(SEEDS)) $(if $(SCENARIO),-chaos.scenario=$(SCENARIO)); \
-	status=$$?; cat integration/chaos/out/summary.txt 2>/dev/null; exit $$status
+	@mkdir -p $(dir $(CHAOS_SUMMARY)); rm -f $(CHAOS_SUMMARY); failed=; \
+	for s in $(if $(SCENARIO),$(SCENARIO),$(CHAOS_SCENARIOS)); do \
+		go test -tags chaos -race -count=1 -timeout 3600s ./integration/chaos -run TestChaos \
+			-chaos.seeds=$(if $(SEED),$(SEED),$(SEEDS)) -chaos.scenario=$$s || failed="$$failed $$s"; \
+	done; \
+	touch $(CHAOS_SUMMARY); \
+	total=$$(grep -cE '^[a-z-]+ +seed=' $(CHAOS_SUMMARY)); \
+	passed=$$(grep -cE '^[a-z-]+ +seed=[0-9]+ +PASS ' $(CHAOS_SUMMARY)); \
+	echo "chaos: $$passed/$$total runs passed" >> $(CHAOS_SUMMARY); \
+	if [ -n "$$failed" ]; then echo "chaos: failed scenarios:$$failed" >> $(CHAOS_SUMMARY); fi; \
+	cat $(CHAOS_SUMMARY); [ -z "$$failed" ]
 run-cluster:     # start cluster via docker compose
 	./scripts/run-cluster.sh -m 1 -s 3 up -d --build
 demo:            # build + run cluster + show logs

@@ -159,17 +159,39 @@ func (r Result) Line() string {
 		r.Downloads.Required, r.Downloads.Optional, r.FlipsLive, r.Flips, r.Duration.Seconds())
 }
 
-// Summary collects the results of several runs.
+// Summary collects the results of several runs. With a path, each result
+// is also appended to that file as soon as it is added, so the results of
+// finished runs survive a test binary that times out (see make chaos).
 type Summary struct {
+	path string // file results are appended to; "" for none
+
 	mu      sync.Mutex
 	results []Result
+	err     error // the first failed append
 }
 
-// Add records a result.
+// NewSummary returns a summary that appends each result to path, creating
+// its directory if need be.
+func NewSummary(path string) *Summary { return &Summary{path: path} }
+
+// Add records a result, appending it to the summary file if there is one.
 func (s *Summary) Add(r Result) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.results = append(s.results, r)
+	if s.path == "" {
+		return
+	}
+	if err := appendFile(s.path, resultText(r)); err != nil && s.err == nil {
+		s.err = err
+	}
+}
+
+// Err returns the first error appending to the summary file, if any.
+func (s *Summary) Err() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
 }
 
 // Len returns the number of results.
@@ -187,28 +209,43 @@ func (s *Summary) String() string {
 	var b strings.Builder
 	passed := 0
 	for _, r := range s.results {
-		fmt.Fprintln(&b, r.Line())
+		b.WriteString(resultText(r))
 		if r.Passed() {
 			passed++
-			continue
-		}
-		for _, f := range r.Failures {
-			fmt.Fprintf(&b, "    %s\n", f)
-		}
-		if r.OutDir != "" {
-			fmt.Fprintf(&b, "    saved: %s\n", r.OutDir)
 		}
 	}
 	fmt.Fprintf(&b, "chaos: %d/%d runs passed\n", passed, len(s.results))
 	return b.String()
 }
 
-// Write writes the summary to root/summary.txt.
-func (s *Summary) Write(root string) error {
-	if err := os.MkdirAll(root, 0o755); err != nil {
+// resultText renders r's line and, if it failed, its failures and saved
+// directory, indented.
+func resultText(r Result) string {
+	var b strings.Builder
+	fmt.Fprintln(&b, r.Line())
+	if r.Passed() {
+		return b.String()
+	}
+	for _, f := range r.Failures {
+		fmt.Fprintf(&b, "    %s\n", f)
+	}
+	if r.OutDir != "" {
+		fmt.Fprintf(&b, "    saved: %s\n", r.OutDir)
+	}
+	return b.String()
+}
+
+// appendFile appends text to path, creating it and its directory.
+func appendFile(path, text string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(root, "summary.txt"), []byte(s.String()), 0o644)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	_, werr := f.WriteString(text)
+	return errors.Join(werr, f.Close())
 }
 
 // Run runs scenario with seed against a fresh cluster and fails the test

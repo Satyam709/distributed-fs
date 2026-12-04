@@ -5,6 +5,7 @@ package chaos
 import (
 	"flag"
 	"fmt"
+	"path/filepath"
 	"testing"
 )
 
@@ -14,7 +15,8 @@ var (
 )
 
 // TestChaos runs every selected scenario with every selected seed, one
-// run at a time, and writes a summary to out/summary.txt.
+// run at a time, appending each run's result to out/summary.txt as soon as
+// it is done (make chaos totals the file).
 func TestChaos(t *testing.T) {
 	seeds, err := ParseSeeds(*seedsFlag)
 	if err != nil {
@@ -25,10 +27,10 @@ func TestChaos(t *testing.T) {
 		t.Fatalf("-chaos.scenario: %v", err)
 	}
 
-	var summary Summary
+	summary := NewSummary(filepath.Join(OutRoot, "summary.txt"))
 	defer func() {
-		if err := summary.Write(OutRoot); err != nil {
-			t.Errorf("write summary: %v", err)
+		if err := summary.Err(); err != nil {
+			t.Errorf("append to the summary: %v", err)
 		}
 		t.Logf("\n%s", summary.String())
 	}()
@@ -43,7 +45,7 @@ func TestChaos(t *testing.T) {
 							summary.Add(Result{Scenario: scenario, Seed: seed, Failures: []string{"run aborted before its checks (see the test log)"}})
 						}
 					}()
-					RunInto(t, scenario, seed, &summary)
+					RunInto(t, scenario, seed, summary)
 				})
 			}
 		})

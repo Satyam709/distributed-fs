@@ -57,6 +57,37 @@ func TestScenarios(t *testing.T) {
 	assert.Equal(t, []string{"isolate-leader"}, got)
 	_, err = SelectScenarios("nope")
 	assert.Error(t, err)
+
+	// make chaos loops over its own copy of the list.
+	mk, err := os.ReadFile("../../Makefile")
+	require.NoError(t, err)
+	var listed []string
+	for _, line := range strings.Split(string(mk), "\n") {
+		if rest, ok := strings.CutPrefix(line, "CHAOS_SCENARIOS :="); ok {
+			listed = strings.Fields(rest)
+		}
+	}
+	assert.Equal(t, ScenarioNames, listed, "the Makefile's CHAOS_SCENARIOS")
+}
+
+func TestSummary_AppendsEachResult(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "out", "summary.txt")
+	s := NewSummary(path)
+	s.Add(Result{Scenario: "kill-meta", Seed: 1})
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Regexp(t, `^kill-meta +seed=1 +PASS `, string(raw), "appended as soon as it is added")
+
+	s.Add(Result{Scenario: "mixed", Seed: 2, Failures: []string{"stub: broke"}, OutDir: "/x"})
+	raw, err = os.ReadFile(path)
+	require.NoError(t, err)
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	require.Len(t, lines, 4)
+	assert.Regexp(t, `^mixed +seed=2 +FAIL `, lines[1])
+	assert.Equal(t, "    stub: broke", lines[2])
+	assert.Equal(t, "    saved: /x", lines[3])
+	require.NoError(t, s.Err())
+	assert.Contains(t, s.String(), "chaos: 1/2 runs passed")
 }
 
 // recordingTB records a Fatalf instead of failing the test.
