@@ -35,7 +35,8 @@ const (
 	// faults cut short are collected soon: their chunks stop being
 	// allocated well within the convergence deadline, and their names
 	// can be Put again during the run (see NameReuseDelay). The default,
-	// an hour, would do neither.
+	// an hour, would do neither. (Ruling R17: 11 s; the reuse delay is
+	// derived from the running nodes' config, not from this constant.)
 	UploadLeaseTTL = OpTimeout + time.Second
 	// GCInterval is how often the leader collects expired uploads.
 	GCInterval = time.Second
