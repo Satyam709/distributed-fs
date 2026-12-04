@@ -86,15 +86,54 @@ location_env() {
     echo "DFS_ZONE=$zone" "DFS_REGION=$region" "DFS_GEO=$geo"
 }
 
-# wait_port HOST:PORT NAME waits up to 30s for a TCP listener.
+# port_open HOST:PORT succeeds when something accepts TCP connections there.
+port_open() {
+    (exec 3<> "/dev/tcp/${1%:*}/${1##*:}") 2> /dev/null
+}
+
+# pid_of NAME prints the PID the pid file records for NAME.
+pid_of() {
+    awk -v n="$1" '$1 == n { print $2 }' "$PID_FILE"
+}
+
+# wait_port HOST:PORT NAME waits up to 30s for NAME to listen on HOST:PORT.
+# It fails as soon as NAME's process is gone, and also when the port opens
+# but the process is not alive and ours a second later: an open port alone
+# may belong to someone else (check_ports_free catches that before startup).
 wait_port() {
-    local host="${1%:*}" port="${1##*:}" name="$2"
+    local addr="$1" name="$2" pid
+    pid="$(pid_of "$name")"
     for _ in $(seq 1 60); do
-        if (exec 3<> "/dev/tcp/$host/$port") 2> /dev/null; then return 0; fi
+        if ! ours "$name" "$pid"; then
+            echo "Error: $name (pid $pid) exited during startup; see $LOG_DIR/$name.log" >&2
+            return 1
+        fi
+        if port_open "$addr"; then
+            # A process that lost the port to someone else exits on its
+            # failed bind; give it a moment to do so before trusting it.
+            sleep 1
+            if ours "$name" "$pid"; then return 0; fi
+            echo "Error: $addr is open but $name (pid $pid) is not running; see $LOG_DIR/$name.log" >&2
+            return 1
+        fi
         sleep 0.5
     done
-    echo "Error: $name did not start listening on $1; see $LOG_DIR/$name.log" >&2
+    echo "Error: $name did not start listening on $addr; see $LOG_DIR/$name.log" >&2
     return 1
+}
+
+# check_ports_free fails, naming them, if any address 'up' would listen on
+# is already taken by another process.
+check_ports_free() {
+    local addr busy=()
+    for addr in "$METADATA_GRPC_ADDR" "$METADATA_RAFT_ADDR" "$CONSOLE_ADDR" \
+        $(for i in $(seq 1 "$STORAGE_NODE_COUNT"); do echo "127.0.0.1:$((STORAGE_BASE_PORT + i))"; done); do
+        if port_open "$addr"; then busy+=("$addr"); fi
+    done
+    if [[ ${#busy[@]} -gt 0 ]]; then
+        echo "Error: already in use by another process: ${busy[*]}" >&2
+        return 1
+    fi
 }
 
 # start NAME BINARY ENV... launches BINARY detached, logging to LOG_DIR.
@@ -121,6 +160,7 @@ cmd_up() {
         echo "Error: the local cluster is already running; run '$0 down' first." >&2
         exit 1
     fi
+    check_ports_free || exit 1
     build
 
     mkdir -p "$LOG_DIR"
