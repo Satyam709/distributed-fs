@@ -19,11 +19,6 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// FileOps is the browser file-transfer API (upload, download, delete). It is
-// filled in by the file operations task; until then NewServer is given nil
-// and registers no file routes.
-type FileOps interface{}
-
 const (
 	csrfHeader = "X-DFS-Console"
 
@@ -85,6 +80,11 @@ func NewServer(cfg Config, b Backend, files FileOps, static fs.FS, opts ...Optio
 	api.HandleFunc("GET /api/files", s.handleListFiles)
 	api.HandleFunc("GET /api/files/{id}/layout", s.handleFileLayout)
 	api.HandleFunc("POST /api/nodes/{id}/drain", s.handleDrain)
+	if s.files != nil {
+		api.HandleFunc("POST /api/files", s.handleUpload)
+		api.HandleFunc("GET /api/files/{id}/download", s.handleDownload)
+		api.HandleFunc("DELETE /api/files/{id}", s.handleDelete)
+	}
 	if s.hub != nil {
 		api.HandleFunc("GET /api/events", s.hub.handleEvents)
 	}
@@ -279,7 +279,11 @@ func httpStatus(c codes.Code) int {
 }
 
 func writeError(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+	_ = json.NewEncoder(w).Encode(v)
 }

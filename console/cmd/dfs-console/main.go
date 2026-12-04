@@ -16,6 +16,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/satyam709/distributed-fs/client/dfsclient"
 	"github.com/satyam709/distributed-fs/console"
 	"github.com/satyam709/distributed-fs/internal/logging"
 )
@@ -76,6 +77,13 @@ func runServe(_ *cobra.Command, _ []string) error {
 	}
 	defer func() { _ = backend.Close() }()
 
+	client, err := dfsclient.New(dfsclient.WithMetadataAddrs(cfg.MetadataAddrs...))
+	if err != nil {
+		return fmt.Errorf("create dfs client: %w", err)
+	}
+	defer func() { _ = client.Close() }()
+	files := console.NewSDKFileOps(client, os.TempDir())
+
 	hubCtx, stopHub := context.WithCancel(context.Background())
 	defer stopHub()
 	hub := console.NewHub(backend, cfg.PollInterval, logger)
@@ -83,7 +91,7 @@ func runServe(_ *cobra.Command, _ []string) error {
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
-		Handler:           console.NewServer(cfg, backend, nil, nil, console.WithHub(hub)),
+		Handler:           console.NewServer(cfg, backend, files, nil, console.WithHub(hub)),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

@@ -4,10 +4,15 @@ package console
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/satyam709/distributed-fs/client/dfsclient"
 	"github.com/satyam709/distributed-fs/console"
 	"github.com/satyam709/distributed-fs/integration/testutil"
 	"github.com/satyam709/distributed-fs/internal/logging"
@@ -31,16 +37,49 @@ type sseFrame struct {
 	data  string
 }
 
-// startConsole runs a hub and the console HTTP server in-process against
-// metaAddrs, logs in, and returns the stream of /api/events frames.
-func startConsole(t *testing.T, metaAddrs []string) <-chan sseFrame {
+// consoleServer is an in-process console with a logged-in session.
+type consoleServer struct {
+	url     string
+	cookies []*http.Cookie
+}
+
+// do sends a request with the session cookies and the CSRF header.
+func (c *consoleServer) do(t *testing.T, ctx context.Context, method, path string, body io.Reader, contentType string) *http.Response {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
+	req, err := http.NewRequestWithContext(ctx, method, c.url+path, body)
+	require.NoError(t, err)
+	for _, ck := range c.cookies {
+		req.AddCookie(ck)
+	}
+	req.Header.Set("X-DFS-Console", "1")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	return resp
+}
+
+// startConsoleServer runs a hub and the console HTTP server, with file
+// operations over the client SDK, in-process against metaAddrs, and logs
+// in. The server stops when ctx is cancelled and the test ends.
+func startConsoleServer(t *testing.T, ctx context.Context, cancel context.CancelFunc, metaAddrs []string) *consoleServer {
+	t.Helper()
 
 	backend, err := console.NewGRPCBackend(ctx, metaAddrs)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = backend.Close() })
+
+	dir := t.TempDir()
+	client, err := dfsclient.New(
+		dfsclient.WithMetadataAddrs(metaAddrs...),
+		dfsclient.WithChunkSize(1<<20),
+		dfsclient.WithManifestDir(filepath.Join(dir, "manifests")),
+		dfsclient.WithRetryAttempts(3),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	files := console.NewSDKFileOps(client, dir)
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(testPassword), bcrypt.MinCost)
 	require.NoError(t, err)
@@ -50,7 +89,7 @@ func startConsole(t *testing.T, metaAddrs []string) <-chan sseFrame {
 		AdminPasswordHash: hash,
 		SessionTTL:        time.Hour,
 		PollInterval:      pollInterval,
-		MaxUploadBytes:    1 << 20,
+		MaxUploadBytes:    8 << 20,
 	}
 
 	hub := console.NewHub(backend, cfg.PollInterval, logging.NewCLogger())
@@ -59,7 +98,7 @@ func startConsole(t *testing.T, metaAddrs []string) <-chan sseFrame {
 		hub.Run(ctx)
 		close(hubDone)
 	}()
-	srv := httptest.NewServer(console.NewServer(cfg, backend, nil, nil, console.WithHub(hub)))
+	srv := httptest.NewServer(console.NewServer(cfg, backend, files, nil, console.WithHub(hub)))
 	// Cleanups run last-in first-out: stop the hub (ending the stream)
 	// before closing the server.
 	t.Cleanup(srv.Close)
@@ -78,13 +117,23 @@ func startConsole(t *testing.T, metaAddrs []string) <-chan sseFrame {
 	require.Equal(t, http.StatusNoContent, resp.StatusCode)
 	cookies := resp.Cookies()
 	require.NotEmpty(t, cookies)
+	return &consoleServer{url: srv.URL, cookies: cookies}
+}
 
-	req, err = http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/events", nil)
+// startConsole starts a console against metaAddrs and returns the stream
+// of /api/events frames.
+func startConsole(t *testing.T, metaAddrs []string) <-chan sseFrame {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	cs := startConsoleServer(t, ctx, cancel, metaAddrs)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cs.url+"/api/events", nil)
 	require.NoError(t, err)
-	for _, c := range cookies {
+	for _, c := range cs.cookies {
 		req.AddCookie(c)
 	}
-	resp, err = http.DefaultClient.Do(req)
+	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	require.Equal(t, "text/event-stream", resp.Header.Get("Content-Type"))
@@ -262,4 +311,76 @@ func TestPoller_NodeDeathEvent(t *testing.T) {
 		require.Equal(t, "alive", ev.Data["from"])
 		return
 	}
+}
+
+// TestConsole_UploadDownloadDeleteRoundTrip sends a 3 MiB random file
+// through the HTTP API, downloads it byte-identical, then deletes it and
+// waits for its layout to go 404.
+func TestConsole_UploadDownloadDeleteRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	fc := testutil.StartFullClusterWith(t, 3, 3, testutil.FullClusterOptions{
+		Storage: []testutil.StorageOption{testutil.FastStorage},
+	})
+	defer fc.Shutdown()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	t.Cleanup(cancel)
+	cs := startConsoleServer(t, ctx, cancel, fc.MetaAddrs())
+
+	data := make([]byte, 3<<20)
+	_, err := rand.Read(data)
+	require.NoError(t, err)
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	fw, err := mw.CreateFormFile("file", "console/roundtrip.bin")
+	require.NoError(t, err)
+	_, err = fw.Write(data)
+	require.NoError(t, err)
+	require.NoError(t, mw.Close())
+
+	resp := cs.do(t, ctx, http.MethodPost, "/api/files", &body, mw.FormDataContentType())
+	raw, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusCreated, resp.StatusCode, string(raw))
+	var up struct {
+		FileID    string `json:"file_id"`
+		FileName  string `json:"file_name"`
+		TotalSize int64  `json:"total_size"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &up), string(raw))
+	require.NotEmpty(t, up.FileID)
+	require.Equal(t, "roundtrip.bin", up.FileName)
+	require.Equal(t, int64(len(data)), up.TotalSize)
+
+	resp = cs.do(t, ctx, http.MethodGet, "/api/files/"+up.FileID+"/download", nil, "")
+	got, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(got))
+	require.Equal(t, `attachment; filename="roundtrip.bin"`, resp.Header.Get("Content-Disposition"))
+	require.True(t, bytes.Equal(data, got), "downloaded bytes differ from the upload")
+
+	resp = cs.do(t, ctx, http.MethodDelete, "/api/files/"+up.FileID, nil, "")
+	_ = resp.Body.Close()
+	require.Equal(t, http.StatusNoContent, resp.StatusCode)
+
+	// A deleted file is tombstoned until the storage nodes drop its
+	// replicas on their next heartbeats; then its record is purged.
+	// The condition runs off the test goroutine, so it must not use require.
+	layoutReq, err := http.NewRequestWithContext(ctx, http.MethodGet, cs.url+"/api/files/"+up.FileID+"/layout", nil)
+	require.NoError(t, err)
+	for _, ck := range cs.cookies {
+		layoutReq.AddCookie(ck)
+	}
+	require.Eventually(t, func() bool {
+		resp, err := http.DefaultClient.Do(layoutReq)
+		if err != nil {
+			return false
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode == http.StatusNotFound
+	}, 30*time.Second, 200*time.Millisecond, "layout of the deleted file never became 404")
 }
