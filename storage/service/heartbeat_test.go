@@ -116,12 +116,16 @@ type mockNodeRegisterer struct {
 	mu            sync.Mutex
 	registerCalls int
 	registerErr   error
+	onRegister    func() // if set, called on each registration
 }
 
 func (m *mockNodeRegisterer) RegisterWithMetadata(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.registerCalls++
+	if m.onRegister != nil {
+		m.onRegister()
+	}
 	return m.registerErr
 }
 
@@ -588,12 +592,15 @@ func TestHeartbeatRPCTimeout(t *testing.T) {
 func TestHeartbeatSender_RetriesFailedStartupRegistration(t *testing.T) {
 	h := newHarness()
 	h.reg.registerErr = errors.New("leader unreachable")
+	var sentBefore []int // heartbeats sent when each registration ran
+	h.reg.onRegister = func() { sentBefore = append(sentBefore, len(h.client.sent())) }
 	hs := h.sender()
 	hs.RegisterPending()
 
 	beats(hs, 2)
 	assert.Equal(t, 2, h.reg.calls(), "each beat retries the registration")
 	assert.Len(t, h.client.sent(), 2, "heartbeats still go out meanwhile")
+	assert.Equal(t, []int{1, 2}, sentBefore, "each registration runs after its beat's heartbeat")
 
 	h.reg.mu.Lock()
 	h.reg.registerErr = nil

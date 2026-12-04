@@ -149,20 +149,11 @@ func (hs *HeartbeatSender) run(ctx context.Context) {
 	}
 }
 
-// beat sends one heartbeat and acts on its response, registering first
-// while a registration is pending. The heartbeat goes out either way: the
-// node is alive.
+// beat sends one heartbeat and acts on its response, then retries a
+// pending registration: after, so the registration never delays the
+// heartbeat that keeps the node alive.
 func (hs *HeartbeatSender) beat(ctx context.Context) {
-	if hs.registerPending {
-		regCtx, cancel := context.WithTimeout(ctx, heartbeatRPCTimeout(hs.cfg.Interval))
-		err := hs.registerer.RegisterWithMetadata(regCtx)
-		cancel()
-		if err != nil {
-			hs.logger.Warn("heartbeat: registration still pending", slog.String("err", err.Error()))
-		} else {
-			hs.registerPending = false
-		}
-	}
+	defer hs.registerIfPending(ctx)
 	req := hs.buildRequest(time.Now())
 	reqCtx, cancel := context.WithTimeout(ctx, heartbeatRPCTimeout(hs.cfg.Interval))
 	res, err := hs.client.Heartbeat(reqCtx, req)
@@ -239,6 +230,21 @@ func (hs *HeartbeatSender) buildRequest(now time.Time) *pb_meta.HeartbeatRequest
 	return req
 }
 
+// registerIfPending retries a pending registration (see RegisterPending),
+// bounded by the heartbeat RPC timeout.
+func (hs *HeartbeatSender) registerIfPending(ctx context.Context) {
+	if !hs.registerPending {
+		return
+	}
+	regCtx, cancel := context.WithTimeout(ctx, heartbeatRPCTimeout(hs.cfg.Interval))
+	defer cancel()
+	if err := hs.registerer.RegisterWithMetadata(regCtx); err != nil {
+		hs.logger.Warn("heartbeat: registration still pending", slog.String("err", err.Error()))
+		return
+	}
+	hs.registerPending = false
+}
+
 // handleSendError re-registers the node if metadata does not know it.
 func (hs *HeartbeatSender) handleSendError(ctx context.Context, err error) {
 	if status.Code(err) != codes.NotFound {
@@ -255,6 +261,7 @@ func (hs *HeartbeatSender) handleSendError(ctx context.Context, err error) {
 		return
 	}
 	hs.fullDue = true
+	hs.registerPending = false
 }
 
 // executeDeletes deletes the chunks metadata asked to remove until ctx ends.
