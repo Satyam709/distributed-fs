@@ -203,6 +203,24 @@ Full config reference: [docs/client.md](client.md)
 
 ---
 
+## Web Console Configuration
+
+The console (`dfs-console`) links to the cluster through the metadata nodes only; it finds the leader itself.
+
+| Env var | Default | Purpose |
+|---|---|---|
+| `CONSOLE_HTTP_ADDR` | `:8080` | HTTP listen address |
+| `CONSOLE_METADATA_ADDRS` | required | Comma-separated metadata gRPC addresses |
+| `CONSOLE_ADMIN_PASSWORD_HASH` | required | bcrypt hash of the admin password, from `dfs-console hash-password` |
+| `CONSOLE_SESSION_TTL` | `12h` | Session lifetime |
+| `CONSOLE_POLL_INTERVAL` | `2s` | Cluster status poll interval for live events |
+| `CONSOLE_MAX_UPLOAD_BYTES` | `1073741824` (1 GiB) | Largest browser upload |
+| `CONSOLE_COOKIE_SECURE` | `false` | Set `true` behind TLS |
+
+Full reference: [docs/console.md](console.md)
+
+---
+
 ## Port Reference
 
 | Component | Port | Protocol | Description |
@@ -210,6 +228,7 @@ Full config reference: [docs/client.md](client.md)
 | Metadata | 4001 (default) | gRPC | Client and storage node API |
 | Metadata | 5001 (default) | TCP | Raft internal communication |
 | Storage | 4000 (default) | gRPC | Client chunk reads/writes, `WriteChunk` forwarding between storage nodes, repair copies |
+| Console | 8080 (default) | HTTP | Web console UI and JSON API |
 
 In multi-node Docker deployments, the `run-cluster.sh` script auto-assigns ports:
 
@@ -235,6 +254,13 @@ The `scripts/run-cluster.sh` script dynamically generates a `docker-compose.yml`
 
 # 3 metadata + 5 storage + client container
 ./scripts/run-cluster.sh -m 3 -s 5 -c up -d --build
+
+# Add the web console on port 8080 (password: $CONSOLE_PASSWORD, default admin)
+./scripts/run-cluster.sh -C up -d --build
+
+# Native cluster without Docker (1 metadata + 3 storage + console)
+./scripts/local-cluster.sh up
+./scripts/local-cluster.sh down --wipe
 
 # View generated compose file
 cat scripts/docker-compose.yml

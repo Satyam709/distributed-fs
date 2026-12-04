@@ -79,6 +79,21 @@ docker compose -f scripts/docker-compose.yml logs -f
 docker compose -f scripts/docker-compose.yml down
 ```
 
+### Web console
+
+`dfs-console` is a web management console: a live overview, a world map of the nodes with each chunk's replica chain, file upload, download and delete, node drain and repair jobs.
+
+```bash
+# Native, no Docker: 1 metadata + 3 storage + console on http://127.0.0.1:8080
+scripts/local-cluster.sh up
+scripts/local-cluster.sh down --wipe
+
+# Docker Compose: add the console service on port 8080
+./scripts/run-cluster.sh -C up -d --build
+```
+
+Sign in with the password from `CONSOLE_PASSWORD` (default `admin`). See [docs/console.md](docs/console.md) for configuration, a page tour and the auth model's limits.
+
 ### CLI usage
 
 ```bash
@@ -150,6 +165,7 @@ Each component is configured via environment variables. See dedicated docs:
 | Storage node | [docs/storage.md](docs/storage.md) |
 | Metadata node | [docs/metadata.md](docs/metadata.md) |
 | Client | [docs/client.md](docs/client.md) |
+| Web console | [docs/console.md](docs/console.md) |
 | Full reference | [docs/configuration.md](docs/configuration.md) |
 
 ---
@@ -170,7 +186,8 @@ internal/                     - shared packages
 storage/                      - storage node (chunk store, replication, heartbeat, gRPC server)
 metadata/                     - metadata node (Raft FSM, BoltDB store, node watcher, repair scheduler, reconciliation)
 client/                       - CLI client (chunker, manifest, uploader, downloader)
-scripts/                      - run-cluster.sh
+console/                      - web console server (dfs-console) and its React UI (console/web/)
+scripts/                      - run-cluster.sh (Docker Compose), local-cluster.sh (native)
 integration/                  - integration tests (e2e, failover, meta_storage)
 ```
 

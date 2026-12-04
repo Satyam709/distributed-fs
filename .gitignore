@@ -31,3 +31,6 @@ report/*.lof
 report/*.lot
 console/web/node_modules/
 console/web/dist/
+
+# native local cluster state (scripts/local-cluster.sh)
+.local-cluster/

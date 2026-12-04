@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -77,7 +78,12 @@ func runServe(_ *cobra.Command, _ []string) error {
 	}
 	defer func() { _ = backend.Close() }()
 
-	client, err := dfsclient.New(dfsclient.WithMetadataAddrs(cfg.MetadataAddrs...))
+	// Stage upload manifests under the temp dir: the container runs as a
+	// nonroot user with no writable $HOME, so the default cache dir fails.
+	client, err := dfsclient.New(
+		dfsclient.WithMetadataAddrs(cfg.MetadataAddrs...),
+		dfsclient.WithManifestDir(filepath.Join(os.TempDir(), "dfs-console")),
+	)
 	if err != nil {
 		return fmt.Errorf("create dfs client: %w", err)
 	}
