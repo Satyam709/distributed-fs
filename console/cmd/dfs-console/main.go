@@ -91,7 +91,7 @@ func runServe(_ *cobra.Command, _ []string) error {
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
-		Handler:           console.NewServer(cfg, backend, files, nil, console.WithHub(hub)),
+		Handler:           console.NewServer(cfg, backend, files, console.StaticFS(), console.WithHub(hub)),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

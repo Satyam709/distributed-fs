@@ -1,4 +1,5 @@
 .PHONY: proto-gen build-storage build-metadata build-client build-console build-all
+.PHONY: console-web console-web-check
 .PHONY: test-storage test-all integration-test
 .PHONY: fmt go-fmt pb-fmt
 .PHONY: fmt-check go-fmt-check pb-fmt-check
@@ -13,8 +14,12 @@ build-metadata:  # build metadata node binary
 build-client: build-dfs-cli
 build-dfs-cli:    # build client binary
 	go build -o bin/client/dfs-cli ./client/cmd/dfs-cli
-build-console:   # build web console binary
-	go build -o bin/dfs-console ./console/cmd/dfs-console
+build-console: console-web   # build web console binary with the embedded UI
+	go build -tags consoleweb -o bin/dfs-console ./console/cmd/dfs-console
+console-web:     # build the web UI into console/web/dist
+	cd console/web && npm ci && npm run build
+console-web-check: # web UI gate: install, lint, typecheck, test, build
+	cd console/web && npm ci && npm run lint && npm run typecheck && npm test -- --run && npm run build
 build-all: 	build-storage build-client build-metadata build-console
 test-storage:    # run storage package tests
 
