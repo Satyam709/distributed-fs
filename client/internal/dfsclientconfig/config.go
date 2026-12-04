@@ -3,6 +3,7 @@ package dfsclientconfig
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -40,8 +41,8 @@ func DefaultConfig() *Config {
 		ChunkSize:            4 * 1024 * 1024,
 		MaxParallelUploads:   4,
 		MaxParallelDownloads: 4,
-		ManifestDir:          "./manifests_logs",
-		OutputDir:            "./downloads_logs",
+		ManifestDir:          defaultManifestDir(),
+		OutputDir:            ".",
 		RetryAttempts:        5,
 		RetryBaseBackoff:     100 * time.Millisecond,
 		RetryMaxBackoff:      5 * time.Second,
@@ -49,6 +50,16 @@ func DefaultConfig() *Config {
 		PipelineWindow:       pipeline.DefaultWindow,
 		PipelineAckTimeout:   pipeline.DefaultAckTimeout,
 	}
+}
+
+// defaultManifestDir is dfs/manifests under the user's cache dir, or
+// .dfs/manifests when there is no cache dir.
+func defaultManifestDir() string {
+	cacheDir, err := os.UserCacheDir()
+	if err != nil {
+		return filepath.Join(".dfs", "manifests")
+	}
+	return filepath.Join(cacheDir, "dfs", "manifests")
 }
 
 func (c *Config) RetryPolicy() retry.Policy {

@@ -468,9 +468,9 @@ func setupMockFileForDownload(
 	fileID := "dl-file-001"
 	totalSize := int64(len(data))
 
-	// Compute chunk count
+	// Compute chunk count. An empty file is one empty chunk, as uploaded.
 	numChunks := int(totalSize / chunkSize)
-	if totalSize%chunkSize != 0 {
+	if totalSize%chunkSize != 0 || totalSize == 0 {
 		numChunks++
 	}
 
@@ -557,6 +557,13 @@ func TestDownload_HappyPath(t *testing.T) {
 	}
 	if !bytes.Equal(downloadedData, originalData) {
 		t.Error("downloaded data does not match original")
+	}
+	info, err := os.Stat(outputPath)
+	if err != nil {
+		t.Fatalf("failed to stat downloaded file: %v", err)
+	}
+	if got := info.Mode().Perm(); got != downloadFileMode {
+		t.Errorf("downloaded file mode: got %v, want %v", got, os.FileMode(downloadFileMode))
 	}
 
 	// Verify progress callbacks
@@ -710,6 +717,109 @@ func TestDownload_LargerFile_MultipleChunks(t *testing.T) {
 	}
 	if !bytes.Equal(downloadedData, originalData) {
 		t.Error("downloaded data does not match original for larger file")
+	}
+}
+
+func TestDownload_FailureKeepsExistingFile(t *testing.T) {
+	cfg := testConfig(t)
+	mockMeta := metadataclient.NewMockClient()
+	mockStorage := storageclient.NewMockClient()
+
+	svc := NewDownloadService(cfg, mockMeta, mockStorage)
+
+	setupMockFileForDownload(t, mockMeta, mockStorage, "keep.bin", make([]byte, 3*1024), 1024)
+	mockStorage.FailAddrs["node-a:4000"] = true
+	mockStorage.FailAddrs["node-b:4000"] = true
+
+	dir := t.TempDir()
+	outputPath := filepath.Join(dir, "keep.bin")
+	if err := os.WriteFile(outputPath, []byte("old"), 0644); err != nil {
+		t.Fatalf("failed to write existing file: %v", err)
+	}
+
+	if _, err := svc.Download(context.Background(), "keep.bin", outputPath, nil); err == nil {
+		t.Fatal("expected error when all replicas fail, got nil")
+	}
+
+	got, err := os.ReadFile(outputPath)
+	if err != nil {
+		t.Fatalf("existing file gone after failed download: %v", err)
+	}
+	if string(got) != "old" {
+		t.Errorf("existing file: got %q, want %q", got, "old")
+	}
+	temps, err := filepath.Glob(filepath.Join(dir, ".*.dfs-*"))
+	if err != nil {
+		t.Fatalf("glob: %v", err)
+	}
+	if len(temps) != 0 {
+		t.Errorf("temp files left behind: %v", temps)
+	}
+}
+
+func TestDownload_EmptyFile(t *testing.T) {
+	cfg := testConfig(t)
+	mockMeta := metadataclient.NewMockClient()
+	mockStorage := storageclient.NewMockClient()
+
+	svc := NewDownloadService(cfg, mockMeta, mockStorage)
+
+	setupMockFileForDownload(t, mockMeta, mockStorage, "empty.bin", nil, 1024)
+
+	outputPath := filepath.Join(t.TempDir(), "empty.bin")
+	result, err := svc.Download(context.Background(), "empty.bin", outputPath, nil)
+	if err != nil {
+		t.Fatalf("Download failed: %v", err)
+	}
+	if result.TotalSize != 0 {
+		t.Errorf("TotalSize: got %d, want 0", result.TotalSize)
+	}
+
+	info, err := os.Stat(outputPath)
+	if err != nil {
+		t.Fatalf("output file missing: %v", err)
+	}
+	if info.Size() != 0 {
+		t.Errorf("output size: got %d, want 0", info.Size())
+	}
+}
+
+func TestResolveOutputPath(t *testing.T) {
+	existingDir := t.TempDir()
+
+	tests := []struct {
+		name      string
+		outputDir string
+		out       string
+		want      string
+	}{
+		{
+			name:      "empty out joins output dir and base name",
+			outputDir: "downloads",
+			out:       "",
+			want:      filepath.Join("downloads", "c.txt"),
+		},
+		{
+			name:      "existing directory gets base name",
+			outputDir: "downloads",
+			out:       existingDir,
+			want:      filepath.Join(existingDir, "c.txt"),
+		},
+		{
+			name:      "file path is used as is",
+			outputDir: "downloads",
+			out:       filepath.Join(existingDir, "renamed.txt"),
+			want:      filepath.Join(existingDir, "renamed.txt"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ResolveOutputPath(tt.outputDir, "a/b/c.txt", tt.out); got != tt.want {
+				t.Errorf("ResolveOutputPath(%q, %q, %q): got %q, want %q",
+					tt.outputDir, "a/b/c.txt", tt.out, got, tt.want)
+			}
+		})
 	}
 }
 

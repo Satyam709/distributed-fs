@@ -182,11 +182,17 @@ func (c *Client) UploadReader(ctx context.Context, r io.Reader, size int64, remo
 }
 
 // Download downloads a file from the distributed FS to the local outputPath.
-// If progress is non-nil, it is called after each chunk completes or fails.
+// An empty outputPath means the configured output dir, and an outputPath
+// that is an existing directory means that directory; either way the file
+// takes the base name of remoteName. The file appears at outputPath only
+// once it is complete, and a failed download leaves any file already there
+// untouched. If progress is non-nil, it is called after each chunk
+// completes or fails.
 //
 //	result, err := c.Download(ctx, "data.bin", "./downloads/data.bin", nil)
 func (c *Client) Download(ctx context.Context, remoteName, outputPath string, progress ProgressFunc) (*DownloadResult, error) {
 	svc := service.NewDownloadService(c.cfg, c.metadata, c.storage)
+	outputPath = service.ResolveOutputPath(c.cfg.OutputDir, remoteName, outputPath)
 
 	// The total is unknown until metadata returns it.
 	internalProgress := adaptProgress(progress, 0)
