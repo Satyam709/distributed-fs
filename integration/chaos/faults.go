@@ -290,6 +290,10 @@ type Injector struct {
 	isolated map[string]map[int]bool
 	// faulted holds every node ever killed or isolated, healed or not.
 	faulted map[string]map[int]bool
+	// preferred are the chunks FlipByte flips first (the pinned file's,
+	// see PreferChunks); flipped are the chunks it ever flipped.
+	preferred map[string]bool
+	flipped   map[string]bool
 }
 
 // NewInjector returns an injector for c that draws its random choices from
@@ -297,9 +301,21 @@ type Injector struct {
 func NewInjector(c *Cluster, rng *rand.Rand, log func(string, ...any)) *Injector {
 	return &Injector{
 		c: c, logf: log, start: time.Now(), rng: rng,
-		killed:   map[string]map[int]bool{metaKind: {}, storageKind: {}},
-		isolated: map[string]map[int]bool{metaKind: {}, storageKind: {}},
-		faulted:  map[string]map[int]bool{metaKind: {}, storageKind: {}},
+		killed:    map[string]map[int]bool{metaKind: {}, storageKind: {}},
+		isolated:  map[string]map[int]bool{metaKind: {}, storageKind: {}},
+		faulted:   map[string]map[int]bool{metaKind: {}, storageKind: {}},
+		preferred: map[string]bool{},
+		flipped:   map[string]bool{},
+	}
+}
+
+// PreferChunks makes FlipByte flip one of ids, when the node holds one,
+// before any other chunk (see flipOrder).
+func (in *Injector) PreferChunks(ids []string) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	for _, id := range ids {
+		in.preferred[id] = true
 	}
 }
 
@@ -542,19 +558,79 @@ func (in *Injector) FlipByte(storageIdx int) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("chaos: list chunks of storage %d: %w", storageIdx, err)
 	}
-	// Chunks may vanish (deleted, quarantined) or be empty; try them in a
-	// random order until one is flipped.
-	in.rng.Shuffle(len(ids), func(a, b int) { ids[a], ids[b] = ids[b], ids[a] })
-	for _, id := range ids {
+	// Chunks may vanish (deleted, quarantined) or be empty; try them in
+	// order until one is flipped.
+	for _, id := range flipOrder(ids, in.preferred, in.flipped, in.rng) {
 		off, err := in.flipChunk(st.PathForChunk, dir, id)
 		if err != nil {
 			continue
 		}
-		in.log("flip byte on storage %d: chunk %s offset %d", storageIdx, id, off)
+		in.flipped[id] = true
+		pinned := ""
+		if in.preferred[id] {
+			pinned = " (pinned file)"
+		}
+		in.log("flip byte on storage %d: chunk %s%s offset %d", storageIdx, id, pinned, off)
 		return id, nil
 	}
 	err = fmt.Errorf("chaos: storage %d has no chunk to flip (%d listed)", storageIdx, len(ids))
 	return "", in.refuse(fmt.Sprintf("flip byte on storage %d", storageIdx), err)
+}
+
+// FlipTarget picks the storage node a byte flip goes to: one holding a
+// preferred chunk not yet flipped, if a running node does, else any node.
+// A file's chunks all go to the same RF nodes (placement ranks the nodes
+// once per upload), so without this most flips would miss the pinned file.
+func (in *Injector) FlipTarget() int {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	var holders []int
+	for i := range NumStorage {
+		if in.killed[storageKind][i] {
+			continue
+		}
+		in.c.mu.Lock()
+		st := in.c.Full.Store(i)
+		in.c.mu.Unlock()
+		ids, err := st.List()
+		if err != nil {
+			continue
+		}
+		if slices.ContainsFunc(ids, func(id string) bool { return in.preferred[id] && !in.flipped[id] }) {
+			holders = append(holders, i)
+		}
+	}
+	return pickFlipNode(holders, in.rng)
+}
+
+// pickFlipNode returns a random one of holders, or a random storage node if
+// there are none.
+func pickFlipNode(holders []int, rng *rand.Rand) int {
+	if len(holders) == 0 {
+		return rng.IntN(NumStorage)
+	}
+	return holders[rng.IntN(len(holders))]
+}
+
+// flipOrder returns the order in which FlipByte tries a node's chunks ids:
+// the preferred ones never flipped before (on any node) first, then the
+// others not preferred, each group shuffled. A preferred chunk is flipped
+// at most once, so its other replicas stay sound and repair can always
+// restore it: flipping every replica of a chunk would lose it, a harness
+// artefact rather than a system fault.
+func flipOrder(ids []string, preferred, flipped map[string]bool, rng *rand.Rand) []string {
+	var first, rest []string
+	for _, id := range ids {
+		switch {
+		case preferred[id] && !flipped[id]:
+			first = append(first, id)
+		case !preferred[id]:
+			rest = append(rest, id)
+		}
+	}
+	rng.Shuffle(len(first), func(a, b int) { first[a], first[b] = first[b], first[a] })
+	rng.Shuffle(len(rest), func(a, b int) { rest[a], rest[b] = rest[b], rest[a] })
+	return append(first, rest...)
 }
 
 // flipChunk flips one byte of chunk id's file, which must lie under dir,

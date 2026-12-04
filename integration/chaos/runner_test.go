@@ -392,3 +392,22 @@ func TestInvariants_FlippedReplicaRepair(t *testing.T) {
 	require.NoError(t, iv.CheckReplication(ctx, time.Now().Add(ConvergeTimeout)))
 	require.NoError(t, iv.CheckFlipsRepaired(ctx, flips, time.Now().Add(ConvergeTimeout)))
 }
+
+func TestNeedLiveFlip(t *testing.T) {
+	assert.True(t, needLiveFlip(Scenarios["flip-byte"], 0), "flip-byte must end with a live flip, even if none was made")
+	assert.True(t, needLiveFlip(Scenarios["flip-byte"], 3))
+	assert.False(t, needLiveFlip(Scenarios["mixed"], 0), "mixed without a flip")
+	assert.True(t, needLiveFlip(Scenarios["mixed"], 1))
+	for _, name := range []string{"kill-storage", "isolate-storage", "isolate-leader", "kill-meta", "slow-link"} {
+		assert.False(t, needLiveFlip(Scenarios[name], 0), name)
+	}
+}
+
+func TestPinnedFile(t *testing.T) {
+	assert.Equal(t, "chaos-pinned/7", PinnedName(7))
+	assert.False(t, strings.HasPrefix(PinnedName(7), Prefix(7)), "the workers' Lists must not see it")
+	a := pinnedPayload(7)
+	assert.Len(t, a, PinnedChunks*ChunkSize)
+	assert.Equal(t, a, pinnedPayload(7), "seeded")
+	assert.NotEqual(t, a, pinnedPayload(8))
+}

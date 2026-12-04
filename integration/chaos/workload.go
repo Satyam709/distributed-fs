@@ -15,6 +15,7 @@ import (
 
 	"github.com/satyam709/distributed-fs/client/dfsclient"
 	pb_meta "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
+	testutil "github.com/satyam709/distributed-fs/integration/testutil"
 	"github.com/satyam709/distributed-fs/internal/leaderclient"
 	"github.com/satyam709/distributed-fs/internal/retry"
 	"google.golang.org/grpc/codes"
@@ -42,6 +43,62 @@ const (
 
 // Prefix is the namespace of a run with seed.
 func Prefix(seed uint64) string { return fmt.Sprintf("chaos/%d/", seed) }
+
+// PinnedName is the name of the pinned file of the run with seed: outside
+// Prefix, so the workers' Lists never see it.
+func PinnedName(seed uint64) string { return fmt.Sprintf("chaos-pinned/%d", seed) }
+
+// PinnedChunks is how many chunks the pinned file spans: enough that every
+// storage node likely holds one.
+const PinnedChunks = 8
+
+// pinnedStream is the PCG stream of the pinned file's payload (workers use
+// 1..NumWorkers, the fault loop 0x5eed).
+const pinnedStream = 0x9e11ed
+
+// pinnedPayload returns the pinned file's content for seed.
+func pinnedPayload(seed uint64) []byte {
+	rng := rand.New(rand.NewPCG(seed, pinnedStream))
+	data := make([]byte, PinnedChunks*ChunkSize)
+	var word [8]byte
+	for i := 0; i < len(data); i += len(word) {
+		binary.LittleEndian.PutUint64(word[:], rng.Uint64())
+		copy(data[i:], word[:])
+	}
+	return data
+}
+
+// uploadPinned uploads the pinned file of the run with seed and returns it
+// and its chunk IDs. It is never deleted nor recorded in the history; the
+// fault loop flips its chunks first, so a flipped replica is still live at
+// the end (see Injector.PreferChunks), and CheckDownloads verifies it.
+func uploadPinned(ctx context.Context, t testutil.TB, c *Cluster, seed uint64) (File, []string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 3*OpTimeout)
+	defer cancel()
+	cl, err := NewSDKClient(ctx, c.NewClient(t), c.MetaAddrs())
+	if err != nil {
+		return File{}, nil, err
+	}
+	defer func() { _ = cl.Close() }()
+	data := pinnedPayload(seed)
+	id, err := cl.Put(ctx, PinnedName(seed), data)
+	if err != nil {
+		return File{}, nil, err
+	}
+	f := c.LeaderFSM()
+	if f == nil {
+		return File{}, nil, errors.New("no metadata leader")
+	}
+	recs, err := f.GetFileChunks(id)
+	if err != nil {
+		return File{}, nil, err
+	}
+	ids := make([]string, 0, len(recs))
+	for _, rec := range recs {
+		ids = append(ids, rec.ChunkID)
+	}
+	return File{FileID: id, SHA: sha256.Sum256(data)}, ids, nil
+}
 
 // Name is name i of worker k in the run with seed.
 func Name(seed uint64, k, i int) string { return fmt.Sprintf("%sw%d-n%d", Prefix(seed), k, i) }

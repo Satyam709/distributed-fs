@@ -368,3 +368,35 @@ func TestInjector_BoundsConcurrentFaults(t *testing.T) {
 	waitLeader(t, c, -1)
 	uploadBytes(t, c, "chaos/test/after-faults", []byte("ok"))
 }
+
+func TestFlipOrder(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	preferred := map[string]bool{"p1": true, "p2": true, "p3": true}
+	flipped := map[string]bool{"p3": true, "w2": true}
+	for range 20 {
+		got := flipOrder([]string{"w1", "p1", "w2", "p3", "p2", "w3"}, preferred, flipped, rng)
+		require.Len(t, got, 5, "a preferred chunk already flipped is never tried again")
+		assert.ElementsMatch(t, []string{"p1", "p2"}, got[:2], "unflipped preferred chunks first")
+		assert.ElementsMatch(t, []string{"w1", "w2", "w3"}, got[2:], "then the others, flipped or not")
+	}
+	// No preferred chunk on the node: the others, in a random order.
+	got := flipOrder([]string{"w1", "w2"}, preferred, flipped, rng)
+	assert.ElementsMatch(t, []string{"w1", "w2"}, got)
+	// Only flipped preferred chunks: nothing to flip.
+	assert.Empty(t, flipOrder([]string{"p3"}, preferred, flipped, rng))
+}
+
+func TestPickFlipNode(t *testing.T) {
+	rng := rand.New(rand.NewPCG(3, 4))
+	seen := map[int]bool{}
+	for range 50 {
+		i := pickFlipNode([]int{1, 3}, rng)
+		assert.Contains(t, []int{1, 3}, i, "a node holding a preferred chunk")
+		seen[i] = true
+	}
+	assert.Len(t, seen, 2, "any of them")
+	for range 50 {
+		i := pickFlipNode(nil, rng)
+		assert.True(t, i >= 0 && i < NumStorage, "no holder: any node, got %d", i)
+	}
+}

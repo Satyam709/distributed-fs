@@ -249,6 +249,9 @@ type Invariants struct {
 
 	// Verified is what the last CheckDownloads verified.
 	Verified Downloads
+	// Pinned, if set, is the run's pinned file (see uploadPinned), which
+	// CheckDownloads also verifies.
+	Pinned *File
 }
 
 // NewInvariants returns the invariants of the run of c with seed. It is
@@ -321,8 +324,9 @@ const (
 // CheckDownloads checks every name of the run against final (see
 // ExpectedState): a name with a Required file holds it; any file a name
 // holds is one a Put explains, and downloads through the SDK with the
-// SHA-256 of that Put's data. Transient errors are retried until
-// deadline; wrong content fails at once. It counts what it verified in
+// SHA-256 of that Put's data; the pinned file, if any, holds its content.
+// Transient errors are retried until deadline; wrong content fails at
+// once. It counts what it verified among the workers' names in
 // iv.Verified.
 func (iv *Invariants) CheckDownloads(ctx context.Context, final map[string]Expected, deadline time.Time) error {
 	iv.Verified = Downloads{}
@@ -356,6 +360,24 @@ func (iv *Invariants) CheckDownloads(ctx context.Context, final map[string]Expec
 			default:
 				iv.Verified.Empty++
 			}
+		}
+	}
+	if iv.Pinned != nil {
+		name := PinnedName(iv.seed)
+		var wrong error
+		err := pollUntil(ctx, deadline, func(ctx context.Context) error {
+			_, err := iv.checkName(ctx, name, Expected{Required: iv.Pinned})
+			if errors.Is(err, errWrongContent) {
+				wrong = err
+				return nil
+			}
+			return err
+		})
+		if wrong != nil {
+			err = wrong
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s (pinned): %w", name, err))
 		}
 	}
 	return errors.Join(errs...)

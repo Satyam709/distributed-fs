@@ -290,6 +290,13 @@ func RunInto(t *testing.T, scenario string, seed uint64, sum *Summary) Result {
 	rng := rand.New(rand.NewPCG(seed, 0x5eed))
 	in := NewInjector(c, rng, r.log.Logf)
 	in.start = r.start // one clock for the whole fault log
+	pinned, chunks, err := uploadPinned(ctx, t, c, seed)
+	if err != nil {
+		t.Fatalf("chaos %s seed %d: upload the pinned file: %v", scenario, seed, err)
+	}
+	iv.Pinned = &pinned
+	in.PreferChunks(chunks)
+	r.log.note("pinned file %s: %s, %d chunks", PinnedName(seed), pinned.FileID, len(chunks))
 	status := NewStatusLog(r.start)
 	stopPoller := r.pollStatus(iv.admin, status)
 	defer stopPoller()
@@ -351,6 +358,9 @@ func RunInto(t *testing.T, scenario string, seed uint64, sum *Summary) Result {
 			live, n, err := iv.ReadFlippedReplicas(ctx, r.flips)
 			r.res.Flips, r.res.FlipsLive = len(r.flips), live
 			r.log.note("read %d replicas of the %d of %d flipped chunks still live", n, live, len(r.flips))
+			if err == nil && live == 0 && needLiveFlip(kinds, len(r.flips)) {
+				err = fmt.Errorf("no flipped replica was still live to check for repair (flips_live=0/%d)", len(r.flips))
+			}
 			return err
 		}},
 		{"CheckReplication", func(ctx context.Context) error { return iv.CheckReplication(ctx, deadline) }},
@@ -365,6 +375,17 @@ func RunInto(t *testing.T, scenario string, seed uint64, sum *Summary) Result {
 		{"CheckNoFalseDeaths", func(ctx context.Context) error { return CheckNoFalseDeaths(ctx, status.Events(), faulted) }},
 	})
 	return r.finish(t, info)
+}
+
+// needLiveFlip reports whether a run of kinds that flipped flips bytes must
+// end with at least one flipped replica still live, for CheckFlipsRepaired
+// to judge (Review Focus 4): always in a flip-only scenario, and in a mixed
+// one once a byte was flipped.
+func needLiveFlip(kinds []FaultKind, flips int) bool {
+	if !slices.Contains(kinds, FaultFlipByte) {
+		return false
+	}
+	return len(kinds) == 1 || flips > 0
 }
 
 // waitReady waits until the cluster has a raft leader and every storage
@@ -687,7 +708,7 @@ func (r *run) apply(in *Injector, rng *rand.Rand, kind FaultKind) (func() error,
 		// isolation of the same node (mixed) to its own heal.
 		return func() error { return in.SlowLink(kind, i, 0) }, in.SlowLink(kind, i, d)
 	case FaultFlipByte:
-		i := rng.IntN(NumStorage)
+		i := in.FlipTarget()
 		id, err := in.FlipByte(i)
 		if err == nil {
 			r.flips = append(r.flips, Flip{Node: i, ChunkID: id})
