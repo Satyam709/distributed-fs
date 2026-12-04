@@ -65,6 +65,7 @@ type MockClient struct {
 	// --- Call tracking ---
 	CreateFileCalls          []createFileCall
 	GetFileCalls             []string
+	GetFileByNameCalls       []string
 	DeleteFileCalls          []string
 	CommitFileCalls          []commitFileCall
 	CommitChunkCalls         []CommitChunkCall
@@ -256,6 +257,8 @@ func (m *MockClient) GetFileByName(_ context.Context, fileName string) (*FileInf
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	m.GetFileByNameCalls = append(m.GetFileByNameCalls, fileName)
+
 	if m.GetFileErr != nil {
 		return nil, nil, m.GetFileErr
 	}
@@ -271,7 +274,7 @@ func (m *MockClient) GetFileByName(_ context.Context, fileName string) (*FileInf
 			return fi, chunks, nil
 		}
 	}
-	return nil, nil, fmt.Errorf("mock: file %q not found", fileName)
+	return nil, nil, status.Errorf(codes.NotFound, "mock: file %q not found", fileName)
 }
 
 func (m *MockClient) ListFiles(_ context.Context, prefix string) ([]FileInfo, error) {

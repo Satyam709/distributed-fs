@@ -6,7 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sync/atomic"
+	"sync"
 
 	"github.com/satyam709/distributed-fs/client/internal/dfsclientconfig"
 	"github.com/satyam709/distributed-fs/client/internal/manifest"
@@ -79,59 +79,44 @@ func newFromDeps(cfg *dfsclientconfig.Config, meta metadataclient.Client, storag
 
 // Upload uploads a local file at filePath to the distributed FS under remoteName.
 // If progress is non-nil, it is called after each chunk completes or fails.
+// An interrupted upload keeps its manifest and can be finished with
+// ResumeUpload.
 //
 //	result, err := c.Upload(ctx, "./data.bin", "data.bin", func(info dfsclient.ProgressInfo) {
 //	    fmt.Printf("%.1f%% complete\n", info.Percent())
 //	})
 func (c *Client) Upload(ctx context.Context, filePath, remoteName string, progress ProgressFunc) (*UploadResult, error) {
 	svc := service.NewUploadService(c.cfg, c.metadata, c.storage, c.manifests)
+	return runUpload(ctx, svc.Upload, filePath, remoteName, progress)
+}
 
-	// Adapt the rich ProgressFunc to the internal service callback.
-	var bytesDone atomic.Int64
+// ResumeUpload finishes an interrupted upload of filePath as remoteName,
+// writing only the chunks not yet committed. Chunks already committed are
+// reported to progress as done first. It returns ErrNoManifest when there
+// is no such upload, ErrSourceChanged when the file changed since, and
+// ErrUploadExpired when the cluster no longer knows the upload.
+//
+//	result, err := c.ResumeUpload(ctx, "./data.bin", "data.bin", nil)
+func (c *Client) ResumeUpload(ctx context.Context, filePath, remoteName string, progress ProgressFunc) (*UploadResult, error) {
+	svc := service.NewUploadService(c.cfg, c.metadata, c.storage, c.manifests)
+	return runUpload(ctx, svc.Resume, filePath, remoteName, progress)
+}
+
+// uploadFunc is service.UploadService.Upload or Resume.
+type uploadFunc func(ctx context.Context, filePath, fileName string, progress service.ProgressCallback) (*service.UploadResult, error)
+
+// runUpload runs upload with progress adapted to the SDK callback and
+// converts its result, partial when it failed.
+func runUpload(ctx context.Context, upload uploadFunc, filePath, remoteName string, progress ProgressFunc) (*UploadResult, error) {
 	fileInfo, err := os.Stat(filePath)
 	if err != nil {
 		return nil, fmt.Errorf("dfsclient: failed to stat file: %w", err)
 	}
-	totalBytes := fileInfo.Size()
 
-	var internalProgress service.ProgressCallback
-	if progress != nil {
-		internalProgress = func(chunkIndex, total int, chunkErr error) {
-			// Estimate bytes done based on chunk index (approximate, since last chunk may be smaller)
-			chunkSize := c.cfg.ChunkSize
-			if chunkErr == nil {
-				done := bytesDone.Add(chunkSize)
-				if done > totalBytes {
-					done = totalBytes
-				}
-				bytesDone.Store(done)
-			}
-			progress(ProgressInfo{
-				ChunkIndex:  chunkIndex,
-				ChunksTotal: total,
-				BytesDone:   bytesDone.Load(),
-				BytesTotal:  totalBytes,
-				Err:         chunkErr,
-			})
-		}
-	}
-
-	result, err := svc.Upload(ctx, filePath, remoteName, internalProgress)
-	if err != nil {
-		// Still return partial result when available
-		if result != nil {
-			return &UploadResult{
-				FileID:       result.FileID,
-				FileName:     result.FileName,
-				TotalSize:    result.TotalSize,
-				ChunksTotal:  result.ChunksTotal,
-				ChunksDone:   result.ChunksDone,
-				ChunksFailed: result.ChunksFailed,
-			}, err
-		}
+	result, err := upload(ctx, filePath, remoteName, adaptProgress(progress, fileInfo.Size()))
+	if result == nil {
 		return nil, err
 	}
-
 	return &UploadResult{
 		FileID:       result.FileID,
 		FileName:     result.FileName,
@@ -139,7 +124,30 @@ func (c *Client) Upload(ctx context.Context, filePath, remoteName string, progre
 		ChunksTotal:  result.ChunksTotal,
 		ChunksDone:   result.ChunksDone,
 		ChunksFailed: result.ChunksFailed,
-	}, nil
+	}, err
+}
+
+// adaptProgress adapts progress to the service callback. BytesDone is the
+// sum of the bytes the service reported, and calls are serialised, so
+// progress sees BytesDone only grow. It returns nil for a nil progress.
+func adaptProgress(progress ProgressFunc, totalBytes int64) service.ProgressCallback {
+	if progress == nil {
+		return nil
+	}
+	var mu sync.Mutex
+	var bytesDone int64
+	return func(chunkIndex, total int, bytes int64, chunkErr error) {
+		mu.Lock()
+		defer mu.Unlock()
+		bytesDone += bytes
+		progress(ProgressInfo{
+			ChunkIndex:  chunkIndex,
+			ChunksTotal: total,
+			BytesDone:   bytesDone,
+			BytesTotal:  totalBytes,
+			Err:         chunkErr,
+		})
+	}
 }
 
 // UploadReader uploads data from an io.Reader to the distributed FS.
@@ -180,22 +188,8 @@ func (c *Client) UploadReader(ctx context.Context, r io.Reader, size int64, remo
 func (c *Client) Download(ctx context.Context, remoteName, outputPath string, progress ProgressFunc) (*DownloadResult, error) {
 	svc := service.NewDownloadService(c.cfg, c.metadata, c.storage)
 
-	var internalProgress service.ProgressCallback
-	if progress != nil {
-		var bytesDone atomic.Int64
-		internalProgress = func(chunkIndex, total int, chunkErr error) {
-			if chunkErr == nil {
-				bytesDone.Add(c.cfg.ChunkSize)
-			}
-			progress(ProgressInfo{
-				ChunkIndex:  chunkIndex,
-				ChunksTotal: total,
-				BytesDone:   bytesDone.Load(),
-				BytesTotal:  0, // We don't know total until metadata returns it
-				Err:         chunkErr,
-			})
-		}
-	}
+	// The total is unknown until metadata returns it.
+	internalProgress := adaptProgress(progress, 0)
 
 	result, err := svc.Download(ctx, remoteName, outputPath, internalProgress)
 	if err != nil {

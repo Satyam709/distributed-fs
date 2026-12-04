@@ -54,18 +54,20 @@ func createTestFile(t *testing.T, size int64) (path string, data []byte) {
 type progressRecord struct {
 	ChunkIndex int
 	Total      int
+	Bytes      int64
 	Err        error
 }
 
 func newProgressCollector() (ProgressCallback, *[]progressRecord) {
 	var mu sync.Mutex
 	records := &[]progressRecord{}
-	cb := func(chunkIndex int, total int, err error) {
+	cb := func(chunkIndex int, total int, bytes int64, err error) {
 		mu.Lock()
 		defer mu.Unlock()
 		*records = append(*records, progressRecord{
 			ChunkIndex: chunkIndex,
 			Total:      total,
+			Bytes:      bytes,
 			Err:        err,
 		})
 	}

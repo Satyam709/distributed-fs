@@ -40,6 +40,11 @@ type chunkPlan struct {
 // which carries a higher generation. It returns nil only after CommitChunk
 // succeeded.
 func (s *UploadService) writeChunk(ctx context.Context, fileID string, d chunker.ChunkDescriptor, data []byte, p chunkPlan) error {
+	// An unknown quorum (zero) must never reach the loop: W = 0 would
+	// commit a chunk that no node confirmed.
+	if p.MinWrite < 1 || p.RF < p.MinWrite {
+		return fmt.Errorf("chunk %s: invalid write plan: write quorum %d, replication factor %d", d.ChunkID, p.MinWrite, p.RF)
+	}
 	chain := dedupByID(p.Chain)
 	var excluded []string
 	var gen uint64

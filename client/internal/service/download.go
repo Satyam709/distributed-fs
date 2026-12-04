@@ -104,14 +104,14 @@ func (s *DownloadService) Download(ctx context.Context, fileName string, outputP
 				errOnce.Do(func() { firstErr = err })
 				log.Printf("download: chunk %d (%s) failed: %v", c.ChunkIndex, c.ChunkID, err)
 				if progress != nil {
-					progress(c.ChunkIndex, total, err)
+					progress(c.ChunkIndex, total, 0, err)
 				}
 				return
 			}
 
 			done.Add(1)
 			if progress != nil {
-				progress(c.ChunkIndex, total, nil)
+				progress(c.ChunkIndex, total, c.Size, nil)
 			}
 		}(chunk)
 	}

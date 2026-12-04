@@ -197,3 +197,23 @@ func TestUploadChunk_DedupsChain(t *testing.T) {
 	require.Len(t, meta.CommitChunkCalls, 1)
 	assert.Equal(t, []string{"n1", "n2", "n3"}, meta.CommitChunkCalls[0].NodeIDs)
 }
+
+// R9: a plan with an unknown quorum must never reach the write loop, where
+// a zero W would commit a chunk no node confirmed.
+func TestUploadChunk_RejectsUnknownQuorum(t *testing.T) {
+	for name, p := range map[string]chunkPlan{
+		"zero":       {Chain: []metadataclient.Node{n1, n2, n3}},
+		"zero rf":    {Chain: []metadataclient.Node{n1, n2, n3}, MinWrite: 2},
+		"rf below w": {Chain: []metadataclient.Node{n1, n2, n3}, MinWrite: 2, RF: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc, meta, storage := newWriterHarness(t)
+
+			err := svc.writeChunk(context.Background(), testFileID, testDescriptor(), testChunkData, p)
+			require.Error(t, err)
+			assert.Empty(t, storage.WriteCalls)
+			assert.Empty(t, meta.ReplacePipelineNodeCalls)
+			assert.Empty(t, meta.CommitChunkCalls)
+		})
+	}
+}

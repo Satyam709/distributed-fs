@@ -10,10 +10,29 @@
 //	defer client.Close()
 //
 //	result, err := client.Upload(ctx, "/path/to/file", "remote-name.bin", nil)
+//	result, err = client.ResumeUpload(ctx, "/path/to/file", "remote-name.bin", nil)
 //	files, err := client.List(ctx, "")
 //	result, err := client.Download(ctx, "remote-name.bin", "./output", nil)
 //	err = client.Delete(ctx, fileID)
 package dfsclient
+
+import (
+	"github.com/satyam709/distributed-fs/client/internal/manifest"
+	"github.com/satyam709/distributed-fs/client/internal/service"
+)
+
+// Errors returned by ResumeUpload, for use with errors.Is.
+var (
+	// ErrNoManifest means there is no interrupted upload of the file under
+	// that name to resume.
+	ErrNoManifest = manifest.ErrNoManifest
+	// ErrSourceChanged means the local file changed since the interrupted
+	// upload, which therefore cannot be resumed.
+	ErrSourceChanged = service.ErrSourceChanged
+	// ErrUploadExpired means the cluster no longer knows the upload (it
+	// was deleted or its lease expired); start a new upload.
+	ErrUploadExpired = service.ErrUploadExpired
+)
 
 // ProgressInfo carries detailed progress state for a single chunk operation.
 // Designed for building rich UIs (CLI progress bars, web dashboards, etc.).
