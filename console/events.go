@@ -19,13 +19,17 @@ const (
 	EventHealthChanged      = "health_changed"
 	EventBackendUnavailable = "backend_unavailable"
 	EventBackendRecovered   = "backend_recovered"
+	// EventCluster carries a full snapshot, so state the diff events do
+	// not cover (heartbeats, free space, raft indexes, repair jobs that
+	// leave the poll window) stays fresh. It is not a feed event.
+	EventCluster = "cluster"
 )
 
-// Repair job statuses as reported by AdminService.ListRepairJobs.
+// Repair job statuses as reported by AdminService.ListRepairJobs. Only done
+// and abandoned are terminal: the scheduler retries a failed job.
 const (
 	repairInProgress = "in-progress"
 	repairDone       = "done"
-	repairFailed     = "failed"
 	repairAbandoned  = "abandoned"
 )
 
@@ -34,6 +38,10 @@ type Event struct {
 	Type string         `json:"type"`
 	At   int64          `json:"at_unix_ms"`
 	Data map[string]any `json:"data"`
+
+	// snapshot is the payload of an EventCluster event, which is sent as
+	// the snapshot itself rather than as an Event.
+	snapshot *Snapshot
 }
 
 // Snapshot is one poll of the cluster: its status and the most recently
@@ -48,8 +56,10 @@ type Snapshot struct {
 // then repair jobs by job ID, then chunk health.
 //
 // A repair job emits repair_started when it is first seen in-progress and
-// repair_finished when it is first seen in a terminal status (done, failed
-// or abandoned), whether or not it was seen before. Pending jobs and jobs
+// repair_finished when it is first seen in a terminal status (done or
+// abandoned), whether or not it was seen before. Failed is not terminal:
+// the scheduler retries the job, so failed emits nothing and the retry
+// going back in-progress emits repair_started again. Pending jobs and jobs
 // that drop out of next emit nothing.
 func Diff(prev, next *Snapshot) []Event {
 	if prev == nil || next == nil {
@@ -108,7 +118,7 @@ func Diff(prev, next *Snapshot) []Event {
 		switch st {
 		case repairInProgress:
 			add(EventRepairStarted, data)
-		case repairDone, repairFailed, repairAbandoned:
+		case repairDone, repairAbandoned:
 			data["status"] = st
 			add(EventRepairFinished, data)
 		}

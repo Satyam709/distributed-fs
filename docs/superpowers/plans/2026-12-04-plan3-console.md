@@ -336,8 +336,10 @@
   | `node_status_changed` | `node_id`, `from`, `to` |
   | `leader_changed` | `from`, `to`, `term` |
   | `repair_started` | `job_id`, `chunk_id`, `source_node_id`, `target_node_id` |
-  | `repair_finished` | the same as `repair_started`, plus `status` |
+  | `repair_finished` | the same as `repair_started`, plus `status` (`done` or `abandoned` only: `failed` is retried, emits nothing, and the retry emits `repair_started` again; R4 amendment) |
   | `health_changed` | `healthy`, `under_replicated`, `lost` |
+
+  R25 amendment: besides these feed events, a poll whose snapshot differs from the previous one (ignoring `generated_at_unix_ms`) sends an SSE `cluster` frame carrying the full snapshot in the snapshot frame's encoding. The snapshot and `cluster` frames also carry `backend_available` (I-3).
 
 - `func Diff(prev, next *Snapshot) []Event`
   - `type Snapshot struct{ Cluster *pb_meta.ClusterStatusResponse; Repairs []*pb_meta.RepairJobInfo }`

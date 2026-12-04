@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	pb_meta "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	"github.com/satyam709/distributed-fs/internal/logging"
@@ -63,12 +65,12 @@ func TestHub_SlowSubscriberDropped(t *testing.T) {
 		close(done)
 	}()
 
-	// The first poll is the baseline; each later poll is one event, so 66
-	// polls give 65 events, one more than the buffer holds. polls counts
-	// ClusterStatus calls, which come before a poll publishes; polls run
-	// one after another, so the 67th call means the 66th poll has
-	// published.
-	require.Eventually(t, func() bool { return b.polls.Load() >= 67 }, 10*time.Second, time.Millisecond)
+	// The first poll publishes one cluster event; each later poll changes
+	// the leader, so it publishes leader_changed and cluster. 33 polls give
+	// 65 events, one more than the buffer holds. polls counts ClusterStatus
+	// calls, which come before a poll publishes; polls run one after
+	// another, so the 34th call means the 33rd poll has published.
+	require.Eventually(t, func() bool { return b.polls.Load() >= 34 }, 10*time.Second, time.Millisecond)
 
 	got := 0
 	timeout := time.After(10 * time.Second)
@@ -114,7 +116,7 @@ func TestHub_BackendUnavailableOnce(t *testing.T) {
 	defer cancel()
 	ctx := context.Background()
 
-	h.poll(ctx) // baseline: no events
+	h.poll(ctx) // baseline: no diff events
 	b.failing.Store(true)
 	h.poll(ctx)
 	h.poll(ctx)
@@ -126,7 +128,11 @@ func TestHub_BackendUnavailableOnce(t *testing.T) {
 	for len(ch) > 0 {
 		types = append(types, (<-ch).Type)
 	}
-	require.Equal(t, []string{"backend_unavailable", "backend_recovered", "leader_changed"}, types)
+	require.Equal(t, []string{
+		"cluster", // the baseline differs from no snapshot
+		"backend_unavailable", "backend_recovered", "leader_changed",
+		"cluster", // the recovered poll changed the leader
+	}, types)
 }
 
 func TestHub_CancelClosesChannel(t *testing.T) {
@@ -306,4 +312,206 @@ func TestHub_RunExitClosesSubscribers(t *testing.T) {
 	defer cancel2()
 	_, ok = <-ch2
 	require.False(t, ok, "a subscriber after Run returns gets a closed channel")
+}
+
+// stateBackend answers each poll with a fresh copy of its current cluster
+// status and repair jobs, stamped with a new generated_at_unix_ms, so an
+// otherwise unchanged poll differs only in its timestamp. While failing is
+// set, every poll fails.
+type stateBackend struct {
+	fakeBackend
+	mu      sync.Mutex
+	gen     int64
+	state   *pb_meta.ClusterStatusResponse
+	repairs []*pb_meta.RepairJobInfo
+	failing atomic.Bool
+}
+
+func newStateBackend() *stateBackend {
+	return &stateBackend{state: &pb_meta.ClusterStatusResponse{
+		Raft:         &pb_meta.RaftStatus{LeaderId: "m1", Term: 1},
+		StorageNodes: []*pb_meta.StorageNodeStatus{{NodeId: "s1", Status: "alive", LastHeartbeatUnixMs: 1000}},
+		ChunkHealth:  &pb_meta.ChunkHealth{},
+	}}
+}
+
+func (b *stateBackend) update(f func(cs *pb_meta.ClusterStatusResponse, repairs *[]*pb_meta.RepairJobInfo)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	f(b.state, &b.repairs)
+}
+
+func (b *stateBackend) ClusterStatus(context.Context) (*pb_meta.ClusterStatusResponse, error) {
+	if b.failing.Load() {
+		return nil, status.Error(codes.Unavailable, "metadata down")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.gen++
+	cs := proto.Clone(b.state).(*pb_meta.ClusterStatusResponse)
+	cs.GeneratedAtUnixMs = 1_700_000_000_000 + b.gen
+	return cs, nil
+}
+
+func (b *stateBackend) ListRepairJobs(context.Context, string, int32) (*pb_meta.ListRepairJobsResponse, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	jobs := make([]*pb_meta.RepairJobInfo, len(b.repairs))
+	for i, j := range b.repairs {
+		jobs[i] = proto.Clone(j).(*pb_meta.RepairJobInfo)
+	}
+	return &pb_meta.ListRepairJobsResponse{Jobs: jobs}, nil
+}
+
+// drainEvents returns every event buffered in ch.
+func drainEvents(ch <-chan Event) []Event {
+	var evs []Event
+	for len(ch) > 0 {
+		evs = append(evs, <-ch)
+	}
+	return evs
+}
+
+func TestHub_ClusterFrameOnChange(t *testing.T) {
+	b := newStateBackend()
+	h := NewHub(b, time.Hour, testLogger())
+	_, ch, cancel := h.Subscribe()
+	defer cancel()
+	ctx := context.Background()
+
+	// The first poll differs from no snapshot at all.
+	h.poll(ctx)
+	evs := drainEvents(ch)
+	require.Equal(t, []string{EventCluster}, eventTypes(evs))
+	require.Equal(t, "m1", evs[0].snapshot.Cluster.GetRaft().GetLeaderId())
+
+	// Only generated_at_unix_ms changed: nothing is published.
+	h.poll(ctx)
+	require.Empty(t, drainEvents(ch))
+
+	// A heartbeat-only change yields no diff event, only a cluster frame.
+	b.update(func(cs *pb_meta.ClusterStatusResponse, _ *[]*pb_meta.RepairJobInfo) {
+		cs.StorageNodes[0].LastHeartbeatUnixMs = 3000
+	})
+	h.poll(ctx)
+	evs = drainEvents(ch)
+	require.Equal(t, []string{EventCluster}, eventTypes(evs))
+	require.Equal(t, int64(3000), evs[0].snapshot.Cluster.GetStorageNodes()[0].GetLastHeartbeatUnixMs())
+
+	// A repair job going back from in-progress to pending: no diff event,
+	// but the cluster frame carries it.
+	b.update(func(_ *pb_meta.ClusterStatusResponse, repairs *[]*pb_meta.RepairJobInfo) {
+		*repairs = []*pb_meta.RepairJobInfo{job("j1", "in-progress")}
+	})
+	h.poll(ctx)
+	require.Equal(t, []string{EventRepairStarted, EventCluster}, eventTypes(drainEvents(ch)),
+		"diff events come before the cluster frame")
+	b.update(func(_ *pb_meta.ClusterStatusResponse, repairs *[]*pb_meta.RepairJobInfo) {
+		(*repairs)[0].Status = "pending"
+	})
+	h.poll(ctx)
+	evs = drainEvents(ch)
+	require.Equal(t, []string{EventCluster}, eventTypes(evs))
+	require.Equal(t, "pending", evs[0].snapshot.Repairs[0].GetStatus())
+
+	// A failed poll publishes no cluster frame; the recovery publishes one
+	// only if the state changed meanwhile.
+	b.failing.Store(true)
+	h.poll(ctx)
+	b.failing.Store(false)
+	h.poll(ctx)
+	require.Equal(t, []string{EventBackendUnavailable, EventBackendRecovered}, eventTypes(drainEvents(ch)))
+}
+
+// readSnapshotFrame connects to /api/events and returns the decoded first
+// frame and a reader positioned after it.
+func readSnapshotFrame(t *testing.T, hub *Hub, b Backend) (map[string]json.RawMessage, *bufio.Reader) {
+	t.Helper()
+	h := NewServer(testConfig(t), b, nil, nil, WithHub(hub))
+	c := sessionCookie(t, login(t, h, "secret"))
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/events", nil)
+	require.NoError(t, err)
+	req.AddCookie(c)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	r := bufio.NewReader(resp.Body)
+	f, err := readFrame(r)
+	require.NoError(t, err)
+	require.Equal(t, "snapshot", f.event)
+	var m map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(f.data), &m), f.data)
+	return m, r
+}
+
+func TestSSE_SnapshotBackendAvailable(t *testing.T) {
+	t.Run("available", func(t *testing.T) {
+		b := newStateBackend()
+		hub := NewHub(b, time.Hour, testLogger())
+		hub.poll(context.Background())
+		m, _ := readSnapshotFrame(t, hub, b)
+		require.JSONEq(t, "true", string(m["backend_available"]))
+	})
+	t.Run("outage after a good poll", func(t *testing.T) {
+		b := newStateBackend()
+		hub := NewHub(b, time.Hour, testLogger())
+		hub.poll(context.Background())
+		b.failing.Store(true)
+		hub.poll(context.Background())
+		m, _ := readSnapshotFrame(t, hub, b)
+		require.NotEqual(t, "null", string(m["cluster"]), "the last good cluster is kept")
+		require.JSONEq(t, "false", string(m["backend_available"]))
+	})
+	t.Run("outage before any poll succeeded", func(t *testing.T) {
+		b := newStateBackend()
+		b.failing.Store(true)
+		hub := NewHub(b, time.Hour, testLogger())
+		hub.poll(context.Background())
+		m, _ := readSnapshotFrame(t, hub, b)
+		require.Equal(t, "null", string(m["cluster"]))
+		require.JSONEq(t, "false", string(m["backend_available"]))
+	})
+}
+
+func TestSSE_ClusterFrame(t *testing.T) {
+	b := newStateBackend()
+	hub := NewHub(b, time.Hour, testLogger())
+	hub.poll(context.Background())
+	_, r := readSnapshotFrame(t, hub, b)
+
+	b.update(func(cs *pb_meta.ClusterStatusResponse, repairs *[]*pb_meta.RepairJobInfo) {
+		cs.StorageNodes[0].LastHeartbeatUnixMs = 5000
+		*repairs = []*pb_meta.RepairJobInfo{job("j1", "pending")}
+	})
+	hub.poll(context.Background())
+	f, err := readFrame(r)
+	require.NoError(t, err)
+	require.Equal(t, "cluster", f.event)
+	var got struct {
+		Cluster struct {
+			StorageNodes []struct {
+				LastHeartbeat string `json:"last_heartbeat_unix_ms"`
+			} `json:"storage_nodes"`
+		} `json:"cluster"`
+		Repairs []struct {
+			JobID  string `json:"job_id"`
+			Status string `json:"status"`
+		} `json:"repairs"`
+		BackendAvailable *bool `json:"backend_available"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(f.data), &got), f.data)
+	require.Len(t, got.Cluster.StorageNodes, 1)
+	require.Equal(t, "5000", got.Cluster.StorageNodes[0].LastHeartbeat, "protojson, as in the snapshot frame")
+	require.Len(t, got.Repairs, 1)
+	require.Equal(t, "j1", got.Repairs[0].JobID)
+	require.Equal(t, "pending", got.Repairs[0].Status)
+	require.NotNil(t, got.BackendAvailable)
+	require.True(t, *got.BackendAvailable)
 }

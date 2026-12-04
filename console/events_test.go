@@ -89,11 +89,29 @@ func TestDiff_RepairFirstSeen(t *testing.T) {
 	evs := Diff(base, snap("m1", 1, nil, job("j1", "in-progress")))
 	require.Equal(t, []string{"repair_started"}, eventTypes(evs))
 
-	for _, st := range []string{"done", "failed", "abandoned"} {
+	for _, st := range []string{"done", "abandoned"} {
 		evs = Diff(base, snap("m1", 1, nil, job("j1", st)))
 		require.Equal(t, []string{"repair_finished"}, eventTypes(evs), st)
 		require.Equal(t, st, evs[0].Data["status"])
 	}
+
+	require.Empty(t, Diff(base, snap("m1", 1, nil, job("j1", "failed"))), "failed is retryable, not terminal")
+}
+
+// A failed attempt is retried by the scheduler: failed emits nothing, and
+// the retry going back in-progress emits repair_started again.
+func TestDiff_RepairFailedIsRetried(t *testing.T) {
+	running := snap("m1", 1, nil, job("j1", "in-progress"))
+	failed := snap("m1", 1, nil, job("j1", "failed"))
+	require.Empty(t, Diff(running, failed))
+
+	evs := Diff(failed, running)
+	require.Equal(t, []string{"repair_started"}, eventTypes(evs))
+	require.Equal(t, "j1", evs[0].Data["job_id"])
+
+	evs = Diff(running, snap("m1", 1, nil, job("j1", "abandoned")))
+	require.Equal(t, []string{"repair_finished"}, eventTypes(evs))
+	require.Equal(t, "abandoned", evs[0].Data["status"])
 }
 
 func TestDiff_HealthChanged(t *testing.T) {

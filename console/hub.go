@@ -6,9 +6,13 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
+	pb_meta "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	"github.com/satyam709/distributed-fs/internal/logging"
 )
 
@@ -25,8 +29,10 @@ const (
 )
 
 // Hub polls the backend, diffs successive snapshots into events and fans
-// the events out to subscribers. Publishing never blocks: a subscriber
-// whose buffer is full is dropped and its channel closed.
+// the events out to subscribers. A poll whose snapshot differs from the
+// previous one also publishes the whole snapshot as an EventCluster event,
+// after its diff events. Publishing never blocks: a subscriber whose buffer
+// is full is dropped and its channel closed.
 type Hub struct {
 	backend  Backend
 	interval time.Duration
@@ -76,6 +82,13 @@ func (h *Hub) Run(ctx context.Context) {
 // also closed if the subscriber falls subscriberBuffer events behind, or
 // when Run returns.
 func (h *Hub) Subscribe() (snapshot *Snapshot, ch <-chan Event, cancel func()) {
+	snapshot, _, ch, cancel = h.subscribe()
+	return snapshot, ch, cancel
+}
+
+// subscribe is Subscribe that also reports whether the backend was
+// reachable at the last poll, read under the same lock as the snapshot.
+func (h *Hub) subscribe() (snapshot *Snapshot, available bool, ch <-chan Event, cancel func()) {
 	s := &subscriber{ch: make(chan Event, subscriberBuffer)}
 	h.mu.Lock()
 	if h.stopped {
@@ -84,8 +97,9 @@ func (h *Hub) Subscribe() (snapshot *Snapshot, ch <-chan Event, cancel func()) {
 		h.subs[s] = struct{}{}
 	}
 	snapshot = h.snap
+	available = !h.unavailable
 	h.mu.Unlock()
-	return snapshot, s.ch, func() {
+	return snapshot, available, s.ch, func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		h.removeLocked(s)
@@ -130,7 +144,28 @@ func (h *Hub) poll(ctx context.Context) {
 	for _, ev := range Diff(h.snap, next) {
 		h.publishLocked(ev)
 	}
+	if !sameSnapshot(h.snap, next) {
+		h.publishLocked(Event{Type: EventCluster, At: now, snapshot: next})
+	}
 	h.snap = next
+}
+
+// sameSnapshot reports whether prev and next hold the same state, ignoring
+// when each was generated. A nil prev differs from any next.
+func sameSnapshot(prev, next *Snapshot) bool {
+	if prev == nil || !slices.EqualFunc(prev.Repairs, next.Repairs, func(a, b *pb_meta.RepairJobInfo) bool {
+		return proto.Equal(a, b)
+	}) {
+		return false
+	}
+	// next is not shared until the caller stores it, so its timestamp may
+	// be borrowed for the comparison; prev is shared and left untouched.
+	gen := next.Cluster.GetGeneratedAtUnixMs()
+	if next.Cluster != nil {
+		next.Cluster.GeneratedAtUnixMs = prev.Cluster.GetGeneratedAtUnixMs()
+		defer func() { next.Cluster.GeneratedAtUnixMs = gen }()
+	}
+	return proto.Equal(prev.Cluster, next.Cluster)
 }
 
 func (h *Hub) fetch(ctx context.Context) (*Snapshot, error) {
@@ -163,14 +198,19 @@ func (h *Hub) removeLocked(s *subscriber) {
 	}
 }
 
-// MarshalJSON encodes the snapshot as {"cluster": ..., "repairs": [...]},
-// each proto in the API's protojson form. cluster is null before the first
-// successful poll.
-func (s *Snapshot) MarshalJSON() ([]byte, error) {
+// encodeSnapshot encodes s, which may be nil, as the data of a snapshot or
+// cluster frame: {"cluster": ..., "repairs": [...], "backend_available":
+// ...}, each proto in the API's protojson form. cluster is null before the
+// first successful poll.
+func encodeSnapshot(s *Snapshot, available bool) ([]byte, error) {
+	if s == nil {
+		s = &Snapshot{}
+	}
 	out := struct {
-		Cluster json.RawMessage   `json:"cluster"`
-		Repairs []json.RawMessage `json:"repairs"`
-	}{Cluster: json.RawMessage("null"), Repairs: make([]json.RawMessage, 0, len(s.Repairs))}
+		Cluster          json.RawMessage   `json:"cluster"`
+		Repairs          []json.RawMessage `json:"repairs"`
+		BackendAvailable bool              `json:"backend_available"`
+	}{Cluster: json.RawMessage("null"), Repairs: make([]json.RawMessage, 0, len(s.Repairs)), BackendAvailable: available}
 	if s.Cluster != nil {
 		b, err := jsonOpts.Marshal(s.Cluster)
 		if err != nil {
@@ -189,17 +229,17 @@ func (s *Snapshot) MarshalJSON() ([]byte, error) {
 }
 
 // handleEvents streams the hub as server-sent events: a snapshot frame,
-// then one frame per event, with a ping comment every ssePingInterval. The
+// then one frame per event, with a ping comment every ssePingInterval. A
+// cluster event is written as a frame named cluster whose data is encoded
+// like the snapshot frame's; its backend_available is always true, as only
+// a successful poll publishes one. The
 // response ends when the client goes away or the hub drops the subscriber;
 // EventSource then reconnects and gets a fresh snapshot.
 func (h *Hub) handleEvents(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
-	snap, ch, cancel := h.Subscribe()
+	snap, available, ch, cancel := h.subscribe()
 	defer cancel()
-	if snap == nil {
-		snap = &Snapshot{}
-	}
-	first, err := json.Marshal(snap)
+	first, err := encodeSnapshot(snap, available)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "encode snapshot: "+err.Error())
 		return
@@ -223,7 +263,13 @@ func (h *Hub) handleEvents(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			data, err := json.Marshal(ev)
+			var data []byte
+			var err error
+			if ev.Type == EventCluster {
+				data, err = encodeSnapshot(ev.snapshot, true)
+			} else {
+				data, err = json.Marshal(ev)
+			}
 			if err != nil {
 				h.logger.Error("encode event", err, slog.String("type", ev.Type))
 				continue

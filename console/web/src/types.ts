@@ -128,11 +128,15 @@ export interface UploadResult {
   chunks_failed: number;
 }
 
-/** The first frame of GET /api/events. cluster is null before the
- * console's first successful poll of the metadata service. */
+/** The first frame of GET /api/events, and the data of each later
+ * `cluster` frame. cluster is null before the console's first successful
+ * poll of the metadata service. backend_available is false while the
+ * console cannot reach the metadata service (always true in a `cluster`
+ * frame, which only a successful poll sends). */
 export interface Snapshot {
   cluster: ClusterStatusResponse | null;
   repairs: RepairJobInfo[];
+  backend_available: boolean;
 }
 
 // Events of GET /api/events. They are encoded with encoding/json, so their
@@ -164,7 +168,9 @@ export type LeaderChangedEvent = EventBase<
 export type RepairStartedEvent = EventBase<"repair_started", RepairEventData>;
 export type RepairFinishedEvent = EventBase<
   "repair_finished",
-  RepairEventData & { status: "done" | "failed" | "abandoned" }
+  // failed is not terminal: the job is retried, and the retry sends
+  // repair_started again.
+  RepairEventData & { status: "done" | "abandoned" }
 >;
 export type HealthChangedEvent = EventBase<
   "health_changed",

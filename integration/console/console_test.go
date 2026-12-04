@@ -204,6 +204,16 @@ func waitSnapshot(t *testing.T, frames <-chan sseFrame) snapshotFrame {
 	return s
 }
 
+// decodeCluster decodes a cluster frame, which carries the full state in
+// the snapshot frame's encoding.
+func decodeCluster(t *testing.T, f sseFrame) snapshotFrame {
+	t.Helper()
+	require.Equal(t, console.EventCluster, f.event)
+	var s snapshotFrame
+	require.NoError(t, json.Unmarshal([]byte(f.data), &s), f.data)
+	return s
+}
+
 func decodeEvent(t *testing.T, f sseFrame) console.Event {
 	t.Helper()
 	var ev console.Event
@@ -242,10 +252,21 @@ func TestPoller_FollowsLeaderChange(t *testing.T) {
 	t.Logf("killing leader %s", oldLeaderID)
 	require.NoError(t, mc.Apps[oldLeader].Shutdown(context.Background()))
 
-	checkNoDeath := func(ev console.Event) {
+	// checkNoDeath fails on any frame, a diff event or a full cluster
+	// frame, that reports a storage node dead.
+	checkNoDeath := func(f sseFrame) (console.Event, bool) {
+		if f.event == console.EventCluster {
+			for _, n := range decodeCluster(t, f).Cluster.StorageNodes {
+				require.NotEqual(t, "dead", n.Status, "live storage node %s reported dead", n.NodeID)
+			}
+			return console.Event{}, false
+		}
+		ev := decodeEvent(t, f)
+		t.Logf("event %s %v", ev.Type, ev.Data)
 		if ev.Type == console.EventNodeStatusChanged {
 			require.NotEqual(t, "dead", ev.Data["to"], "live storage node reported dead: %v", ev.Data)
 		}
+		return ev, true
 	}
 
 	var changed *console.Event
@@ -253,10 +274,8 @@ func TestPoller_FollowsLeaderChange(t *testing.T) {
 	for changed == nil {
 		f, ok := nextFrame(t, frames, deadline)
 		require.True(t, ok, "no leader_changed within 30s")
-		ev := decodeEvent(t, f)
-		t.Logf("event %s %v", ev.Type, ev.Data)
-		checkNoDeath(ev)
-		if ev.Type == console.EventLeaderChanged {
+		ev, isEvent := checkNoDeath(f)
+		if isEvent && ev.Type == console.EventLeaderChanged {
 			changed = &ev
 		}
 	}
@@ -272,9 +291,7 @@ func TestPoller_FollowsLeaderChange(t *testing.T) {
 		if !ok {
 			break
 		}
-		ev := decodeEvent(t, f)
-		t.Logf("event %s %v", ev.Type, ev.Data)
-		checkNoDeath(ev)
+		checkNoDeath(f)
 	}
 }
 
@@ -301,6 +318,9 @@ func TestPoller_NodeDeathEvent(t *testing.T) {
 	for {
 		f, ok := nextFrame(t, frames, deadline)
 		require.True(t, ok, "no node_status_changed for %s within 30s", victim)
+		if f.event == console.EventCluster {
+			continue // full state; the feed event is what this test checks
+		}
 		ev := decodeEvent(t, f)
 		t.Logf("event %s %v", ev.Type, ev.Data)
 		if ev.Type != console.EventNodeStatusChanged || ev.Data["node_id"] != victim {

@@ -34,7 +34,13 @@ export interface ClusterState {
 
 export type ClusterMessage =
   | { type: "snapshot"; snapshot: Snapshot }
-  | { type: "cluster"; cluster: ClusterStatusResponse }
+  | {
+      type: "cluster";
+      cluster: ClusterStatusResponse;
+      /** Set by a `cluster` frame; absent for a GET /api/cluster fetch. */
+      repairs?: RepairJobInfo[];
+      backendAvailable?: boolean;
+    }
   | ClusterEvent;
 
 export const initialState: ClusterState = {
@@ -48,12 +54,13 @@ export const initialState: ClusterState = {
  * Applies one message to the state. It is pure: the input is never
  * mutated.
  *
- * A snapshot replaces the cluster and the repair jobs, and one with a
- * cluster marks the backend available; the event log is kept, so it
- * survives the stream reconnecting. A cluster message installs
- * a status fetched from GET /api/cluster. Every event is appended to
- * recentEvents; events that need a cluster status are only logged until
- * one arrives.
+ * A snapshot replaces the cluster, the repair jobs and backendAvailable;
+ * the event log is kept, so it survives the stream reconnecting. A cluster
+ * message installs a status fetched from GET /api/cluster, or, from a
+ * `cluster` frame, the whole polled state (cluster, repairs and backend
+ * availability); it is not an event and is not logged. Every event is
+ * appended to recentEvents; events that need a cluster status are only
+ * logged until one arrives.
  */
 export function reduce(state: ClusterState, msg: ClusterMessage): ClusterState {
   switch (msg.type) {
@@ -62,13 +69,17 @@ export function reduce(state: ClusterState, msg: ClusterMessage): ClusterState {
         ...state,
         cluster: msg.snapshot.cluster,
         repairs: msg.snapshot.repairs,
-        // The hub sends backend_recovered once and replays nothing, so a
-        // stream reopened after a recovery would never see it; a snapshot
-        // carrying a cluster proves the backend has been reachable.
-        backendAvailable: msg.snapshot.cluster !== null || state.backendAvailable,
+        // The hub sends backend_recovered/backend_unavailable once and
+        // replays nothing, so a reopened stream learns the state here.
+        backendAvailable: msg.snapshot.backend_available,
       };
     case "cluster":
-      return { ...state, cluster: msg.cluster };
+      return {
+        ...state,
+        cluster: msg.cluster,
+        repairs: msg.repairs ?? state.repairs,
+        backendAvailable: msg.backendAvailable ?? state.backendAvailable,
+      };
     default: {
       const next = applyEvent(state, msg);
       return { ...next, recentEvents: [...state.recentEvents, msg].slice(-RECENT_EVENTS_CAP) };
@@ -174,9 +185,10 @@ function upsertRepair(
  * Subscribes to GET /api/events and returns the live cluster state. Call
  * it once, high in the tree, and share the result through ClusterContext.
  *
- * The cluster status is fetched from GET /api/cluster when the snapshot
- * has none yet, when the backend recovers, and when a node is added (the
- * event carries no node details). If the browser gives up on the stream,
+ * Each `cluster` frame (sent whenever a poll changes anything) installs the
+ * full polled state. The cluster status is also fetched from GET
+ * /api/cluster when the snapshot has none yet, when the backend recovers,
+ * and when a node is added (the event carries no node details). If the browser gives up on the stream,
  * the session is checked (a 401 routes to /login) and the stream reopened.
  */
 export function useCluster(): ClusterState {
@@ -203,6 +215,11 @@ export function useCluster(): ClusterState {
         const snapshot = JSON.parse((e as MessageEvent<string>).data) as Snapshot;
         dispatch({ type: "snapshot", snapshot });
         if (snapshot.cluster === null) fetchCluster();
+      });
+      es.addEventListener("cluster", (e) => {
+        const f = JSON.parse((e as MessageEvent<string>).data) as Snapshot;
+        if (f.cluster === null) return;
+        dispatch({ type: "cluster", cluster: f.cluster, repairs: f.repairs, backendAvailable: f.backend_available });
       });
       for (const type of EVENT_TYPES) {
         es.addEventListener(type, (e) => {

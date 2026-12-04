@@ -85,7 +85,7 @@ Node locations come from `DFS_ZONE`, `DFS_REGION` and `DFS_GEO` on each metadata
 - **Nodes.** Storage nodes with status, address, zone and region, free space, chunk count and last heartbeat. **Drain** deregisters a storage node after a confirmation; its chunks are re-replicated by the repair scheduler.
 - **Repairs.** Repair jobs with chunk, source → target, status, attempts, times and the last error. Filter by status. The list is updated live from repair events.
 
-The UI subscribes to `GET /api/events` (server-sent events). On every connect it receives a full `snapshot`, then incremental events. If the metadata service is unreachable it shows a banner until the console reconnects.
+The UI subscribes to `GET /api/events` (server-sent events). On every connect it receives a full `snapshot`, then incremental events for the feed. Whenever a poll finds anything changed (heartbeats, free space, Raft indexes, repair jobs), a `cluster` frame carries the full state again, so the pages stay fresh without reconnecting. Every frame with a full state says whether the console can reach the metadata service; while it cannot, the UI shows a banner. A repair job that fails is retried, so `repair_finished` is sent only for `done` and `abandoned` jobs.
 
 ---
 
