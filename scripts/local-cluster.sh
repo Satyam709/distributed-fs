@@ -49,15 +49,33 @@ Environment:
 EOF
 }
 
-# alive PID succeeds when the process exists.
-alive() { kill -0 "$1" 2> /dev/null; }
+# binary_for NAME prints the binary a pid-file entry named NAME runs.
+binary_for() {
+    case "$1" in
+        metadata-*) echo "$ROOT_DIR/bin/metadata" ;;
+        storage-*) echo "$ROOT_DIR/bin/storage" ;;
+        dfs-console) echo "$ROOT_DIR/bin/dfs-console" ;;
+        *) return 1 ;;
+    esac
+}
 
-# running_pids prints the PIDs from the pid file that are still alive.
+# ours NAME PID succeeds only when PID is alive and still runs the binary
+# NAME was started with. The pid file can outlive its processes (a crash or
+# reboot), and a reused PID must never be signalled.
+ours() {
+    local name="$1" pid="$2" bin args
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    bin="$(binary_for "$name")" || return 1
+    args="$(ps -o args= -p "$pid" 2> /dev/null)" || return 1
+    [[ "${args%% *}" == "$bin" ]]
+}
+
+# running_pids prints the PIDs from the pid file that are still ours.
 running_pids() {
     [[ -f "$PID_FILE" ]] || return 0
     local name pid
     while read -r name pid; do
-        if alive "$pid"; then echo "$pid"; fi
+        if ours "$name" "$pid"; then echo "$pid"; fi
     done < "$PID_FILE"
 }
 
@@ -193,8 +211,10 @@ cmd_status() {
     fi
     local name pid
     while read -r name pid; do
-        if alive "$pid"; then
+        if ours "$name" "$pid"; then
             printf '  %-12s pid %-8s running\n' "$name" "$pid"
+        elif kill -0 "$pid" 2> /dev/null; then
+            printf '  %-12s pid %-8s stale (pid reused by another process; ignored)\n' "$name" "$pid"
         else
             printf '  %-12s pid %-8s stopped\n' "$name" "$pid"
         fi
