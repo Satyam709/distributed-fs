@@ -64,12 +64,25 @@ func TestHub_SlowSubscriberDropped(t *testing.T) {
 	}()
 
 	// The first poll is the baseline; each later poll is one event, so 66
-	// polls give 65 events, one more than the buffer holds.
-	require.Eventually(t, func() bool { return b.polls.Load() >= 66 }, 10*time.Second, time.Millisecond)
+	// polls give 65 events, one more than the buffer holds. polls counts
+	// ClusterStatus calls, which come before a poll publishes; polls run
+	// one after another, so the 67th call means the 66th poll has
+	// published.
+	require.Eventually(t, func() bool { return b.polls.Load() >= 67 }, 10*time.Second, time.Millisecond)
 
 	got := 0
-	for range ch {
-		got++
+	timeout := time.After(10 * time.Second)
+drain:
+	for {
+		select {
+		case _, ok := <-ch:
+			if !ok {
+				break drain
+			}
+			got++
+		case <-timeout:
+			t.Fatalf("channel not closed after %d events", got)
+		}
 	}
 	require.Equal(t, subscriberBuffer, got, "the buffered events, then the channel is closed")
 
