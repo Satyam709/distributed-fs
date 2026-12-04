@@ -24,6 +24,10 @@ import (
 // and new chunks.
 var ErrSourceChanged = errors.New("upload: the source file changed since the interrupted upload")
 
+// ErrNameTaken means CreateFile answered AlreadyExists and metadata has no
+// upload of this file's ID: another file owns the name.
+var ErrNameTaken = errors.New("upload: the file name is taken")
+
 // fileStatusComplete is the status of a committed file.
 const fileStatusComplete = "complete"
 
@@ -64,8 +68,22 @@ func NewUploadService(
 }
 
 // Upload uploads the file at filePath as fileName. Its manifest is written
-// before CreateFile and kept on failure, so Resume can finish the upload.
-func (s *UploadService) Upload(ctx context.Context, filePath string, fileName string, progress ProgressCallback) (_ *UploadResult, err error) {
+// before CreateFile and kept on failure, so Resume can finish the upload,
+// unless the upload can never resume: ErrUploadExpired, or ErrNameTaken
+// when another file owns fileName.
+func (s *UploadService) Upload(ctx context.Context, filePath string, fileName string, progress ProgressCallback) (*UploadResult, error) {
+	return s.upload(ctx, filePath, fileName, progress, false)
+}
+
+// UploadTransient is Upload for a source file that does not outlive the
+// call, such as the temp file of an io.Reader upload: the upload could
+// never be resumed, so its manifest is deleted on any failure.
+func (s *UploadService) UploadTransient(ctx context.Context, filePath string, fileName string, progress ProgressCallback) (*UploadResult, error) {
+	return s.upload(ctx, filePath, fileName, progress, true)
+}
+
+// upload runs Upload; transient deletes the manifest on any failure.
+func (s *UploadService) upload(ctx context.Context, filePath string, fileName string, progress ProgressCallback, transient bool) (_ *UploadResult, err error) {
 	sourcePath, err := filepath.Abs(filePath)
 	if err != nil {
 		return nil, fmt.Errorf("upload: failed to resolve %s: %w", filePath, err)
@@ -99,25 +117,51 @@ func (s *UploadService) Upload(ctx context.Context, filePath string, fileName st
 	if err := s.manifests.Create(m); err != nil {
 		return nil, fmt.Errorf("upload: failed to create manifest: %w", err)
 	}
-	defer s.dropManifestIfExpired(m.FileID, &err)
+	if transient {
+		defer func() {
+			if err != nil {
+				s.deleteManifest(m.FileID)
+			}
+		}()
+	} else {
+		defer s.dropManifestIfExpired(m.FileID, &err)
+	}
 
 	created, err := s.metadata.CreateFile(ctx, m.FileID, fileName, m.SourceSize, m.ChunkSize, m.ChunkIDs)
-	if err != nil {
+	switch status.Code(err) {
+	case codes.OK:
+		if created.MinWriteReplicas < 1 {
+			return nil, fmt.Errorf("upload: CreateFile returned write quorum %d, want >= 1", created.MinWriteReplicas)
+		}
+		m.Created = true
+		m.MinWriteReplicas = created.MinWriteReplicas
+		m.ReplicationFactor = created.ReplicationFactor
+		m.Pipelines = make(map[string][]metadataclient.Node, len(created.Placements))
+		for _, p := range created.Placements {
+			m.Pipelines[p.ChunkID] = p.Pipeline
+		}
+		if err := s.manifests.Update(m); err != nil {
+			return nil, fmt.Errorf("upload: failed to update manifest: %w", err)
+		}
+	case codes.AlreadyExists:
+		// FileID is a fresh UUID, so either an earlier try of this very
+		// CreateFile was applied and its response lost (the leader client
+		// retries Unavailable and DeadlineExceeded), or another file owns
+		// the name. learnQuorum tells them apart: its ReplacePipelineNode
+		// succeeds only for a chunk of FileID while FileID is being
+		// uploaded, and it learns the quorum the lost response carried.
+		m.Created = true
+		if err := s.manifests.Update(m); err != nil {
+			return nil, fmt.Errorf("upload: failed to update manifest: %w", err)
+		}
+		if qErr := s.learnQuorum(ctx, m); qErr != nil {
+			if errors.Is(qErr, ErrUploadExpired) {
+				return nil, fmt.Errorf("%w: %q (CreateFile: %w; %v)", ErrNameTaken, fileName, err, qErr)
+			}
+			return nil, qErr
+		}
+	default:
 		return nil, fmt.Errorf("upload: CreateFile failed: %w", err)
-	}
-	if created.MinWriteReplicas < 1 {
-		return nil, fmt.Errorf("upload: CreateFile returned write quorum %d, want >= 1", created.MinWriteReplicas)
-	}
-
-	m.Created = true
-	m.MinWriteReplicas = created.MinWriteReplicas
-	m.ReplicationFactor = created.ReplicationFactor
-	m.Pipelines = make(map[string][]metadataclient.Node, len(created.Placements))
-	for _, p := range created.Placements {
-		m.Pipelines[p.ChunkID] = p.Pipeline
-	}
-	if err := s.manifests.Update(m); err != nil {
-		return nil, fmt.Errorf("upload: failed to update manifest: %w", err)
 	}
 
 	return s.uploadPending(ctx, m, descriptors, progress)
@@ -347,7 +391,13 @@ func (s *UploadService) uploadPending(ctx context.Context, m *manifest.UploadMan
 	}
 
 	if err := s.metadata.CommitFile(ctx, m.FileID, m.SourceSize, nil); err != nil {
-		result.Error = fmt.Errorf("upload: CommitFile failed: %w", err)
+		if status.Code(err) == codes.NotFound {
+			// Metadata forgot the upload (lease expired or file deleted):
+			// no retry or resume can commit it.
+			result.Error = fmt.Errorf("%w: CommitFile: %w", ErrUploadExpired, err)
+		} else {
+			result.Error = fmt.Errorf("upload: CommitFile failed: %w", err)
+		}
 		return result, result.Error
 	}
 	if err := s.manifests.Delete(m.FileID); err != nil {
@@ -357,13 +407,20 @@ func (s *UploadService) uploadPending(ctx context.Context, m *manifest.UploadMan
 }
 
 // dropManifestIfExpired deletes the manifest of fileID when *err is
-// ErrUploadExpired: metadata forgot the upload, so it can never resume.
+// ErrUploadExpired (metadata forgot the upload) or ErrNameTaken (metadata
+// never had it): either way it can never resume.
 func (s *UploadService) dropManifestIfExpired(fileID string, err *error) {
-	if !errors.Is(*err, ErrUploadExpired) {
+	if !errors.Is(*err, ErrUploadExpired) && !errors.Is(*err, ErrNameTaken) {
 		return
 	}
-	if delErr := s.manifests.Delete(fileID); delErr != nil {
-		log.Printf("upload: failed to delete manifest of expired upload: %v", delErr)
+	s.deleteManifest(fileID)
+}
+
+// deleteManifest deletes the manifest of a failed upload that can never
+// resume.
+func (s *UploadService) deleteManifest(fileID string) {
+	if err := s.manifests.Delete(fileID); err != nil {
+		log.Printf("upload: failed to delete manifest of an upload that cannot resume: %v", err)
 	}
 }
 

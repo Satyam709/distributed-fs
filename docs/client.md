@@ -156,6 +156,11 @@ dfs-cli delete --id 550e8400-e29b-41d4-a716-446655440000
    returns, per chunk, a write pipeline (an ordered chain of up to RF storage
    nodes; fewer when fewer nodes are live), plus the write quorum W and the
    replication factor RF. These are saved in the manifest.
+   If a retried CreateFile answers AlreadyExists (the first try was applied
+   but its response lost in a leader change), ReplacePipelineNode for the
+   first chunk confirms the file is this upload's and still being uploaded,
+   and supplies W and RF; if it is not, another file owns the name and the
+   upload fails with ErrNameTaken.
 
 4. Parallel chunk writes (max_parallel_uploads at a time)
    Each chunk goes through the upload recovery loop below: one WriteChunk
@@ -167,7 +172,9 @@ dfs-cli delete --id 550e8400-e29b-41d4-a716-446655440000
    After every chunk is committed: MetadataService.CommitFile(file_id).
 
 6. Cleanup
-   The manifest is deleted on success and kept on failure, for --resume.
+   The manifest is deleted on success and kept on failure, for --resume,
+   except when the upload can never resume: ErrUploadExpired, ErrNameTaken,
+   or any failure of UploadReader, whose temp source file is removed.
 ```
 
 ### Upload recovery loop and the W rule
@@ -204,8 +211,9 @@ nodes until it has RF replicas. W defaults to 2 with RF 3
 (`METADATA_MIN_WRITE_REPLICAS`, see metadata.md).
 
 An upload whose file metadata no longer exists (deleted, or its upload
-lease expired) fails with `ErrUploadExpired`; its manifest is deleted,
-since it can never be resumed.
+lease expired) fails with `ErrUploadExpired`, whether `CommitChunk`,
+`ReplacePipelineNode` or `CommitFile` finds it gone; its manifest is
+deleted, since it can never be resumed.
 
 ### Resumable Uploads
 

@@ -21,7 +21,7 @@ import (
 	"github.com/satyam709/distributed-fs/client/internal/service"
 )
 
-// Errors returned by ResumeUpload, for use with errors.Is.
+// Errors returned by the upload methods, for use with errors.Is.
 var (
 	// ErrNoManifest means there is no interrupted upload of the file under
 	// that name to resume.
@@ -32,6 +32,9 @@ var (
 	// ErrUploadExpired means the cluster no longer knows the upload (it
 	// was deleted or its lease expired); start a new upload.
 	ErrUploadExpired = service.ErrUploadExpired
+	// ErrNameTaken, returned by Upload and UploadReader, means another
+	// file already owns the remote name.
+	ErrNameTaken = service.ErrNameTaken
 )
 
 // ProgressInfo carries detailed progress state for a single chunk operation.

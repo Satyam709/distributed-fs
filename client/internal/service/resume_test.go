@@ -267,3 +267,81 @@ func TestUpload_InterruptedLeavesManifest(t *testing.T) {
 	assert.False(t, m.ChunkStatus[m.ChunkIDs[1]])
 	assert.False(t, m.ChunkStatus[m.ChunkIDs[2]])
 }
+
+// Only CommitFile is left and the upload lease expired: CommitFile answers
+// NotFound, which is ErrUploadExpired, so the dead manifest is deleted.
+func TestResume_CommitFileExpired(t *testing.T) {
+	h := newResumeHarness(t, true, 0, 1, 2)
+	h.meta.CommitFileErr = status.Error(codes.NotFound, "file is not being uploaded")
+
+	_, err := h.resume(nil)
+	require.ErrorIs(t, err, ErrUploadExpired)
+	assert.Empty(t, h.storage.WriteCalls)
+	require.Len(t, h.meta.CommitFileCalls, 1)
+	assert.False(t, h.mgr.Exists(h.m.FileID), "an expired upload cannot be resumed")
+}
+
+func TestUpload_CommitFileExpired(t *testing.T) {
+	cfg := testConfig(t)
+	meta := metadataclient.NewMockClient()
+	meta.CommitFileErr = status.Error(codes.NotFound, "file is not being uploaded")
+	mgr := manifest.NewManager(cfg.ManifestDir)
+	svc := NewUploadService(cfg, meta, storageclient.NewMockClient(), mgr)
+	path, _ := createTestFile(t, 3*cfg.ChunkSize)
+
+	res, err := svc.Upload(context.Background(), path, resumeName, nil)
+	require.ErrorIs(t, err, ErrUploadExpired)
+	require.NotNil(t, res)
+	assert.False(t, mgr.Exists(res.FileID), "an expired upload cannot be resumed")
+}
+
+// The first CreateFile was applied but its response was lost in a leader
+// change; the retry answers AlreadyExists for the client's own FileID. The
+// upload confirms the file is its own and still being uploaded (through
+// ReplacePipelineNode, which also learns the quorum) and carries on.
+func TestUpload_CreateFileLostResponse(t *testing.T) {
+	cfg := testConfig(t)
+	meta := metadataclient.NewMockClient()
+	meta.CreateFileErr = status.Error(codes.AlreadyExists, "file id already exists")
+	meta.ReplacementNodes = resumeChain
+	mgr := manifest.NewManager(cfg.ManifestDir)
+	storage := storageclient.NewMockClient()
+	svc := NewUploadService(cfg, meta, storage, mgr)
+	path, _ := createTestFile(t, 3*cfg.ChunkSize)
+
+	res, err := svc.Upload(context.Background(), path, resumeName, nil)
+	require.NoError(t, err)
+
+	require.Len(t, meta.CreateFileCalls, 1)
+	require.NotEmpty(t, meta.ReplacePipelineNodeCalls)
+	assert.Equal(t, res.FileID, meta.ReplacePipelineNodeCalls[0].FileID)
+	assert.Equal(t, 0, meta.ReplacePipelineNodeCalls[0].Count, "the first pick asks for RF nodes")
+	assert.Len(t, storage.WriteCalls, 3)
+	require.Len(t, meta.CommitChunkCalls, 3)
+	require.Len(t, meta.CommitFileCalls, 1)
+	assert.Equal(t, 3, res.ChunksDone)
+	assert.False(t, mgr.Exists(res.FileID))
+}
+
+// AlreadyExists for a name another file owns: metadata has no upload of
+// this FileID, so the upload fails with ErrNameTaken, writes nothing and
+// leaves no manifest behind.
+func TestUpload_CreateFileNameTaken(t *testing.T) {
+	cfg := testConfig(t)
+	meta := metadataclient.NewMockClient()
+	meta.CreateFileErr = status.Error(codes.AlreadyExists, "name already exists")
+	meta.ReplacePipelineNodeErrs = []error{status.Error(codes.NotFound, "chunk not found")}
+	mgr := manifest.NewManager(cfg.ManifestDir)
+	storage := storageclient.NewMockClient()
+	svc := NewUploadService(cfg, meta, storage, mgr)
+	path, _ := createTestFile(t, 3*cfg.ChunkSize)
+
+	_, err := svc.Upload(context.Background(), path, resumeName, nil)
+	require.ErrorIs(t, err, ErrNameTaken)
+	assert.Equal(t, codes.AlreadyExists, status.Code(err))
+	assert.Empty(t, storage.WriteCalls)
+	assert.Empty(t, meta.CommitFileCalls)
+	entries, err := os.ReadDir(cfg.ManifestDir)
+	require.NoError(t, err)
+	assert.Empty(t, entries, "a name collision leaves no manifest")
+}

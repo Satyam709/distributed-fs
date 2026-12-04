@@ -65,7 +65,6 @@ func New(opts ...Option) (*Client, error) {
 	}, nil
 }
 
-/*
 // newFromDeps creates a Client with injected dependencies (for testing).
 func newFromDeps(cfg *dfsclientconfig.Config, meta metadataclient.Client, storage storageclient.Client, mgr *manifest.Manager) *Client {
 	return &Client{
@@ -75,7 +74,6 @@ func newFromDeps(cfg *dfsclientconfig.Config, meta metadataclient.Client, storag
 		manifests: mgr,
 	}
 }
-*/
 
 // Upload uploads a local file at filePath to the distributed FS under remoteName.
 // If progress is non-nil, it is called after each chunk completes or fails.
@@ -156,6 +154,7 @@ func adaptProgress(progress ProgressFunc, totalBytes int64) service.ProgressCall
 //
 // The data is first written to a temporary file (since chunking requires
 // random access), then uploaded normally, and the temp file is cleaned up.
+// A failed UploadReader cannot be resumed and leaves no manifest behind.
 //
 //	result, err := c.UploadReader(ctx, req.Body, req.ContentLength, "upload.bin", nil)
 func (c *Client) UploadReader(ctx context.Context, r io.Reader, size int64, remoteName string, progress ProgressFunc) (*UploadResult, error) {
@@ -178,7 +177,10 @@ func (c *Client) UploadReader(ctx context.Context, r io.Reader, size int64, remo
 	}
 	_ = tmpFile.Close()
 
-	return c.Upload(ctx, tmpPath, remoteName, progress)
+	// The temp file goes away on return, so a failed upload could never be
+	// resumed: UploadTransient deletes its manifest.
+	svc := service.NewUploadService(c.cfg, c.metadata, c.storage, c.manifests)
+	return runUpload(ctx, svc.UploadTransient, tmpPath, remoteName, progress)
 }
 
 // Download downloads a file from the distributed FS to the local outputPath.
