@@ -81,16 +81,22 @@ func (c countingLayer) Dial(addr raft.ServerAddress, timeout time.Duration) (net
 }
 
 // The stream layer wrapper given with WithRaftStreamLayer carries the raft
-// traffic of a 3-node cluster, and WithGRPCServerOptions reaches the gRPC
-// server (the followers' registration calls pass its interceptor).
+// traffic of a 3-node cluster, WithGRPCServerOptions reaches the gRPC
+// server (the followers' registration calls pass its interceptor), and
+// WithGRPCDialOptions reaches the node's own outgoing calls (the same
+// registration calls pass its client interceptor).
 func TestWithRaftStreamLayer_WrapperIsUsed(t *testing.T) {
-	var dials, unary atomic.Int64
+	var dials, unary, outgoing atomic.Int64
 	wrap := func(l raft.StreamLayer) raft.StreamLayer {
 		return countingLayer{StreamLayer: l, dials: &dials}
 	}
 	countUnary := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
 		unary.Add(1)
 		return h(ctx, req)
+	}
+	countOutgoing := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		outgoing.Add(1)
+		return invoker(ctx, method, req, reply, cc, opts...)
 	}
 
 	const n = 3
@@ -117,6 +123,7 @@ func TestWithRaftStreamLayer_WrapperIsUsed(t *testing.T) {
 		app, err := NewMetadataApp(cfg,
 			WithRaftStreamLayer(wrap),
 			WithGRPCServerOptions(grpc.ChainUnaryInterceptor(countUnary)),
+			WithGRPCDialOptions(grpc.WithChainUnaryInterceptor(countOutgoing)),
 		)
 		require.NoError(t, err)
 		apps[i] = app
@@ -141,4 +148,6 @@ func TestWithRaftStreamLayer_WrapperIsUsed(t *testing.T) {
 	assert.Positive(t, dials.Load(), "raft dialled around the wrapper")
 	require.Eventually(t, func() bool { return unary.Load() > 0 },
 		15*time.Second, 20*time.Millisecond, "no unary call passed the server interceptor")
+	require.Eventually(t, func() bool { return outgoing.Load() > 0 },
+		15*time.Second, 20*time.Millisecond, "no outgoing call passed the client interceptor")
 }

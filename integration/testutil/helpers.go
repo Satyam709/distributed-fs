@@ -692,11 +692,7 @@ func StartMultiMetadataCluster(t TB, numNodes int, metaOpts ...MetaOption) *Mult
 // or -1 if there is none.
 func (m *MultiMetaCluster) LeaderIndex() int {
 	for i := range m.Apps {
-		if m.isStopped(i) {
-			continue
-		}
-		leaderAddr := m.Apps[i].LeaderRaftAddr()
-		if leaderAddr != "" && leaderAddr == m.Apps[i].Config.RaftAdvertiseAddr() {
+		if m.IsLeader(i) {
 			return i
 		}
 	}
@@ -716,6 +712,16 @@ func (m *MultiMetaCluster) FollowerIndices() []int {
 	return followers
 }
 
+// IsLeader reports whether node i is running and believes it is the raft
+// leader.
+func (m *MultiMetaCluster) IsLeader(i int) bool {
+	if m.isStopped(i) {
+		return false
+	}
+	leaderAddr := m.Apps[i].LeaderRaftAddr()
+	return leaderAddr != "" && leaderAddr == m.Apps[i].Config.RaftAdvertiseAddr()
+}
+
 func (m *MultiMetaCluster) isStopped(i int) bool {
 	return i < len(m.stopped) && m.stopped[i]
 }
@@ -733,34 +739,23 @@ func (m *MultiMetaCluster) StopMetaNode(i int) {
 
 // RestartMetaNode starts a fresh app for metadata node i, stopping it first
 // if it is running, on the same raft dir, raft address and app options. It
-// rejoins the raft group from its persisted state. Its gRPC address may
-// change: Addrs[i], Conns[i] and Clients[i] are updated.
+// rejoins the raft group from its persisted state. It serves gRPC on its
+// previous address when that is still free, so the seed lists of storage
+// nodes and clients stay valid; otherwise on a new port. Addrs[i], Conns[i]
+// and Clients[i] are updated either way.
 func (m *MultiMetaCluster) RestartMetaNode(t TB, i int) {
 	t.Helper()
 	m.StopMetaNode(i)
 
 	cfg := *m.Apps[i].Config
-	cfg.GRPCAddr = "127.0.0.1:0"
-	var (
-		app *metadata.MetadataApp
-		err error
-	)
-	// The raft port was just released; retry briefly in case the old
-	// listener's close has not settled. The address must not move.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		app, err = metadata.NewMetadataApp(cfg, m.appOpts[i]...)
-		if !errors.Is(err, syscall.EADDRINUSE) || time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
+	prevGRPC := m.Addrs[i]
+	app, err := m.startMetaApp(cfg, prevGRPC, i)
+	if errors.Is(err, syscall.EADDRINUSE) {
+		t.Logf("metadata node %q: gRPC address %s taken, restarting on a new port", cfg.NodeID, prevGRPC)
+		app, err = m.startMetaApp(cfg, "127.0.0.1:0", i)
 	}
 	if err != nil {
 		t.Fatalf("restart metadata node %d: %v", i, err)
-	}
-	if err := app.Run(context.Background()); err != nil {
-		_ = app.Shutdown(context.Background())
-		t.Fatalf("restart metadata node %d: run: %v", i, err)
 	}
 
 	conn, client, err := DialMeta(app.BoundGRPCAddr())
@@ -774,6 +769,32 @@ func (m *MultiMetaCluster) RestartMetaNode(t TB, i int) {
 	t.Logf("metadata node %q restarted: gRPC on %s raft on %s", cfg.NodeID, m.Addrs[i], cfg.RaftAdvertiseAddr())
 }
 
+// startMetaApp builds and runs node i's app from cfg with gRPC on grpcAddr.
+// The raft port and, when grpcAddr names a port, the gRPC port were just
+// released; it retries briefly in case the old listeners' close has not
+// settled, and returns an EADDRINUSE error if a port stays taken. The raft
+// address never moves.
+func (m *MultiMetaCluster) startMetaApp(cfg metadata.NodeConfig, grpcAddr string, i int) (*metadata.MetadataApp, error) {
+	cfg.GRPCAddr = grpcAddr
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		app, err := metadata.NewMetadataApp(cfg, m.appOpts[i]...)
+		if err == nil {
+			if err = app.Run(context.Background()); err != nil {
+				_ = app.Shutdown(context.Background())
+				err = fmt.Errorf("run: %w", err)
+			}
+		}
+		if err == nil {
+			return app, nil
+		}
+		if !errors.Is(err, syscall.EADDRINUSE) || time.Now().After(deadline) {
+			return nil, err
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // FullCluster — N metadata + N storage (for client SDK E2E tests)
 // ---------------------------------------------------------------------------
@@ -783,6 +804,7 @@ type FullCluster struct {
 
 	StorageNodes []*storage.StorageNode
 	StorageAddrs []string
+	storageSpecs []*storageSpec
 	cleanups     []func()
 }
 
@@ -810,7 +832,9 @@ func StartFullClusterWith(t TB, nMeta, nStorage int, o FullClusterOptions) *Full
 
 	logger := logging.NewCLogger()
 	for i := range nStorage {
-		node, addr := startStorageNode(t, i, metaAddrs, logger, nStorage, &fc.cleanups, o.Storage...)
+		spec := &storageSpec{index: i, dir: t.TempDir(), metaAddrs: metaAddrs, rf: nStorage, opts: o.Storage}
+		node, addr := spec.start(t, logger, &fc.cleanups)
+		fc.storageSpecs = append(fc.storageSpecs, spec)
 		fc.StorageNodes = append(fc.StorageNodes, node)
 		fc.StorageAddrs = append(fc.StorageAddrs, addr)
 	}
@@ -831,6 +855,40 @@ func (fc *FullCluster) Shutdown() {
 
 func (fc *FullCluster) MetaAddrs() []string {
 	return fc.MetaCluster.Addrs
+}
+
+// StopStorageNode stops storage node i, keeping its data directory, so
+// RestartStorageNode can bring it back. It does not deregister the node.
+// Stopping a stopped node does nothing.
+func (fc *FullCluster) StopStorageNode(i int) {
+	fc.StorageNodes[i].Stop()
+}
+
+// RestartStorageNode stops storage node i (if still running) and starts it
+// again on the same data directory and options, so it keeps its node ID
+// and chunks. The restarted node listens on a new address; StorageNodes[i]
+// and StorageAddrs[i] are updated to match.
+func (fc *FullCluster) RestartStorageNode(t TB, i int) {
+	t.Helper()
+	fc.StorageNodes[i].Stop()
+	node, addr := fc.storageSpecs[i].restart(t, &fc.cleanups)
+	fc.StorageNodes[i] = node
+	fc.StorageAddrs[i] = addr
+}
+
+// Store returns the disk store of storage node i (its current incarnation).
+func (fc *FullCluster) Store(i int) store.Store {
+	return fc.storageSpecs[i].store
+}
+
+// NodeID returns the node ID of storage node i.
+func (fc *FullCluster) NodeID(i int) string {
+	return fc.storageSpecs[i].nodeID
+}
+
+// StorageDir returns the data directory of storage node i.
+func (fc *FullCluster) StorageDir(i int) string {
+	return fc.storageSpecs[i].dir
 }
 
 // ---------------------------------------------------------------------------

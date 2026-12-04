@@ -35,7 +35,7 @@ const (
 // server, which redirects them to the leader.
 func (a *MetadataApp) registerWithLeaders(ctx context.Context) {
 	rp := retry.Policy{MaxAttempts: 3, Base: 100 * time.Millisecond, Max: time.Second, Multiplier: 2}
-	lc, err := leaderclient.New(ctx, []string{a.selfDialAddr()}, rp)
+	lc, err := leaderclient.New(ctx, []string{a.selfDialAddr()}, rp, a.grpcDialOpts...)
 	if err != nil {
 		a.logger.Error("follower registration disabled: cannot build leader client", err)
 		return

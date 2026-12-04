@@ -62,10 +62,12 @@ type MetadataApp struct {
 	sourcePlacement placement.PlacementStrategy
 	targetPlacement placement.PlacementStrategy
 
-	// wrapStreamLayer and grpcServerOpts are fault-injection hooks (see
-	// WithRaftStreamLayer and WithGRPCServerOptions); unset by default.
+	// wrapStreamLayer, grpcServerOpts and grpcDialOpts are fault-injection
+	// hooks (see WithRaftStreamLayer, WithGRPCServerOptions and
+	// WithGRPCDialOptions); unset by default.
 	wrapStreamLayer StreamLayerWrapper
 	grpcServerOpts  []grpc.ServerOption
+	grpcDialOpts    []grpc.DialOption
 }
 
 type AppOption func(*MetadataApp)
@@ -103,6 +105,15 @@ func WithRaftStreamLayer(w StreamLayerWrapper) AppOption {
 func WithGRPCServerOptions(opts ...grpc.ServerOption) AppOption {
 	return func(a *MetadataApp) {
 		a.grpcServerOpts = append(a.grpcServerOpts, opts...)
+	}
+}
+
+// WithGRPCDialOptions adds gRPC dial options to the node's own outgoing
+// gRPC calls (the follower registration with the leader), for example
+// interceptors used by tests to cut the node off.
+func WithGRPCDialOptions(opts ...grpc.DialOption) AppOption {
+	return func(a *MetadataApp) {
+		a.grpcDialOpts = append(a.grpcDialOpts, opts...)
 	}
 }
 

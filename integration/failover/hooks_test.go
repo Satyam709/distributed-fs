@@ -73,6 +73,7 @@ func TestRestartMetaNode_RejoinsCluster(t *testing.T) {
 	require.GreaterOrEqual(t, leaderIdx, 0, "cluster must have a leader")
 	followerIdx := mc.FollowerIndices()[0]
 	raftAddr := mc.Apps[followerIdx].Config.RaftAdvertiseAddr()
+	grpcAddr := mc.Addrs[followerIdx]
 
 	mc.StopMetaNode(followerIdx)
 
@@ -89,13 +90,15 @@ func TestRestartMetaNode_RejoinsCluster(t *testing.T) {
 	app := mc.Apps[followerIdx]
 	assert.Equal(t, raftAddr, app.Config.RaftAdvertiseAddr(), "raft address changed across the restart")
 	assert.Equal(t, app.BoundGRPCAddr(), mc.Addrs[followerIdx])
+	// Its gRPC port was free again, so seed lists naming it stay valid.
+	assert.Equal(t, grpcAddr, mc.Addrs[followerIdx], "gRPC address changed across the restart")
 
 	require.Eventually(t, func() bool {
 		_, err := app.FSM.GetNode("restart-probe")
 		return err == nil
 	}, 15*time.Second, 50*time.Millisecond, "the restarted follower never applied the leader's write")
 
-	// The restarted node serves on its new address: a follower answers
+	// The restarted node serves again: a follower answers
 	// with a leader redirect (FailedPrecondition), never Unavailable.
 	_, err = mc.Clients[followerIdx].ListFiles(ctx, &pb_meta.ListFilesRequest{})
 	if code := status.Code(err); code != codes.OK && code != codes.FailedPrecondition {
