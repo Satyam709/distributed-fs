@@ -747,7 +747,7 @@ func TestRedirectTrailer_UsesAdvertisedAddrs(t *testing.T) {
 			PeerAddrs:         peers,
 			Bootstrap:         i == 0,
 			ReplicationFactor: 3,
-			MinWriteReplicas:  testutil.LegacyMinWriteReplicas,
+			MinWriteReplicas:  metadata.DefaultMinWriteReplicas,
 			SuspectTimeout:    10 * time.Second,
 			DeadTimeout:       30 * time.Second,
 			WatcherInterval:   5 * time.Second,

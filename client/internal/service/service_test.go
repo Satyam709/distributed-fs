@@ -133,6 +133,25 @@ func TestUpload_HappyPath(t *testing.T) {
 	if len(mockMeta.CommitChunkCalls) != 3 {
 		t.Errorf("CommitChunk called %d times, want 3", len(mockMeta.CommitChunkCalls))
 	}
+	// Each commit carries the chunk's file ID, its size and the confirmed
+	// chain nodes: the writer commits, never the storage node.
+	for _, c := range mockMeta.CommitChunkCalls {
+		if !slices.Contains(mockMeta.CreateFileCalls[0].ChunkIDs, c.ChunkID) {
+			t.Errorf("CommitChunk for unknown chunk %q", c.ChunkID)
+		}
+		if c.FileID != result.FileID {
+			t.Errorf("CommitChunk %s fileID: got %q, want %q", c.ChunkID, c.FileID, result.FileID)
+		}
+		if c.Size != 1024 {
+			t.Errorf("CommitChunk %s size: got %d, want 1024", c.ChunkID, c.Size)
+		}
+		if len(c.NodeIDs) != 3 {
+			t.Errorf("CommitChunk %s confirmed nodes: got %v, want the 3-node chain", c.ChunkID, c.NodeIDs)
+		}
+		if len(c.SHA256) != 32 {
+			t.Errorf("CommitChunk %s checksum: got %d bytes, want 32", c.ChunkID, len(c.SHA256))
+		}
+	}
 
 	// Verify data was stored on every node of each 3-node chain
 	if len(mockStorage.Chunks) != 9 {

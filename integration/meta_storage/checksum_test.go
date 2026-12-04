@@ -57,14 +57,7 @@ func TestCommitFileWithChecksumSucceeds(t *testing.T) {
 
 	// ── 2. Upload chunk ──
 	pl := createResp.Placements[0]
-	primaryClient := testutil.DialStorage(t, pl.Primary.Address)
-	var replicaAddrs []string
-	for _, r := range pl.Replicas {
-		replicaAddrs = append(replicaAddrs, r.Address)
-	}
-	testutil.PutChunkData(t, ctx, primaryClient, chunkID, fileID, payload, replicaAddrs)
-
-	time.Sleep(1 * time.Second) // let CommitChunk propagate
+	testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(pl), fileID, chunkID, payload)
 
 	// ── 3. CommitFile WITH a real checksum ──
 	_, err = tc.MetaC.CommitFile(ctx, &pb_meta.CommitFileRequest{
@@ -102,14 +95,7 @@ func TestCommitFileStoresChecksum(t *testing.T) {
 
 	// ── 2. Upload chunk ──
 	pl := createResp.Placements[0]
-	primaryClient := testutil.DialStorage(t, pl.Primary.Address)
-	var replicaAddrs []string
-	for _, r := range pl.Replicas {
-		replicaAddrs = append(replicaAddrs, r.Address)
-	}
-	testutil.PutChunkData(t, ctx, primaryClient, chunkID, fileID, payload, replicaAddrs)
-
-	time.Sleep(1 * time.Second)
+	testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(pl), fileID, chunkID, payload)
 
 	// ── 3. CommitFile with checksum ──
 	_, err = tc.MetaC.CommitFile(ctx, &pb_meta.CommitFileRequest{

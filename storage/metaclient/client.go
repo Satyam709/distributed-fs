@@ -12,15 +12,15 @@ import (
 )
 
 // StorageMetadataClientInterface is the subset of MetadataServiceClient
-// used by storage nodes (registration, heartbeat, repair reporting, chunk
-// commit, corruption reporting). Both the production LeaderAwareClient-backed implementation
+// used by storage nodes (registration, heartbeat, repair reporting,
+// corruption reporting). Storage nodes never commit chunks: the writer does.
+// Both the production LeaderAwareClient-backed implementation
 // and the in-memory MockMetaForNode satisfy this interface.
 type StorageMetadataClientInterface interface {
 	RegisterNode(ctx context.Context, in *pb_meta.RegisterNodeRequest, opts ...grpc.CallOption) (*pb_meta.RegisterNodeResponse, error)
 	DeregisterNode(ctx context.Context, in *pb_meta.DeregisterNodeRequest, opts ...grpc.CallOption) (*pb_meta.DeregisterNodeResponse, error)
 	Heartbeat(ctx context.Context, in *pb_meta.HeartbeatRequest, opts ...grpc.CallOption) (*pb_meta.HeartbeatResponse, error)
 	ReportRepairResult(ctx context.Context, in *pb_meta.ReportRepairResultRequest, opts ...grpc.CallOption) (*pb_meta.ReportRepairResultResponse, error)
-	CommitChunk(ctx context.Context, in *pb_meta.CommitChunkRequest, opts ...grpc.CallOption) (*pb_meta.CommitChunkResponse, error)
 	ReportCorruption(ctx context.Context, in *pb_meta.ReportCorruptionRequest, opts ...grpc.CallOption) (*pb_meta.ReportCorruptionResponse, error)
 	Close() error
 }
@@ -84,13 +84,6 @@ func (m *StorageMetadataClient) ReportRepairResult(ctx context.Context, in *pb_m
 	return m.metaClient.ReportRepairResult(ctx, in, opts...)
 }
 
-// CommitChunk confirms that a chunk was stored and replicated successfully.
-func (m *StorageMetadataClient) CommitChunk(ctx context.Context, in *pb_meta.CommitChunkRequest, opts ...grpc.CallOption) (*pb_meta.CommitChunkResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, m.timeout)
-	defer cancel()
-	return m.metaClient.CommitChunk(ctx, in, opts...)
-}
-
 // ReportCorruption tells the metadata service that this node's replica of a
 // chunk is corrupt, so it is evicted and re-replicated.
 func (m *StorageMetadataClient) ReportCorruption(ctx context.Context, in *pb_meta.ReportCorruptionRequest, opts ...grpc.CallOption) (*pb_meta.ReportCorruptionResponse, error) {
@@ -124,10 +117,6 @@ func (m *MockMetaForNode) Heartbeat(ctx context.Context, in *pb_meta.HeartbeatRe
 
 func (m *MockMetaForNode) ReportRepairResult(ctx context.Context, in *pb_meta.ReportRepairResultRequest, opts ...grpc.CallOption) (*pb_meta.ReportRepairResultResponse, error) {
 	return &pb_meta.ReportRepairResultResponse{}, nil
-}
-
-func (m *MockMetaForNode) CommitChunk(ctx context.Context, in *pb_meta.CommitChunkRequest, opts ...grpc.CallOption) (*pb_meta.CommitChunkResponse, error) {
-	return &pb_meta.CommitChunkResponse{}, nil
 }
 
 func (m *MockMetaForNode) ReportCorruption(ctx context.Context, in *pb_meta.ReportCorruptionRequest, opts ...grpc.CallOption) (*pb_meta.ReportCorruptionResponse, error) {

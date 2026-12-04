@@ -1,4 +1,4 @@
-// Package replication — ReplicationManager: P2P fanout and repair worker pool.
+// Package replication — ReplicationManager: the repair worker pool.
 package replication
 
 import (
@@ -42,8 +42,8 @@ type Replicator interface {
 	EnqueueRepair(job RepairJob) bool
 }
 
-// ReplicationManager fans out chunk data to replica nodes after a primary write
-// and drains a background repair queue populated by metadata heartbeat responses.
+// ReplicationManager drains a background repair queue populated by metadata
+// heartbeat responses, copying each chunk to its target over WriteChunk.
 type ReplicationManager struct {
 	dialer     *PeerDialer
 	store      store.Store

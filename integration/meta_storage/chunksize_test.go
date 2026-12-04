@@ -46,9 +46,7 @@ func TestChunkSizePersisted(t *testing.T) {
 	})
 	require.NoError(t, err, "CreateFile should succeed")
 
-	primaryClient := testutil.DialStorage(t, createResp.Placements[0].Primary.Address)
-	testutil.PutChunkData(t, ctx, primaryClient, chunkID, fileID, payload, nil)
-	time.Sleep(500 * time.Millisecond)
+	testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(createResp.Placements[0]), fileID, chunkID, payload)
 
 	_, err = tc.MetaC.CommitFile(ctx, &pb_meta.CommitFileRequest{
 		FileId:   fileID,
@@ -93,9 +91,7 @@ func TestChunkSizePersistedDifferentValues(t *testing.T) {
 		})
 		require.NoError(t, err, "CreateFile(%s) should succeed", tt.fileID)
 
-		primaryClient := testutil.DialStorage(t, createResp.Placements[0].Primary.Address)
-		testutil.PutChunkData(t, ctx, primaryClient, tt.fileID+"-chunk-0", tt.fileID, payload, nil)
-		time.Sleep(500 * time.Millisecond)
+		testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(createResp.Placements[0]), tt.fileID, tt.fileID+"-chunk-0", payload)
 
 		_, err = tc.MetaC.CommitFile(ctx, &pb_meta.CommitFileRequest{
 			FileId:   tt.fileID,
@@ -134,9 +130,7 @@ func TestChunkSizeInListFiles(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	primaryClient := testutil.DialStorage(t, createResp.Placements[0].Primary.Address)
-	testutil.PutChunkData(t, ctx, primaryClient, fileID+"-chunk-0", fileID, payload, nil)
-	time.Sleep(500 * time.Millisecond)
+	testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(createResp.Placements[0]), fileID, fileID+"-chunk-0", payload)
 
 	_, err = tc.MetaC.CommitFile(ctx, &pb_meta.CommitFileRequest{
 		FileId:   fileID,
@@ -201,15 +195,8 @@ func TestMultiChunkDownloadOffsetCorrectness(t *testing.T) {
 
 	// ── 2. Upload each chunk ──
 	for i, pl := range createResp.Placements {
-		primaryClient := testutil.DialStorage(t, pl.Primary.Address)
-		var replicaAddrs []string
-		for _, r := range pl.Replicas {
-			replicaAddrs = append(replicaAddrs, r.Address)
-		}
-		testutil.PutChunkData(t, ctx, primaryClient, chunkIDs[i], fileID, payloads[i], replicaAddrs)
+		testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(pl), fileID, chunkIDs[i], payloads[i])
 	}
-
-	time.Sleep(1 * time.Second) // let commits propagate
 
 	// ── 2.5 Commit the file ──
 	_, err = tc.MetaC.CommitFile(ctx, &pb_meta.CommitFileRequest{

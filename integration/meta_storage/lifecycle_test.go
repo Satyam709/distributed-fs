@@ -66,9 +66,10 @@ func twoChunkPayloads(seed string) [][]byte {
 	}
 }
 
-// uploadFile creates fileID as name, uploads each payload as one chunk
-// through its placement's primary, waits until every chunk is committed
-// with a full replica set, and commits the file. Returns the chunk IDs.
+// uploadFile creates fileID as name, writes each payload as one chunk
+// through its placement chain and commits it, waits until every chunk is
+// committed with a full replica set, and commits the file. Returns the
+// chunk IDs.
 func uploadFile(t *testing.T, ctx context.Context, c *testutil.TestCluster, fileID, name string, payloads [][]byte) []string {
 	t.Helper()
 	chunkIDs := make([]string, len(payloads))
@@ -87,11 +88,7 @@ func uploadFile(t *testing.T, ctx context.Context, c *testutil.TestCluster, file
 	require.Len(t, resp.Placements, len(payloads))
 
 	for i, pl := range resp.Placements {
-		var replicaAddrs []string
-		for _, r := range pl.Replicas {
-			replicaAddrs = append(replicaAddrs, r.Address)
-		}
-		testutil.PutChunkData(t, ctx, testutil.DialStorage(t, pl.Primary.Address), chunkIDs[i], fileID, payloads[i], replicaAddrs)
+		testutil.UploadChunkData(t, ctx, c.MetaC, testutil.PlacementChain(pl), fileID, chunkIDs[i], payloads[i])
 	}
 	for _, id := range chunkIDs {
 		waitForReplicas(t, c, id, lifecycleRF)
@@ -256,10 +253,11 @@ func TestAbandonedUpload_Expires(t *testing.T) {
 	assert.Equal(t, codes.NotFound, status.Code(err), "the name is free again")
 }
 
-// TestPutChunkRetryAfterCommit_Succeeds sends the same chunk twice, as a
-// client does when the first attempt's response was lost after the commit.
-// The retry must succeed and leave the chunk intact.
-func TestPutChunkRetryAfterCommit_Succeeds(t *testing.T) {
+// TestWriteChunkRetryAfterCommit_Succeeds writes and commits the same chunk
+// twice, as a client does when the first attempt's response was lost after
+// the commit. The retried write and commit must succeed and leave the chunk
+// intact.
+func TestWriteChunkRetryAfterCommit_Succeeds(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -272,15 +270,12 @@ func TestPutChunkRetryAfterCommit_Succeeds(t *testing.T) {
 	})
 	require.NoError(t, err)
 	pl := resp.Placements[0]
-	var replicaAddrs []string
-	for _, r := range pl.Replicas {
-		replicaAddrs = append(replicaAddrs, r.Address)
-	}
+	chain := testutil.PlacementChain(pl)
 	primary := testutil.DialStorage(t, pl.Primary.Address)
 
-	first := testutil.PutChunkData(t, ctx, primary, chunkID, fileID, payload, replicaAddrs)
+	first := testutil.UploadChunkData(t, ctx, tc.MetaC, chain, fileID, chunkID, payload)
 	waitForReplicas(t, tc, chunkID, len(tc.StorageNodes))
-	second := testutil.PutChunkData(t, ctx, primary, chunkID, fileID, payload, replicaAddrs)
+	second := testutil.UploadChunkData(t, ctx, tc.MetaC, chain, fileID, chunkID, payload)
 	assert.Equal(t, first, second)
 
 	ck, err := tc.MetaApp.FSM.GetChunk(chunkID)

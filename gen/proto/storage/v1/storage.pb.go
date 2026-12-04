@@ -95,158 +95,6 @@ func (WriteStatus) EnumDescriptor() ([]byte, []int) {
 	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{0}
 }
 
-// PutChunkRequest - represents the structure of individual frame of a chunk stream
-type PutChunkRequest struct {
-	state       protoimpl.MessageState `protogen:"open.v1"`
-	ChunkId     string                 `protobuf:"bytes,1,opt,name=chunk_id,json=chunkId,proto3" json:"chunk_id,omitempty"`
-	FileId      string                 `protobuf:"bytes,2,opt,name=file_id,json=fileId,proto3" json:"file_id,omitempty"`
-	ReplicateTo []*NodeInfo            `protobuf:"bytes,3,rep,name=replicate_to,json=replicateTo,proto3" json:"replicate_to,omitempty"`
-	// 32kb frame of 4mb chunk
-	Data []byte `protobuf:"bytes,4,opt,name=data,proto3" json:"data,omitempty"`
-	// Checksum of this frame (SHA256)
-	Checksum []byte `protobuf:"bytes,5,opt,name=checksum,proto3" json:"checksum,omitempty"`
-	// signals the end of the stream
-	IsLast        bool `protobuf:"varint,6,opt,name=is_last,json=isLast,proto3" json:"is_last,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *PutChunkRequest) Reset() {
-	*x = PutChunkRequest{}
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[0]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *PutChunkRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*PutChunkRequest) ProtoMessage() {}
-
-func (x *PutChunkRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[0]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use PutChunkRequest.ProtoReflect.Descriptor instead.
-func (*PutChunkRequest) Descriptor() ([]byte, []int) {
-	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{0}
-}
-
-func (x *PutChunkRequest) GetChunkId() string {
-	if x != nil {
-		return x.ChunkId
-	}
-	return ""
-}
-
-func (x *PutChunkRequest) GetFileId() string {
-	if x != nil {
-		return x.FileId
-	}
-	return ""
-}
-
-func (x *PutChunkRequest) GetReplicateTo() []*NodeInfo {
-	if x != nil {
-		return x.ReplicateTo
-	}
-	return nil
-}
-
-func (x *PutChunkRequest) GetData() []byte {
-	if x != nil {
-		return x.Data
-	}
-	return nil
-}
-
-func (x *PutChunkRequest) GetChecksum() []byte {
-	if x != nil {
-		return x.Checksum
-	}
-	return nil
-}
-
-func (x *PutChunkRequest) GetIsLast() bool {
-	if x != nil {
-		return x.IsLast
-	}
-	return false
-}
-
-// PutChunkResponse - represents the response for a chunk upload frame
-type PutChunkResponse struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// General response
-	Response *Response `protobuf:"bytes,1,opt,name=response,proto3,oneof" json:"response,omitempty"`
-	// Rest of the data
-	ChunkId string `protobuf:"bytes,2,opt,name=chunk_id,json=chunkId,proto3" json:"chunk_id,omitempty"`
-	// 32kb frame of 4mb chunk
-	Checksum      []byte `protobuf:"bytes,3,opt,name=checksum,proto3" json:"checksum,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *PutChunkResponse) Reset() {
-	*x = PutChunkResponse{}
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[1]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *PutChunkResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*PutChunkResponse) ProtoMessage() {}
-
-func (x *PutChunkResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[1]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use PutChunkResponse.ProtoReflect.Descriptor instead.
-func (*PutChunkResponse) Descriptor() ([]byte, []int) {
-	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{1}
-}
-
-func (x *PutChunkResponse) GetResponse() *Response {
-	if x != nil {
-		return x.Response
-	}
-	return nil
-}
-
-func (x *PutChunkResponse) GetChunkId() string {
-	if x != nil {
-		return x.ChunkId
-	}
-	return ""
-}
-
-func (x *PutChunkResponse) GetChecksum() []byte {
-	if x != nil {
-		return x.Checksum
-	}
-	return nil
-}
-
 // Response - general embedded fields present in all server responses
 type Response struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -259,7 +107,7 @@ type Response struct {
 
 func (x *Response) Reset() {
 	*x = Response{}
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[2]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -271,7 +119,7 @@ func (x *Response) String() string {
 func (*Response) ProtoMessage() {}
 
 func (x *Response) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[2]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -284,7 +132,7 @@ func (x *Response) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Response.ProtoReflect.Descriptor instead.
 func (*Response) Descriptor() ([]byte, []int) {
-	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{2}
+	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{0}
 }
 
 func (x *Response) GetCode() int32 {
@@ -318,7 +166,7 @@ type GetChunkRequest struct {
 
 func (x *GetChunkRequest) Reset() {
 	*x = GetChunkRequest{}
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[3]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -330,7 +178,7 @@ func (x *GetChunkRequest) String() string {
 func (*GetChunkRequest) ProtoMessage() {}
 
 func (x *GetChunkRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[3]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -343,7 +191,7 @@ func (x *GetChunkRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetChunkRequest.ProtoReflect.Descriptor instead.
 func (*GetChunkRequest) Descriptor() ([]byte, []int) {
-	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{3}
+	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *GetChunkRequest) GetChunkId() string {
@@ -372,7 +220,7 @@ type GetChunkResponse struct {
 
 func (x *GetChunkResponse) Reset() {
 	*x = GetChunkResponse{}
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[4]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -384,7 +232,7 @@ func (x *GetChunkResponse) String() string {
 func (*GetChunkResponse) ProtoMessage() {}
 
 func (x *GetChunkResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[4]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -397,7 +245,7 @@ func (x *GetChunkResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetChunkResponse.ProtoReflect.Descriptor instead.
 func (*GetChunkResponse) Descriptor() ([]byte, []int) {
-	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{4}
+	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *GetChunkResponse) GetResponse() *Response {
@@ -445,7 +293,7 @@ type DeleteChunkRequest struct {
 
 func (x *DeleteChunkRequest) Reset() {
 	*x = DeleteChunkRequest{}
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[5]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -457,7 +305,7 @@ func (x *DeleteChunkRequest) String() string {
 func (*DeleteChunkRequest) ProtoMessage() {}
 
 func (x *DeleteChunkRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[5]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -470,7 +318,7 @@ func (x *DeleteChunkRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteChunkRequest.ProtoReflect.Descriptor instead.
 func (*DeleteChunkRequest) Descriptor() ([]byte, []int) {
-	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{5}
+	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *DeleteChunkRequest) GetChunkId() string {
@@ -491,7 +339,7 @@ type DeleteChunkResponse struct {
 
 func (x *DeleteChunkResponse) Reset() {
 	*x = DeleteChunkResponse{}
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[6]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -503,7 +351,7 @@ func (x *DeleteChunkResponse) String() string {
 func (*DeleteChunkResponse) ProtoMessage() {}
 
 func (x *DeleteChunkResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[6]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -516,7 +364,7 @@ func (x *DeleteChunkResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteChunkResponse.ProtoReflect.Descriptor instead.
 func (*DeleteChunkResponse) Descriptor() ([]byte, []int) {
-	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{6}
+	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *DeleteChunkResponse) GetResponse() *Response {
@@ -544,7 +392,7 @@ type VerifyChunkRequest struct {
 
 func (x *VerifyChunkRequest) Reset() {
 	*x = VerifyChunkRequest{}
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[7]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -556,7 +404,7 @@ func (x *VerifyChunkRequest) String() string {
 func (*VerifyChunkRequest) ProtoMessage() {}
 
 func (x *VerifyChunkRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[7]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -569,7 +417,7 @@ func (x *VerifyChunkRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VerifyChunkRequest.ProtoReflect.Descriptor instead.
 func (*VerifyChunkRequest) Descriptor() ([]byte, []int) {
-	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{7}
+	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *VerifyChunkRequest) GetChunkId() string {
@@ -597,7 +445,7 @@ type VerifyChunkResponse struct {
 
 func (x *VerifyChunkResponse) Reset() {
 	*x = VerifyChunkResponse{}
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[8]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -609,7 +457,7 @@ func (x *VerifyChunkResponse) String() string {
 func (*VerifyChunkResponse) ProtoMessage() {}
 
 func (x *VerifyChunkResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[8]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -622,7 +470,7 @@ func (x *VerifyChunkResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VerifyChunkResponse.ProtoReflect.Descriptor instead.
 func (*VerifyChunkResponse) Descriptor() ([]byte, []int) {
-	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{8}
+	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *VerifyChunkResponse) GetResponse() *Response {
@@ -650,7 +498,7 @@ type NodeInfo struct {
 
 func (x *NodeInfo) Reset() {
 	*x = NodeInfo{}
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[9]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -662,7 +510,7 @@ func (x *NodeInfo) String() string {
 func (*NodeInfo) ProtoMessage() {}
 
 func (x *NodeInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[9]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -675,7 +523,7 @@ func (x *NodeInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeInfo.ProtoReflect.Descriptor instead.
 func (*NodeInfo) Descriptor() ([]byte, []int) {
-	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{9}
+	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *NodeInfo) GetAddress() string {
@@ -690,157 +538,6 @@ func (x *NodeInfo) GetNodeId() string {
 		return x.NodeId
 	}
 	return ""
-}
-
-// ReplicateChunkRequest - one frame sent from a source storage node to a replica.
-// The first frame carries is_first=true and the chunk_id.
-// Each subsequent frame carries data.
-// The last frame has is_last=true.
-type ReplicateChunkRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ChunkId       string                 `protobuf:"bytes,1,opt,name=chunk_id,json=chunkId,proto3" json:"chunk_id,omitempty"`
-	Offset        int64                  `protobuf:"varint,2,opt,name=offset,proto3" json:"offset,omitempty"`
-	Data          []byte                 `protobuf:"bytes,3,opt,name=data,proto3" json:"data,omitempty"`
-	IsFirst       bool                   `protobuf:"varint,4,opt,name=is_first,json=isFirst,proto3" json:"is_first,omitempty"`
-	IsLast        bool                   `protobuf:"varint,5,opt,name=is_last,json=isLast,proto3" json:"is_last,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ReplicateChunkRequest) Reset() {
-	*x = ReplicateChunkRequest{}
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[10]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ReplicateChunkRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ReplicateChunkRequest) ProtoMessage() {}
-
-func (x *ReplicateChunkRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[10]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ReplicateChunkRequest.ProtoReflect.Descriptor instead.
-func (*ReplicateChunkRequest) Descriptor() ([]byte, []int) {
-	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{10}
-}
-
-func (x *ReplicateChunkRequest) GetChunkId() string {
-	if x != nil {
-		return x.ChunkId
-	}
-	return ""
-}
-
-func (x *ReplicateChunkRequest) GetOffset() int64 {
-	if x != nil {
-		return x.Offset
-	}
-	return 0
-}
-
-func (x *ReplicateChunkRequest) GetData() []byte {
-	if x != nil {
-		return x.Data
-	}
-	return nil
-}
-
-func (x *ReplicateChunkRequest) GetIsFirst() bool {
-	if x != nil {
-		return x.IsFirst
-	}
-	return false
-}
-
-func (x *ReplicateChunkRequest) GetIsLast() bool {
-	if x != nil {
-		return x.IsLast
-	}
-	return false
-}
-
-// ReplicateChunkResponse - sent by the receiving node back to the sender.
-// Per-frame ack (ok=true) provides flow control.
-// The final response (is_final=true) contains the checksum the receiver computed.
-type ReplicateChunkResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Ok            bool                   `protobuf:"varint,1,opt,name=ok,proto3" json:"ok,omitempty"`
-	IsFinal       bool                   `protobuf:"varint,2,opt,name=is_final,json=isFinal,proto3" json:"is_final,omitempty"`
-	ChunkId       string                 `protobuf:"bytes,3,opt,name=chunk_id,json=chunkId,proto3" json:"chunk_id,omitempty"`
-	Checksum      []byte                 `protobuf:"bytes,4,opt,name=checksum,proto3" json:"checksum,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ReplicateChunkResponse) Reset() {
-	*x = ReplicateChunkResponse{}
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[11]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ReplicateChunkResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ReplicateChunkResponse) ProtoMessage() {}
-
-func (x *ReplicateChunkResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[11]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ReplicateChunkResponse.ProtoReflect.Descriptor instead.
-func (*ReplicateChunkResponse) Descriptor() ([]byte, []int) {
-	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{11}
-}
-
-func (x *ReplicateChunkResponse) GetOk() bool {
-	if x != nil {
-		return x.Ok
-	}
-	return false
-}
-
-func (x *ReplicateChunkResponse) GetIsFinal() bool {
-	if x != nil {
-		return x.IsFinal
-	}
-	return false
-}
-
-func (x *ReplicateChunkResponse) GetChunkId() string {
-	if x != nil {
-		return x.ChunkId
-	}
-	return ""
-}
-
-func (x *ReplicateChunkResponse) GetChecksum() []byte {
-	if x != nil {
-		return x.Checksum
-	}
-	return nil
 }
 
 // WritePacket - one message of a WriteChunk stream: the header first, then
@@ -858,7 +555,7 @@ type WritePacket struct {
 
 func (x *WritePacket) Reset() {
 	*x = WritePacket{}
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[12]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -870,7 +567,7 @@ func (x *WritePacket) String() string {
 func (*WritePacket) ProtoMessage() {}
 
 func (x *WritePacket) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[12]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -883,7 +580,7 @@ func (x *WritePacket) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WritePacket.ProtoReflect.Descriptor instead.
 func (*WritePacket) Descriptor() ([]byte, []int) {
-	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{12}
+	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *WritePacket) GetPacket() isWritePacket_Packet {
@@ -944,7 +641,7 @@ type WriteHeader struct {
 
 func (x *WriteHeader) Reset() {
 	*x = WriteHeader{}
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[13]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -956,7 +653,7 @@ func (x *WriteHeader) String() string {
 func (*WriteHeader) ProtoMessage() {}
 
 func (x *WriteHeader) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[13]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -969,7 +666,7 @@ func (x *WriteHeader) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WriteHeader.ProtoReflect.Descriptor instead.
 func (*WriteHeader) Descriptor() ([]byte, []int) {
-	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{13}
+	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *WriteHeader) GetChunkId() string {
@@ -1031,7 +728,7 @@ type DataPacket struct {
 
 func (x *DataPacket) Reset() {
 	*x = DataPacket{}
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[14]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1043,7 +740,7 @@ func (x *DataPacket) String() string {
 func (*DataPacket) ProtoMessage() {}
 
 func (x *DataPacket) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[14]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1056,7 +753,7 @@ func (x *DataPacket) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DataPacket.ProtoReflect.Descriptor instead.
 func (*DataPacket) Descriptor() ([]byte, []int) {
-	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{14}
+	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *DataPacket) GetSeqno() int64 {
@@ -1107,7 +804,7 @@ type WriteAck struct {
 
 func (x *WriteAck) Reset() {
 	*x = WriteAck{}
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[15]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1119,7 +816,7 @@ func (x *WriteAck) String() string {
 func (*WriteAck) ProtoMessage() {}
 
 func (x *WriteAck) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[15]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1132,7 +829,7 @@ func (x *WriteAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WriteAck.ProtoReflect.Descriptor instead.
 func (*WriteAck) Descriptor() ([]byte, []int) {
-	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{15}
+	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *WriteAck) GetSeqno() int64 {
@@ -1163,7 +860,7 @@ type NodeWriteStatus struct {
 
 func (x *NodeWriteStatus) Reset() {
 	*x = NodeWriteStatus{}
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[16]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1175,7 +872,7 @@ func (x *NodeWriteStatus) String() string {
 func (*NodeWriteStatus) ProtoMessage() {}
 
 func (x *NodeWriteStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_storage_v1_storage_proto_msgTypes[16]
+	mi := &file_proto_storage_v1_storage_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1188,7 +885,7 @@ func (x *NodeWriteStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeWriteStatus.ProtoReflect.Descriptor instead.
 func (*NodeWriteStatus) Descriptor() ([]byte, []int) {
-	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{16}
+	return file_proto_storage_v1_storage_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *NodeWriteStatus) GetNodeId() string {
@@ -1223,19 +920,7 @@ var File_proto_storage_v1_storage_proto protoreflect.FileDescriptor
 
 const file_proto_storage_v1_storage_proto_rawDesc = "" +
 	"\n" +
-	"\x1eproto/storage/v1/storage.proto\x12\x10proto.storage.v1\"\xcd\x01\n" +
-	"\x0fPutChunkRequest\x12\x19\n" +
-	"\bchunk_id\x18\x01 \x01(\tR\achunkId\x12\x17\n" +
-	"\afile_id\x18\x02 \x01(\tR\x06fileId\x12=\n" +
-	"\freplicate_to\x18\x03 \x03(\v2\x1a.proto.storage.v1.NodeInfoR\vreplicateTo\x12\x12\n" +
-	"\x04data\x18\x04 \x01(\fR\x04data\x12\x1a\n" +
-	"\bchecksum\x18\x05 \x01(\fR\bchecksum\x12\x17\n" +
-	"\ais_last\x18\x06 \x01(\bR\x06isLast\"\x93\x01\n" +
-	"\x10PutChunkResponse\x12;\n" +
-	"\bresponse\x18\x01 \x01(\v2\x1a.proto.storage.v1.ResponseH\x00R\bresponse\x88\x01\x01\x12\x19\n" +
-	"\bchunk_id\x18\x02 \x01(\tR\achunkId\x12\x1a\n" +
-	"\bchecksum\x18\x03 \x01(\fR\bchecksumB\v\n" +
-	"\t_response\"U\n" +
+	"\x1eproto/storage/v1/storage.proto\x12\x10proto.storage.v1\"U\n" +
 	"\bResponse\x12\x12\n" +
 	"\x04code\x18\x01 \x01(\x05R\x04code\x12\x10\n" +
 	"\x03msg\x18\x02 \x01(\tR\x03msg\x12\x19\n" +
@@ -1265,18 +950,7 @@ const file_proto_storage_v1_storage_proto_rawDesc = "" +
 	"\t_response\"=\n" +
 	"\bNodeInfo\x12\x18\n" +
 	"\aaddress\x18\x01 \x01(\tR\aaddress\x12\x17\n" +
-	"\anode_id\x18\x02 \x01(\tR\x06nodeId\"\x92\x01\n" +
-	"\x15ReplicateChunkRequest\x12\x19\n" +
-	"\bchunk_id\x18\x01 \x01(\tR\achunkId\x12\x16\n" +
-	"\x06offset\x18\x02 \x01(\x03R\x06offset\x12\x12\n" +
-	"\x04data\x18\x03 \x01(\fR\x04data\x12\x19\n" +
-	"\bis_first\x18\x04 \x01(\bR\aisFirst\x12\x17\n" +
-	"\ais_last\x18\x05 \x01(\bR\x06isLast\"z\n" +
-	"\x16ReplicateChunkResponse\x12\x0e\n" +
-	"\x02ok\x18\x01 \x01(\bR\x02ok\x12\x19\n" +
-	"\bis_final\x18\x02 \x01(\bR\aisFinal\x12\x19\n" +
-	"\bchunk_id\x18\x03 \x01(\tR\achunkId\x12\x1a\n" +
-	"\bchecksum\x18\x04 \x01(\fR\bchecksum\"\x84\x01\n" +
+	"\anode_id\x18\x02 \x01(\tR\x06nodeId\"\x84\x01\n" +
 	"\vWritePacket\x127\n" +
 	"\x06header\x18\x01 \x01(\v2\x1d.proto.storage.v1.WriteHeaderH\x00R\x06header\x122\n" +
 	"\x04data\x18\x02 \x01(\v2\x1c.proto.storage.v1.DataPacketH\x00R\x04dataB\b\n" +
@@ -1316,16 +990,13 @@ const file_proto_storage_v1_storage_proto_rawDesc = "" +
 	"\x15WRITE_STATUS_NO_SPACE\x10\x05\x12\x19\n" +
 	"\x15WRITE_STATUS_CONFLICT\x10\x06\x12!\n" +
 	"\x1dWRITE_STATUS_STALE_GENERATION\x10\a\x12\x1c\n" +
-	"\x18WRITE_STATUS_UNREACHABLE\x10\b2\xc1\x03\n" +
+	"\x18WRITE_STATUS_UNREACHABLE\x10\b2\xec\x02\n" +
 	"\x0eStorageService\x12S\n" +
-	"\bPutChunk\x12!.proto.storage.v1.PutChunkRequest\x1a\".proto.storage.v1.PutChunkResponse(\x01\x12S\n" +
 	"\bGetChunk\x12!.proto.storage.v1.GetChunkRequest\x1a\".proto.storage.v1.GetChunkResponse0\x01\x12\\\n" +
 	"\vDeleteChunk\x12$.proto.storage.v1.DeleteChunkRequest\x1a%.proto.storage.v1.DeleteChunkResponse0\x01\x12Z\n" +
 	"\vVerifyChunk\x12$.proto.storage.v1.VerifyChunkRequest\x1a%.proto.storage.v1.VerifyChunkResponse\x12K\n" +
 	"\n" +
-	"WriteChunk\x12\x1d.proto.storage.v1.WritePacket\x1a\x1a.proto.storage.v1.WriteAck(\x010\x012}\n" +
-	"\x12ReplicationService\x12g\n" +
-	"\x0eReplicateChunk\x12'.proto.storage.v1.ReplicateChunkRequest\x1a(.proto.storage.v1.ReplicateChunkResponse(\x010\x01B%Z#github.com/satyam709/gen/pb_storageb\x06proto3"
+	"WriteChunk\x12\x1d.proto.storage.v1.WritePacket\x1a\x1a.proto.storage.v1.WriteAck(\x010\x01B%Z#github.com/satyam709/gen/pb_storageb\x06proto3"
 
 var (
 	file_proto_storage_v1_storage_proto_rawDescOnce sync.Once
@@ -1340,55 +1011,45 @@ func file_proto_storage_v1_storage_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_storage_v1_storage_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_proto_storage_v1_storage_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
+var file_proto_storage_v1_storage_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_proto_storage_v1_storage_proto_goTypes = []any{
-	(WriteStatus)(0),               // 0: proto.storage.v1.WriteStatus
-	(*PutChunkRequest)(nil),        // 1: proto.storage.v1.PutChunkRequest
-	(*PutChunkResponse)(nil),       // 2: proto.storage.v1.PutChunkResponse
-	(*Response)(nil),               // 3: proto.storage.v1.Response
-	(*GetChunkRequest)(nil),        // 4: proto.storage.v1.GetChunkRequest
-	(*GetChunkResponse)(nil),       // 5: proto.storage.v1.GetChunkResponse
-	(*DeleteChunkRequest)(nil),     // 6: proto.storage.v1.DeleteChunkRequest
-	(*DeleteChunkResponse)(nil),    // 7: proto.storage.v1.DeleteChunkResponse
-	(*VerifyChunkRequest)(nil),     // 8: proto.storage.v1.VerifyChunkRequest
-	(*VerifyChunkResponse)(nil),    // 9: proto.storage.v1.VerifyChunkResponse
-	(*NodeInfo)(nil),               // 10: proto.storage.v1.NodeInfo
-	(*ReplicateChunkRequest)(nil),  // 11: proto.storage.v1.ReplicateChunkRequest
-	(*ReplicateChunkResponse)(nil), // 12: proto.storage.v1.ReplicateChunkResponse
-	(*WritePacket)(nil),            // 13: proto.storage.v1.WritePacket
-	(*WriteHeader)(nil),            // 14: proto.storage.v1.WriteHeader
-	(*DataPacket)(nil),             // 15: proto.storage.v1.DataPacket
-	(*WriteAck)(nil),               // 16: proto.storage.v1.WriteAck
-	(*NodeWriteStatus)(nil),        // 17: proto.storage.v1.NodeWriteStatus
+	(WriteStatus)(0),            // 0: proto.storage.v1.WriteStatus
+	(*Response)(nil),            // 1: proto.storage.v1.Response
+	(*GetChunkRequest)(nil),     // 2: proto.storage.v1.GetChunkRequest
+	(*GetChunkResponse)(nil),    // 3: proto.storage.v1.GetChunkResponse
+	(*DeleteChunkRequest)(nil),  // 4: proto.storage.v1.DeleteChunkRequest
+	(*DeleteChunkResponse)(nil), // 5: proto.storage.v1.DeleteChunkResponse
+	(*VerifyChunkRequest)(nil),  // 6: proto.storage.v1.VerifyChunkRequest
+	(*VerifyChunkResponse)(nil), // 7: proto.storage.v1.VerifyChunkResponse
+	(*NodeInfo)(nil),            // 8: proto.storage.v1.NodeInfo
+	(*WritePacket)(nil),         // 9: proto.storage.v1.WritePacket
+	(*WriteHeader)(nil),         // 10: proto.storage.v1.WriteHeader
+	(*DataPacket)(nil),          // 11: proto.storage.v1.DataPacket
+	(*WriteAck)(nil),            // 12: proto.storage.v1.WriteAck
+	(*NodeWriteStatus)(nil),     // 13: proto.storage.v1.NodeWriteStatus
 }
 var file_proto_storage_v1_storage_proto_depIdxs = []int32{
-	10, // 0: proto.storage.v1.PutChunkRequest.replicate_to:type_name -> proto.storage.v1.NodeInfo
-	3,  // 1: proto.storage.v1.PutChunkResponse.response:type_name -> proto.storage.v1.Response
-	3,  // 2: proto.storage.v1.GetChunkResponse.response:type_name -> proto.storage.v1.Response
-	3,  // 3: proto.storage.v1.DeleteChunkResponse.response:type_name -> proto.storage.v1.Response
-	3,  // 4: proto.storage.v1.VerifyChunkResponse.response:type_name -> proto.storage.v1.Response
-	14, // 5: proto.storage.v1.WritePacket.header:type_name -> proto.storage.v1.WriteHeader
-	15, // 6: proto.storage.v1.WritePacket.data:type_name -> proto.storage.v1.DataPacket
-	10, // 7: proto.storage.v1.WriteHeader.downstream:type_name -> proto.storage.v1.NodeInfo
-	17, // 8: proto.storage.v1.WriteAck.statuses:type_name -> proto.storage.v1.NodeWriteStatus
-	0,  // 9: proto.storage.v1.NodeWriteStatus.code:type_name -> proto.storage.v1.WriteStatus
-	1,  // 10: proto.storage.v1.StorageService.PutChunk:input_type -> proto.storage.v1.PutChunkRequest
-	4,  // 11: proto.storage.v1.StorageService.GetChunk:input_type -> proto.storage.v1.GetChunkRequest
-	6,  // 12: proto.storage.v1.StorageService.DeleteChunk:input_type -> proto.storage.v1.DeleteChunkRequest
-	8,  // 13: proto.storage.v1.StorageService.VerifyChunk:input_type -> proto.storage.v1.VerifyChunkRequest
-	13, // 14: proto.storage.v1.StorageService.WriteChunk:input_type -> proto.storage.v1.WritePacket
-	11, // 15: proto.storage.v1.ReplicationService.ReplicateChunk:input_type -> proto.storage.v1.ReplicateChunkRequest
-	2,  // 16: proto.storage.v1.StorageService.PutChunk:output_type -> proto.storage.v1.PutChunkResponse
-	5,  // 17: proto.storage.v1.StorageService.GetChunk:output_type -> proto.storage.v1.GetChunkResponse
-	7,  // 18: proto.storage.v1.StorageService.DeleteChunk:output_type -> proto.storage.v1.DeleteChunkResponse
-	9,  // 19: proto.storage.v1.StorageService.VerifyChunk:output_type -> proto.storage.v1.VerifyChunkResponse
-	16, // 20: proto.storage.v1.StorageService.WriteChunk:output_type -> proto.storage.v1.WriteAck
-	12, // 21: proto.storage.v1.ReplicationService.ReplicateChunk:output_type -> proto.storage.v1.ReplicateChunkResponse
-	16, // [16:22] is the sub-list for method output_type
-	10, // [10:16] is the sub-list for method input_type
-	10, // [10:10] is the sub-list for extension type_name
-	10, // [10:10] is the sub-list for extension extendee
-	0,  // [0:10] is the sub-list for field type_name
+	1,  // 0: proto.storage.v1.GetChunkResponse.response:type_name -> proto.storage.v1.Response
+	1,  // 1: proto.storage.v1.DeleteChunkResponse.response:type_name -> proto.storage.v1.Response
+	1,  // 2: proto.storage.v1.VerifyChunkResponse.response:type_name -> proto.storage.v1.Response
+	10, // 3: proto.storage.v1.WritePacket.header:type_name -> proto.storage.v1.WriteHeader
+	11, // 4: proto.storage.v1.WritePacket.data:type_name -> proto.storage.v1.DataPacket
+	8,  // 5: proto.storage.v1.WriteHeader.downstream:type_name -> proto.storage.v1.NodeInfo
+	13, // 6: proto.storage.v1.WriteAck.statuses:type_name -> proto.storage.v1.NodeWriteStatus
+	0,  // 7: proto.storage.v1.NodeWriteStatus.code:type_name -> proto.storage.v1.WriteStatus
+	2,  // 8: proto.storage.v1.StorageService.GetChunk:input_type -> proto.storage.v1.GetChunkRequest
+	4,  // 9: proto.storage.v1.StorageService.DeleteChunk:input_type -> proto.storage.v1.DeleteChunkRequest
+	6,  // 10: proto.storage.v1.StorageService.VerifyChunk:input_type -> proto.storage.v1.VerifyChunkRequest
+	9,  // 11: proto.storage.v1.StorageService.WriteChunk:input_type -> proto.storage.v1.WritePacket
+	3,  // 12: proto.storage.v1.StorageService.GetChunk:output_type -> proto.storage.v1.GetChunkResponse
+	5,  // 13: proto.storage.v1.StorageService.DeleteChunk:output_type -> proto.storage.v1.DeleteChunkResponse
+	7,  // 14: proto.storage.v1.StorageService.VerifyChunk:output_type -> proto.storage.v1.VerifyChunkResponse
+	12, // 15: proto.storage.v1.StorageService.WriteChunk:output_type -> proto.storage.v1.WriteAck
+	12, // [12:16] is the sub-list for method output_type
+	8,  // [8:12] is the sub-list for method input_type
+	8,  // [8:8] is the sub-list for extension type_name
+	8,  // [8:8] is the sub-list for extension extendee
+	0,  // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_proto_storage_v1_storage_proto_init() }
@@ -1396,12 +1057,11 @@ func file_proto_storage_v1_storage_proto_init() {
 	if File_proto_storage_v1_storage_proto != nil {
 		return
 	}
-	file_proto_storage_v1_storage_proto_msgTypes[1].OneofWrappers = []any{}
+	file_proto_storage_v1_storage_proto_msgTypes[0].OneofWrappers = []any{}
 	file_proto_storage_v1_storage_proto_msgTypes[2].OneofWrappers = []any{}
 	file_proto_storage_v1_storage_proto_msgTypes[4].OneofWrappers = []any{}
 	file_proto_storage_v1_storage_proto_msgTypes[6].OneofWrappers = []any{}
-	file_proto_storage_v1_storage_proto_msgTypes[8].OneofWrappers = []any{}
-	file_proto_storage_v1_storage_proto_msgTypes[12].OneofWrappers = []any{
+	file_proto_storage_v1_storage_proto_msgTypes[8].OneofWrappers = []any{
 		(*WritePacket_Header)(nil),
 		(*WritePacket_Data)(nil),
 	}
@@ -1411,9 +1071,9 @@ func file_proto_storage_v1_storage_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_storage_v1_storage_proto_rawDesc), len(file_proto_storage_v1_storage_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   17,
+			NumMessages:   13,
 			NumExtensions: 0,
-			NumServices:   2,
+			NumServices:   1,
 		},
 		GoTypes:           file_proto_storage_v1_storage_proto_goTypes,
 		DependencyIndexes: file_proto_storage_v1_storage_proto_depIdxs,

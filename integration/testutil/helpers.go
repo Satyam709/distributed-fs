@@ -59,6 +59,7 @@ import (
 	pb_meta "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	pb_storage "github.com/satyam709/distributed-fs/gen/proto/storage/v1"
 	"github.com/satyam709/distributed-fs/internal/logging"
+	"github.com/satyam709/distributed-fs/internal/pipeline"
 	"github.com/satyam709/distributed-fs/internal/retry"
 	"github.com/satyam709/distributed-fs/metadata"
 	"github.com/satyam709/distributed-fs/storage"
@@ -110,11 +111,6 @@ const (
 	testRepairRescanInterval = 5 * time.Second
 )
 
-// LegacyMinWriteReplicas is the write quorum of test clusters. The tests
-// still upload through PutChunk, whose primary may commit a chunk on itself
-// alone, so the quorum stays 1 until they move to the write pipeline.
-const LegacyMinWriteReplicas = 1
-
 // MetaOption adjusts a metadata node's config before the node is built.
 type MetaOption func(*metadata.NodeConfig)
 
@@ -165,7 +161,6 @@ type TestCluster struct {
 	StorageAddrs []string
 	StorageConns []*grpc.ClientConn
 	StorageCs    []pb_storage.StorageServiceClient
-	ReplCs       []pb_storage.ReplicationServiceClient
 
 	storageSpecs []*storageSpec
 	cleanups     []func()
@@ -184,7 +179,7 @@ func StartTestCluster(t TB, numStorage int) *TestCluster {
 		RaftDir:           raftDir,
 		Bootstrap:         true,
 		ReplicationFactor: numStorage,
-		MinWriteReplicas:  LegacyMinWriteReplicas,
+		MinWriteReplicas:  metadata.DefaultMinWriteReplicas,
 		SuspectTimeout:    3 * time.Second,
 		DeadTimeout:       6 * time.Second,
 		WatcherInterval:   1 * time.Second,
@@ -251,7 +246,6 @@ func StartTestClusterWith(t TB, numStorage int, metaCfg metadata.NodeConfig, sto
 		c.StorageAddrs = append(c.StorageAddrs, addr)
 		c.StorageConns = append(c.StorageConns, conn)
 		c.StorageCs = append(c.StorageCs, pb_storage.NewStorageServiceClient(conn))
-		c.ReplCs = append(c.ReplCs, pb_storage.NewReplicationServiceClient(conn))
 	}
 
 	time.Sleep(500 * time.Millisecond)
@@ -276,7 +270,6 @@ func (c *TestCluster) RestartStorageNode(t TB, i int) {
 	c.StorageAddrs[i] = addr
 	c.StorageConns[i] = conn
 	c.StorageCs[i] = pb_storage.NewStorageServiceClient(conn)
-	c.ReplCs[i] = pb_storage.NewReplicationServiceClient(conn)
 }
 
 func (c *TestCluster) Shutdown() {
@@ -356,7 +349,7 @@ func StartMultiMetadataCluster(t TB, numNodes int, metaOpts ...MetaOption) *Mult
 			PeerAddrs:         peers,
 			Bootstrap:         i == 0,
 			ReplicationFactor: 3,
-			MinWriteReplicas:  LegacyMinWriteReplicas,
+			MinWriteReplicas:  metadata.DefaultMinWriteReplicas,
 			SuspectTimeout:    10 * time.Second,
 			DeadTimeout:       30 * time.Second,
 			WatcherInterval:   5 * time.Second,
@@ -632,42 +625,71 @@ func DialStorage(t *testing.T, addr string) pb_storage.StorageServiceClient {
 	return pb_storage.NewStorageServiceClient(conn)
 }
 
-func PutChunkData(t *testing.T, ctx context.Context, client pb_storage.StorageServiceClient,
-	chunkID, fileID string, data []byte, replicaAddrs []string,
-) []byte {
+// WriteChunkData writes data as chunkID of fileID through chain with the
+// WriteChunk pipeline, starting at chain[0]. It fails the test unless every
+// node of the chain confirms the chunk, and returns the chunk's SHA-256.
+// The chunk is not committed: follow with CommitChunkData.
+func WriteChunkData(t *testing.T, ctx context.Context, chain []pipeline.Node, fileID, chunkID string, data []byte) []byte {
 	t.Helper()
-	stream, err := client.PutChunk(ctx)
+	if len(chain) == 0 {
+		t.Fatalf("WriteChunkData %s: empty chain", chunkID)
+	}
+	client := DialStorage(t, chain[0].Addr)
+	sum := sha256.Sum256(data)
+	h := pipeline.Header{ChunkID: chunkID, FileID: fileID, Generation: 1, Size: int64(len(data)), SHA256: sum[:]}
+	res, err := pipeline.Send(ctx, client, chain, h, pipeline.BytesSource(data), pipeline.Options{})
 	if err != nil {
-		t.Fatalf("PutChunk open stream: %v", err)
+		t.Fatalf("WriteChunkData %s: %v", chunkID, err)
 	}
-
-	checksum := sha256.Sum256(data)
-
-	var replicas []*pb_storage.NodeInfo
-	for _, addr := range replicaAddrs {
-		replicas = append(replicas, &pb_storage.NodeInfo{Address: addr})
+	if got := res.Confirmed(sum[:]); len(got) != len(chain) {
+		t.Fatalf("WriteChunkData %s: %d of %d nodes confirmed: %v", chunkID, len(got), len(chain), res.Err())
 	}
+	return sum[:]
+}
 
-	err = stream.Send(&pb_storage.PutChunkRequest{
-		ChunkId:     chunkID,
-		FileId:      fileID,
-		Data:        data,
-		Checksum:    checksum[:],
-		IsLast:      true,
-		ReplicateTo: replicas,
+// CommitChunkData commits chunkID of fileID on nodeIDs, the nodes that
+// confirmed its write, and fails the test on any error.
+func CommitChunkData(t *testing.T, ctx context.Context, meta pb_meta.MetadataServiceClient, fileID, chunkID string, nodeIDs []string, sha []byte, size int64) {
+	t.Helper()
+	_, err := meta.CommitChunk(ctx, &pb_meta.CommitChunkRequest{
+		ChunkId:        chunkID,
+		FileId:         fileID,
+		ConfirmedNodes: nodeIDs,
+		Checksum:       sha,
+		Size:           size,
 	})
 	if err != nil {
-		t.Fatalf("PutChunk send: %v", err)
+		t.Fatalf("CommitChunk %s on %v: %v", chunkID, nodeIDs, err)
 	}
+}
 
-	resp, err := stream.CloseAndRecv()
-	if err != nil {
-		t.Fatalf("PutChunk close: %v", err)
+// PlacementChain returns the write chain of a placement: its primary, then
+// its replicas.
+func PlacementChain(pl *pb_meta.ChunkPlacement) []pipeline.Node {
+	chain := []pipeline.Node{{ID: pl.GetPrimary().GetNodeId(), Addr: pl.GetPrimary().GetAddress()}}
+	for _, r := range pl.GetReplicas() {
+		chain = append(chain, pipeline.Node{ID: r.GetNodeId(), Addr: r.GetAddress()})
 	}
-	if resp.Response.Code != 200 {
-		t.Fatalf("PutChunk unexpected code: %d %s", resp.Response.Code, resp.Response.Msg)
+	return chain
+}
+
+// NodeIDs returns the IDs of chain's nodes, in order.
+func NodeIDs(chain []pipeline.Node) []string {
+	ids := make([]string, len(chain))
+	for i, n := range chain {
+		ids[i] = n.ID
 	}
-	return checksum[:]
+	return ids
+}
+
+// UploadChunkData writes data through chain (see WriteChunkData) and commits
+// it with every chain node confirmed, as a client does. It returns the
+// chunk's SHA-256.
+func UploadChunkData(t *testing.T, ctx context.Context, meta pb_meta.MetadataServiceClient, chain []pipeline.Node, fileID, chunkID string, data []byte) []byte {
+	t.Helper()
+	sha := WriteChunkData(t, ctx, chain, fileID, chunkID, data)
+	CommitChunkData(t, ctx, meta, fileID, chunkID, NodeIDs(chain), sha, int64(len(data)))
+	return sha
 }
 
 // BuildMetaConfig creates a metadata NodeConfig with the given parameters,
@@ -682,7 +704,7 @@ func BuildMetaConfig(nodeID, raftAddr, raftDir string, bootstrap bool, replicati
 		RaftDir:           raftDir,
 		Bootstrap:         bootstrap,
 		ReplicationFactor: replicationFactor,
-		MinWriteReplicas:  LegacyMinWriteReplicas,
+		MinWriteReplicas:  metadata.DefaultMinWriteReplicas,
 		SuspectTimeout:    suspectTimeout,
 		DeadTimeout:       deadTimeout,
 		WatcherInterval:   watcherInterval,
@@ -731,14 +753,15 @@ func StartStorageNodeAt(t TB, i int, metaAddrs []string, replicationFactor int, 
 	return startStorageNode(t, i, metaAddrs, logger, replicationFactor, cleanups, opts...)
 }
 
-// DialStorageFull dials a storage node and returns connection, storage client, and replication client.
-func DialStorageFull(addr string) (*grpc.ClientConn, pb_storage.StorageServiceClient, pb_storage.ReplicationServiceClient) {
+// DialStorageFull dials a storage node and returns the connection and a
+// storage client.
+func DialStorageFull(addr string) (*grpc.ClientConn, pb_storage.StorageServiceClient) {
 	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
 	conn, err := grpc.NewClient(addr, opts...)
 	if err != nil {
 		panic(fmt.Sprintf("dial storage %s: %v", addr, err))
 	}
-	return conn, pb_storage.NewStorageServiceClient(conn), pb_storage.NewReplicationServiceClient(conn)
+	return conn, pb_storage.NewStorageServiceClient(conn)
 }
 
 func GetChunkData(t *testing.T, ctx context.Context, client pb_storage.StorageServiceClient, chunkID string) []byte {

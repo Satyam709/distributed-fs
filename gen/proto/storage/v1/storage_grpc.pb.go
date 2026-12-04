@@ -19,7 +19,6 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	StorageService_PutChunk_FullMethodName    = "/proto.storage.v1.StorageService/PutChunk"
 	StorageService_GetChunk_FullMethodName    = "/proto.storage.v1.StorageService/GetChunk"
 	StorageService_DeleteChunk_FullMethodName = "/proto.storage.v1.StorageService/DeleteChunk"
 	StorageService_VerifyChunk_FullMethodName = "/proto.storage.v1.StorageService/VerifyChunk"
@@ -32,8 +31,6 @@ const (
 //
 // StorageService (clients → storage nodes)
 type StorageServiceClient interface {
-	// stream client -> node
-	PutChunk(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[PutChunkRequest, PutChunkResponse], error)
 	// streams the requested chunk to the client
 	GetChunk(ctx context.Context, in *GetChunkRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetChunkResponse], error)
 	DeleteChunk(ctx context.Context, in *DeleteChunkRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[DeleteChunkResponse], error)
@@ -53,22 +50,9 @@ func NewStorageServiceClient(cc grpc.ClientConnInterface) StorageServiceClient {
 	return &storageServiceClient{cc}
 }
 
-func (c *storageServiceClient) PutChunk(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[PutChunkRequest, PutChunkResponse], error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &StorageService_ServiceDesc.Streams[0], StorageService_PutChunk_FullMethodName, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	x := &grpc.GenericClientStream[PutChunkRequest, PutChunkResponse]{ClientStream: stream}
-	return x, nil
-}
-
-// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type StorageService_PutChunkClient = grpc.ClientStreamingClient[PutChunkRequest, PutChunkResponse]
-
 func (c *storageServiceClient) GetChunk(ctx context.Context, in *GetChunkRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetChunkResponse], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &StorageService_ServiceDesc.Streams[1], StorageService_GetChunk_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &StorageService_ServiceDesc.Streams[0], StorageService_GetChunk_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -87,7 +71,7 @@ type StorageService_GetChunkClient = grpc.ServerStreamingClient[GetChunkResponse
 
 func (c *storageServiceClient) DeleteChunk(ctx context.Context, in *DeleteChunkRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[DeleteChunkResponse], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &StorageService_ServiceDesc.Streams[2], StorageService_DeleteChunk_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &StorageService_ServiceDesc.Streams[1], StorageService_DeleteChunk_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +100,7 @@ func (c *storageServiceClient) VerifyChunk(ctx context.Context, in *VerifyChunkR
 
 func (c *storageServiceClient) WriteChunk(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[WritePacket, WriteAck], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &StorageService_ServiceDesc.Streams[3], StorageService_WriteChunk_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &StorageService_ServiceDesc.Streams[2], StorageService_WriteChunk_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -133,8 +117,6 @@ type StorageService_WriteChunkClient = grpc.BidiStreamingClient[WritePacket, Wri
 //
 // StorageService (clients → storage nodes)
 type StorageServiceServer interface {
-	// stream client -> node
-	PutChunk(grpc.ClientStreamingServer[PutChunkRequest, PutChunkResponse]) error
 	// streams the requested chunk to the client
 	GetChunk(*GetChunkRequest, grpc.ServerStreamingServer[GetChunkResponse]) error
 	DeleteChunk(*DeleteChunkRequest, grpc.ServerStreamingServer[DeleteChunkResponse]) error
@@ -154,9 +136,6 @@ type StorageServiceServer interface {
 // pointer dereference when methods are called.
 type UnimplementedStorageServiceServer struct{}
 
-func (UnimplementedStorageServiceServer) PutChunk(grpc.ClientStreamingServer[PutChunkRequest, PutChunkResponse]) error {
-	return status.Error(codes.Unimplemented, "method PutChunk not implemented")
-}
 func (UnimplementedStorageServiceServer) GetChunk(*GetChunkRequest, grpc.ServerStreamingServer[GetChunkResponse]) error {
 	return status.Error(codes.Unimplemented, "method GetChunk not implemented")
 }
@@ -189,13 +168,6 @@ func RegisterStorageServiceServer(s grpc.ServiceRegistrar, srv StorageServiceSer
 	}
 	s.RegisterService(&StorageService_ServiceDesc, srv)
 }
-
-func _StorageService_PutChunk_Handler(srv interface{}, stream grpc.ServerStream) error {
-	return srv.(StorageServiceServer).PutChunk(&grpc.GenericServerStream[PutChunkRequest, PutChunkResponse]{ServerStream: stream})
-}
-
-// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type StorageService_PutChunkServer = grpc.ClientStreamingServer[PutChunkRequest, PutChunkResponse]
 
 func _StorageService_GetChunk_Handler(srv interface{}, stream grpc.ServerStream) error {
 	m := new(GetChunkRequest)
@@ -258,11 +230,6 @@ var StorageService_ServiceDesc = grpc.ServiceDesc{
 	},
 	Streams: []grpc.StreamDesc{
 		{
-			StreamName:    "PutChunk",
-			Handler:       _StorageService_PutChunk_Handler,
-			ClientStreams: true,
-		},
-		{
 			StreamName:    "GetChunk",
 			Handler:       _StorageService_GetChunk_Handler,
 			ServerStreams: true,
@@ -275,112 +242,6 @@ var StorageService_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "WriteChunk",
 			Handler:       _StorageService_WriteChunk_Handler,
-			ServerStreams: true,
-			ClientStreams: true,
-		},
-	},
-	Metadata: "proto/storage/v1/storage.proto",
-}
-
-const (
-	ReplicationService_ReplicateChunk_FullMethodName = "/proto.storage.v1.ReplicationService/ReplicateChunk"
-)
-
-// ReplicationServiceClient is the client API for ReplicationService service.
-//
-// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
-//
-// ReplicationService (storage node → storage node, internal only)
-type ReplicationServiceClient interface {
-	// Bidirectional stream for P2P chunk replication.
-	// Receiver acks each frame for flow control; sender slows if receiver is overwhelmed.
-	// Final response carries the checksum the receiver computed.
-	ReplicateChunk(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[ReplicateChunkRequest, ReplicateChunkResponse], error)
-}
-
-type replicationServiceClient struct {
-	cc grpc.ClientConnInterface
-}
-
-func NewReplicationServiceClient(cc grpc.ClientConnInterface) ReplicationServiceClient {
-	return &replicationServiceClient{cc}
-}
-
-func (c *replicationServiceClient) ReplicateChunk(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[ReplicateChunkRequest, ReplicateChunkResponse], error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &ReplicationService_ServiceDesc.Streams[0], ReplicationService_ReplicateChunk_FullMethodName, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	x := &grpc.GenericClientStream[ReplicateChunkRequest, ReplicateChunkResponse]{ClientStream: stream}
-	return x, nil
-}
-
-// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type ReplicationService_ReplicateChunkClient = grpc.BidiStreamingClient[ReplicateChunkRequest, ReplicateChunkResponse]
-
-// ReplicationServiceServer is the server API for ReplicationService service.
-// All implementations must embed UnimplementedReplicationServiceServer
-// for forward compatibility.
-//
-// ReplicationService (storage node → storage node, internal only)
-type ReplicationServiceServer interface {
-	// Bidirectional stream for P2P chunk replication.
-	// Receiver acks each frame for flow control; sender slows if receiver is overwhelmed.
-	// Final response carries the checksum the receiver computed.
-	ReplicateChunk(grpc.BidiStreamingServer[ReplicateChunkRequest, ReplicateChunkResponse]) error
-	mustEmbedUnimplementedReplicationServiceServer()
-}
-
-// UnimplementedReplicationServiceServer must be embedded to have
-// forward compatible implementations.
-//
-// NOTE: this should be embedded by value instead of pointer to avoid a nil
-// pointer dereference when methods are called.
-type UnimplementedReplicationServiceServer struct{}
-
-func (UnimplementedReplicationServiceServer) ReplicateChunk(grpc.BidiStreamingServer[ReplicateChunkRequest, ReplicateChunkResponse]) error {
-	return status.Error(codes.Unimplemented, "method ReplicateChunk not implemented")
-}
-func (UnimplementedReplicationServiceServer) mustEmbedUnimplementedReplicationServiceServer() {}
-func (UnimplementedReplicationServiceServer) testEmbeddedByValue()                            {}
-
-// UnsafeReplicationServiceServer may be embedded to opt out of forward compatibility for this service.
-// Use of this interface is not recommended, as added methods to ReplicationServiceServer will
-// result in compilation errors.
-type UnsafeReplicationServiceServer interface {
-	mustEmbedUnimplementedReplicationServiceServer()
-}
-
-func RegisterReplicationServiceServer(s grpc.ServiceRegistrar, srv ReplicationServiceServer) {
-	// If the following call panics, it indicates UnimplementedReplicationServiceServer was
-	// embedded by pointer and is nil.  This will cause panics if an
-	// unimplemented method is ever invoked, so we test this at initialization
-	// time to prevent it from happening at runtime later due to I/O.
-	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
-		t.testEmbeddedByValue()
-	}
-	s.RegisterService(&ReplicationService_ServiceDesc, srv)
-}
-
-func _ReplicationService_ReplicateChunk_Handler(srv interface{}, stream grpc.ServerStream) error {
-	return srv.(ReplicationServiceServer).ReplicateChunk(&grpc.GenericServerStream[ReplicateChunkRequest, ReplicateChunkResponse]{ServerStream: stream})
-}
-
-// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type ReplicationService_ReplicateChunkServer = grpc.BidiStreamingServer[ReplicateChunkRequest, ReplicateChunkResponse]
-
-// ReplicationService_ServiceDesc is the grpc.ServiceDesc for ReplicationService service.
-// It's only intended for direct use with grpc.RegisterService,
-// and not to be introspected or modified (even as a copy)
-var ReplicationService_ServiceDesc = grpc.ServiceDesc{
-	ServiceName: "proto.storage.v1.ReplicationService",
-	HandlerType: (*ReplicationServiceServer)(nil),
-	Methods:     []grpc.MethodDesc{},
-	Streams: []grpc.StreamDesc{
-		{
-			StreamName:    "ReplicateChunk",
-			Handler:       _ReplicationService_ReplicateChunk_Handler,
 			ServerStreams: true,
 			ClientStreams: true,
 		},

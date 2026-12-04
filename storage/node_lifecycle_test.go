@@ -52,8 +52,8 @@ func TestStorageNode_StopCancelsRPCsAfterShutdownTimeout(t *testing.T) {
 	conn, err := grpc.NewClient(node.BoundAddr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
-	// An upload stream that never finishes would hold GracefulStop forever.
-	_, err = pb_storage.NewStorageServiceClient(conn).PutChunk(context.Background())
+	// A write stream that never finishes would hold GracefulStop forever.
+	_, err = pb_storage.NewStorageServiceClient(conn).WriteChunk(context.Background())
 	require.NoError(t, err)
 	time.Sleep(50 * time.Millisecond) // let the stream reach the handler
 

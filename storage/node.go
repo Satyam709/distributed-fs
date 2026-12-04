@@ -35,9 +35,8 @@ const (
 )
 
 // StorageNode is the top-level runtime for a storage service instance.
-// It owns the gRPC server lifecycle and wires the StorageService,
-// ReplicationService, PeerDialer, pipeline Stage and Replication Manager
-// together.
+// It owns the gRPC server lifecycle and wires the StorageService, PeerDialer,
+// pipeline Stage and Replication Manager together.
 type StorageNode struct {
 	config             StorageNodeConfig
 	logger             *logging.CLogger
@@ -182,17 +181,11 @@ func (s *StorageNode) Start() (err error) {
 	// 2. Wire gRPC services.
 	s.grpcServer = grpc.NewServer(serverOptions(s.config)...)
 
-	storageServer, err := server.NewStorageServerHandler(s.store, s.logger, s.metaClient, s.config.NodeID, s.stage, s.replicationManager)
+	storageServer, err := server.NewStorageServerHandler(s.store, s.logger, s.metaClient, s.config.NodeID, s.stage)
 	if err != nil {
 		return err
 	}
 	pb_storage.RegisterStorageServiceServer(s.grpcServer, storageServer)
-
-	replServer, err := server.NewReplicationServerHandler(s.store, s.logger)
-	if err != nil {
-		return err
-	}
-	pb_storage.RegisterReplicationServiceServer(s.grpcServer, replServer)
 
 	s.replicationManager.Start()
 
