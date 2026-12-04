@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { BrowserRouter, Navigate, NavLink, Outlet, Route, Routes, useNavigate } from "react-router";
 import { checkSession, logout, setUnauthorizedHandler } from "./api";
 import Login from "./pages/Login";
+import MapPage from "./pages/Map";
 import Overview from "./pages/Overview";
 import Placeholder from "./pages/Placeholder";
 import { ClusterContext, useCluster } from "./store";
@@ -14,7 +15,7 @@ export default function App() {
         <Route path="/login" element={<Login />} />
         <Route element={<RequireSession />}>
           <Route index element={<Navigate to="/overview" replace />} />
-          <Route path="map" element={<Placeholder title="Map" />} />
+          <Route path="map" element={<MapPage />} />
           <Route path="overview" element={<Overview />} />
           <Route path="files" element={<Placeholder title="Files" />} />
           <Route path="nodes" element={<Placeholder title="Nodes" />} />
