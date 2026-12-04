@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/satyam709/distributed-fs/internal/pipeline"
 )
 
 const (
@@ -161,6 +163,12 @@ func (c *NodeConfig) Validate() error {
 	}
 	if c.RaftDir == "" {
 		return errors.New("config: RaftDir is required")
+	}
+	// Each chunk is written through one chain of RF nodes, and the
+	// WriteChunk protocol caps a chain at pipeline.MaxChainLength.
+	if rf := c.ReplicationCount(); rf > pipeline.MaxChainLength {
+		return fmt.Errorf("config: ReplicationFactor %d exceeds the maximum write chain length %d",
+			rf, pipeline.MaxChainLength)
 	}
 	if rf := c.ReplicationCount(); c.MinWriteReplicas < 1 || c.MinWriteReplicas > rf {
 		return fmt.Errorf("config: require 1 <= MinWriteReplicas <= ReplicationFactor (%d), got %d",

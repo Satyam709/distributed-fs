@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/satyam709/distributed-fs/internal/pipeline"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -81,6 +82,18 @@ func TestValidate_MinWriteReplicas(t *testing.T) {
 	c = validConfig(t)
 	c.MinWriteReplicas = c.ReplicationFactor
 	assert.NoError(t, c.Validate(), "W == RF is allowed")
+}
+
+// Every chunk is written through one chain of RF nodes, which the
+// WriteChunk protocol caps at pipeline.MaxChainLength.
+func TestValidate_ReplicationFactorFitsChain(t *testing.T) {
+	c := validConfig(t)
+	c.ReplicationFactor = pipeline.MaxChainLength
+	require.NoError(t, c.Validate(), "RF == MaxChainLength is allowed")
+
+	c = validConfig(t)
+	c.ReplicationFactor = pipeline.MaxChainLength + 1
+	assert.ErrorContains(t, c.Validate(), "ReplicationFactor")
 }
 
 func TestApplyEnvAndJSON_MinWriteReplicas(t *testing.T) {

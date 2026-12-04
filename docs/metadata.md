@@ -29,7 +29,7 @@ Only the Raft leader handles write operations. Followers redirect clients to the
 | `METADATA_RAFT_DIR` | string | `./data/metadata/raft` | Raft log and snapshot directory |
 | `METADATA_PEER_ADDRS` | string | — | Comma-separated `nodeID:addr` pairs (e.g., `node-2:node-2:5002,node-3:node-3:5003`) |
 | `METADATA_BOOTSTRAP` | bool | `false` | `true` for the first node in a new cluster |
-| `METADATA_REPLICATION_FACTOR` | int | `3` | Target replica count per chunk (RF) |
+| `METADATA_REPLICATION_FACTOR` | int | `3` | Target replica count per chunk (RF); at most 8, the maximum write chain length (`pipeline.MaxChainLength`) |
 | `METADATA_MIN_WRITE_REPLICAS` | int | `2` | Write quorum W: the fewest nodes that must confirm a chunk before its first commit is accepted. Requires `1 ≤ W ≤ RF`; lowering RF to 1 therefore also requires setting this to 1 |
 | `METADATA_SUSPECT_TIMEOUT` | duration | `10s` | Time without a heartbeat before a node is marked suspect (still serves, still counts toward RF) |
 | `METADATA_DEAD_TIMEOUT` | duration | `30s` | Time without a heartbeat before a node is marked dead, its replicas evicted and re-replicated; also how long a draining node may go silent |

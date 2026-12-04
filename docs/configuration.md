@@ -63,7 +63,7 @@ Environment variables take precedence over JSON file values. Defaults are applie
 
 | Setting | Default | Purpose |
 |---|---|---|
-| `METADATA_REPLICATION_FACTOR` | `3` | Target replica count per chunk (RF) |
+| `METADATA_REPLICATION_FACTOR` | `3` | Target replica count per chunk (RF); at most 8, the maximum write chain length |
 | `METADATA_MIN_WRITE_REPLICAS` | `2` | Write quorum W: the fewest nodes that must confirm a chunk before the client may commit it; below RF the chunk is then repaired up to RF. Must satisfy `1 ≤ W ≤ RF`, so a single-replica setup (RF 1) must also set W to 1. JSON key `min_write_replicas` |
 
 ### Failure Detection, Repair and Garbage Collection
