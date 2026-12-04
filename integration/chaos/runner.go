@@ -129,6 +129,10 @@ type Result struct {
 	Ops, Ambiguous int
 	// Faults counts the fault actions applied (refused ones excluded).
 	Faults int
+	// PutsOK counts the acknowledged Puts; Downloads is what
+	// CheckDownloads verified.
+	PutsOK    int
+	Downloads Downloads
 	// Check is the linearizability verdict.
 	Check porcupine.CheckResult
 	// Failures are the failed checks, one line each; empty if it passed.
@@ -147,8 +151,9 @@ func (r Result) Line() string {
 	if !r.Passed() {
 		verdict = "FAIL"
 	}
-	return fmt.Sprintf("%-16s seed=%-3d %s ops=%d ambiguous=%d faults=%d check=%s %.1fs",
-		r.Scenario, r.Seed, verdict, r.Ops, r.Ambiguous, r.Faults, r.Check, r.Duration.Seconds())
+	return fmt.Sprintf("%-16s seed=%-3d %s ops=%d ambiguous=%d puts_ok=%d faults=%d check=%s downloads=%d+%d %.1fs",
+		r.Scenario, r.Seed, verdict, r.Ops, r.Ambiguous, r.PutsOK, r.Faults, r.Check,
+		r.Downloads.Required, r.Downloads.Optional, r.Duration.Seconds())
 }
 
 // Summary collects the results of several runs.
@@ -262,9 +267,10 @@ func RunInto(t *testing.T, scenario string, seed uint64, sum *Summary) Result {
 	r.log.note("quiet tail")
 	time.Sleep(QuietTail)
 
-	// 6. Stop the workers, and the liveness log with them: Guarantee 5 is
-	// judged over the run (faults and tail). The checks below are no part
-	// of it, and the linearizability check, a few seconds of CPU in this
+	// 6. Stop the workers, and the liveness log with them (R15): Guarantee
+	// 5 is judged over the fault phase (FaultPhase) and the quiet tail
+	// (QuietTail), nothing after. The checks below are no part of the
+	// run, and the linearizability check, a few seconds of CPU in this
 	// process, can starve heartbeats past FastLiveness's dead timeout on
 	// a small machine.
 	r.log.note("stop workers")
@@ -285,14 +291,20 @@ func RunInto(t *testing.T, scenario string, seed uint64, sum *Summary) Result {
 		if e.Required != nil {
 			required++
 		}
-		if len(e.Maybe) > 0 || e.Unknown != nil {
+		if len(e.Maybe) > 0 || len(e.Unknown) > 0 {
 			optional++
 		}
 	}
 	r.log.note("expected state: %d names must hold a file, %d may", required, optional)
 	deadline := time.Now().Add(ConvergeTimeout)
 	r.runChecks(ctx, []namedCheck{
-		{"CheckDownloads", func(ctx context.Context) error { return iv.CheckDownloads(ctx, final, deadline) }},
+		{"CheckDownloads", func(ctx context.Context) error {
+			err := iv.CheckDownloads(ctx, final, deadline)
+			r.res.Downloads = iv.Verified
+			r.log.note("CheckDownloads verified %d required files, %d optional, %d empty names",
+				iv.Verified.Required, iv.Verified.Optional, iv.Verified.Empty)
+			return err
+		}},
 		{"CheckReplication", func(ctx context.Context) error { return iv.CheckReplication(ctx, deadline) }},
 		{"CheckNoOrphans", func(ctx context.Context) error { return iv.CheckNoOrphans(ctx, deadline) }},
 	})
@@ -413,8 +425,12 @@ func (r *run) finish(tb fataler, info porcupine.LinearizationInfo) Result {
 	tb.Helper()
 	for _, op := range r.hist.Operations() {
 		r.res.Ops++
-		if op.Output.(Output).Ambiguous {
+		out := op.Output.(Output)
+		switch {
+		case out.Ambiguous:
 			r.res.Ambiguous++
+		case out.OK && op.Input.(Input).Kind == OpPut:
+			r.res.PutsOK++
 		}
 	}
 	r.res.Duration = time.Since(r.start)
@@ -474,6 +490,8 @@ func (r *run) startWorkers(t *testing.T, c *Cluster) (stop func()) {
 	t.Helper()
 	var wg sync.WaitGroup
 	var workers []*Worker
+	reuse := c.NameReuseDelay()
+	r.log.note("a name whose Put failed may be Put again after %v", reuse)
 	for k := range NumWorkers {
 		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
 		cl, err := NewSDKClient(ctx, c.NewClient(t), c.MetaAddrs())
@@ -486,7 +504,7 @@ func (r *run) startWorkers(t *testing.T, c *Cluster) (stop func()) {
 			t.Fatalf("chaos: worker %d: %v", k, err)
 		}
 		t.Cleanup(func() { _ = cl.Close() })
-		w := NewWorker(k, r.seed, cl)
+		w := NewWorker(k, r.seed, cl, reuse)
 		workers = append(workers, w)
 		wg.Add(1)
 		go func() {

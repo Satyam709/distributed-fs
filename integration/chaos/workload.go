@@ -104,23 +104,36 @@ type Worker struct {
 	seed   uint64
 	client Client
 	rng    *rand.Rand
-	// retired names are never Put again: a Put that failed after
-	// CreateFile leaves the name reserved until its upload lease expires,
-	// and the model knows nothing of that reservation.
-	retired map[string]bool
+	// retiredUntil holds, for each name whose Put failed or was
+	// ambiguous, when it may be Put again. A Put that failed after
+	// CreateFile leaves the name reserved (a file in the creating state,
+	// which the model cannot see) until the upload lease expires and the
+	// collector deletes it; reuseDelay outlasts both.
+	retiredUntil map[string]time.Time
+	// failed holds the names that ever had a failed or ambiguous Put. A
+	// NameTaken on them may be a leftover reservation, so it carries no
+	// information: it is dropped, and the name retired again.
+	failed     map[string]bool
+	reuseDelay time.Duration
+	// now is the clock retirement runs on.
+	now func() time.Time
 	// stopped ends Run between operations (see Stop).
 	stopped atomic.Bool
 }
 
 // NewWorker returns worker k of the run with seed; its random stream is
-// PCG(seed, k+1).
-func NewWorker(k int, seed uint64, c Client) *Worker {
+// PCG(seed, k+1). A name whose Put failed may be Put again reuseDelay
+// later (see Cluster.NameReuseDelay).
+func NewWorker(k int, seed uint64, c Client, reuseDelay time.Duration) *Worker {
 	return &Worker{
-		id:      k,
-		seed:    seed,
-		client:  c,
-		rng:     rand.New(rand.NewPCG(seed, uint64(k+1))),
-		retired: make(map[string]bool),
+		id:           k,
+		seed:         seed,
+		client:       c,
+		rng:          rand.New(rand.NewPCG(seed, uint64(k+1))),
+		retiredUntil: make(map[string]time.Time),
+		failed:       make(map[string]bool),
+		reuseDelay:   reuseDelay,
+		now:          time.Now,
 	}
 }
 
@@ -154,9 +167,10 @@ func (w *Worker) anyName() string {
 }
 
 func (w *Worker) put(ctx context.Context, hist *History) {
+	now := w.now()
 	var live []string
 	for i := range NamesPerWorker {
-		if name := Name(w.seed, w.id, i); !w.retired[name] {
+		if name := Name(w.seed, w.id, i); !now.Before(w.retiredUntil[name]) {
 			live = append(live, name)
 		}
 	}
@@ -178,6 +192,12 @@ func (w *Worker) put(ctx context.Context, hist *History) {
 	switch {
 	case err == nil:
 		out = Output{OK: true, FileID: id}
+	case isNameTaken(err) && w.failed[name]:
+		// Maybe the reservation of an earlier failed Put, which the
+		// model cannot see: no information. Dropping it can only miss a
+		// violation, never report a false one.
+		w.retire(name)
+		return
 	case isNameTaken(err):
 		out = Output{NameTaken: true}
 	case putFailedDefinitely(err):
@@ -186,9 +206,15 @@ func (w *Worker) put(ctx context.Context, hist *History) {
 		out = Output{Ambiguous: true, FileID: id, Err: err.Error()}
 	}
 	if err != nil && !out.NameTaken {
-		w.retired[name] = true
+		w.failed[name] = true
+		w.retire(name)
 	}
 	hist.Record(w.id, in, call, ret, out)
+}
+
+// retire keeps name from being Put for reuseDelay.
+func (w *Worker) retire(name string) {
+	w.retiredUntil[name] = w.now().Add(w.reuseDelay)
 }
 
 // payload returns random bytes of a random size in [0, MaxPayload].

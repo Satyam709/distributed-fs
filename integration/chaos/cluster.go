@@ -28,14 +28,22 @@ const (
 	// ChunkSize is the clients' chunk size: small, so files span several
 	// chunks.
 	ChunkSize = 128 << 10
-	// UploadLeaseTTL is the metadata nodes' upload lease: twice OpTimeout,
-	// so no upload a worker is still waiting for expires, yet uploads that
-	// faults cut short are collected (their chunks no longer allocated)
-	// well within the convergence deadline. The default, an hour, would
-	// leave them allocated for the rest of the run.
-	UploadLeaseTTL = 2 * OpTimeout
+	// UploadLeaseTTL is the metadata nodes' upload lease, counted from an
+	// upload's last activity: just over OpTimeout. No upload a worker is
+	// still waiting for expires (its CreateFile was stamped after the Put
+	// began, and the Put gives up OpTimeout after that), yet uploads that
+	// faults cut short are collected soon: their chunks stop being
+	// allocated well within the convergence deadline, and their names
+	// can be Put again during the run (see NameReuseDelay). The default,
+	// an hour, would do neither.
+	UploadLeaseTTL = OpTimeout + time.Second
 	// GCInterval is how often the leader collects expired uploads.
 	GCInterval = time.Second
+	// reuseMargin pads NameReuseDelay. The collector runs on the leader
+	// only, and a leader isolated or killed for up to maxHealAfter (3 s)
+	// delays it by as much. A Put that still meets a reservation is
+	// harmless: its NameTaken is dropped (see Worker).
+	reuseMargin = 3 * time.Second
 )
 
 // Cluster is a FullCluster whose every node has a Switch: Meta[i] guards
@@ -129,6 +137,22 @@ func (c *Cluster) LeaderFSM() *fsm.MetadataFSM {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.Full.MetaCluster.Apps[i].FSM
+}
+
+// NameReuseDelay is how long after a failed Put its name may be Put
+// again: the upload lease plus a collector sweep, as the metadata nodes
+// are configured, plus reuseMargin. By then the failed upload's
+// reservation of the name is normally gone.
+func (c *Cluster) NameReuseDelay() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var lease, sweep time.Duration
+	for _, app := range c.Full.MetaCluster.Apps {
+		if app != nil && app.Config != nil {
+			lease, sweep = max(lease, app.Config.UploadLeaseTTL), max(sweep, app.Config.GCInterval)
+		}
+	}
+	return lease + sweep + reuseMargin
 }
 
 // StorageNodeID returns the node ID of storage node i.

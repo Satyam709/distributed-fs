@@ -4,6 +4,7 @@ package chaos
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -194,8 +195,7 @@ func TestExpectedState(t *testing.T) {
 		s.add(0, putIn(n, shaB), Output{Ambiguous: true})
 		e := expectOf(t, s)[n]
 		assert.Nil(t, e.Required)
-		require.NotNil(t, e.Unknown)
-		assert.Equal(t, shaB, *e.Unknown)
+		assert.Equal(t, [][32]byte{shaB}, e.Unknown)
 	})
 	t.Run("a pinned then deleted unknown id is gone", func(t *testing.T) {
 		s := newSeqHistory()
@@ -206,6 +206,40 @@ func TestExpectedState(t *testing.T) {
 		assert.Nil(t, e.Required)
 		assert.Nil(t, e.Unknown)
 		assert.True(t, e.Gone["C"])
+	})
+	t.Run("a reused name: several unknown-id puts", func(t *testing.T) {
+		// Two ambiguous Puts that never learned their IDs (the name was
+		// retired and later Put again): a Stat-found file may be either's.
+		s := newSeqHistory()
+		s.add(0, putIn(n, shaA), Output{Ambiguous: true})
+		s.add(0, putIn(n, shaB), Output{Ambiguous: true})
+		s.add(1, statIn(n), Output{OK: true, FileID: "C"})
+		e := expectOf(t, s)[n]
+		require.NotNil(t, e.Required)
+		assert.Equal(t, File{FileID: "C", SHA: shaA, Alt: [][32]byte{shaB}}, *e.Required)
+		assert.Equal(t, [][32]byte{shaA, shaB}, e.Unknown, "one of them is not pinned yet")
+		assert.True(t, e.Required.matches(shaB))
+		assert.False(t, e.Required.matches(sha256.Sum256([]byte("c"))))
+
+		// Each pin uses one up: a third unexplained file is an error.
+		s.add(1, deleteIn(n, "C"), Output{OK: true})
+		s.add(1, statIn(n), Output{OK: true, FileID: "D"})
+		e = expectOf(t, s)[n]
+		assert.Equal(t, "D", e.Required.FileID)
+		assert.Empty(t, e.Unknown)
+		s.add(1, deleteIn(n, "D"), Output{OK: true})
+		s.add(1, statIn(n), Output{OK: true, FileID: "E"})
+		_, err := ExpectedState(&s.h)
+		assert.Error(t, err)
+	})
+	t.Run("a reused name: an acknowledged put after an ambiguous one", func(t *testing.T) {
+		s := newSeqHistory()
+		s.add(0, putIn(n, shaA), Output{Ambiguous: true, FileID: "A"})
+		s.add(0, putIn(n, shaB), Output{OK: true, FileID: "B"})
+		e := expectOf(t, s)[n]
+		require.NotNil(t, e.Required)
+		assert.Equal(t, File{FileID: "B", SHA: shaB}, *e.Required)
+		assert.Equal(t, []File{{FileID: "A", SHA: shaA}}, e.Maybe)
 	})
 	t.Run("a stat of an unexplained file is an error", func(t *testing.T) {
 		s := newSeqHistory()
@@ -229,7 +263,7 @@ func TestExpected_Explain(t *testing.T) {
 	assert.Error(t, err, "another file than the required one")
 	assert.Error(t, e.explainMissing(), "the required file is missing")
 
-	e = Expected{Maybe: []File{{FileID: "M", SHA: shaB}}, Unknown: &sha, Gone: map[string]bool{"G": true}}
+	e = Expected{Maybe: []File{{FileID: "M", SHA: shaB}}, Unknown: [][32]byte{sha}, Gone: map[string]bool{"G": true}}
 	f, err = e.explain("M")
 	require.NoError(t, err)
 	assert.Equal(t, shaB, f.SHA)

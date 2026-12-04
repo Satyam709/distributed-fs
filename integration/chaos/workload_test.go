@@ -51,12 +51,14 @@ func TestNames(t *testing.T) {
 }
 
 // fakeClient is a Client whose answers are scripted by name. It cancels
-// the run once it has served limit ops.
+// the run once it has served limit ops. Its clock, which a Worker may run
+// on, advances one second per op.
 type fakeClient struct {
 	mu     sync.Mutex
 	limit  int
 	cancel context.CancelFunc
 	served int
+	clock  time.Time
 
 	// putErr, if set, answers a Put of name with its error.
 	putErr map[string]error
@@ -65,10 +67,17 @@ type fakeClient struct {
 }
 
 func (f *fakeClient) tick() {
+	f.clock = f.clock.Add(time.Second)
 	f.served++
 	if f.served >= f.limit {
 		f.cancel()
 	}
+}
+
+func (f *fakeClient) now() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.clock
 }
 
 func (f *fakeClient) Put(_ context.Context, name string, _ []byte) (string, error) {
@@ -131,7 +140,7 @@ func TestWorker_RetiresNameAfterFailedPut(t *testing.T) {
 		},
 	}
 	var hist History
-	NewWorker(k, seed, fc).Run(ctx, &hist)
+	NewWorker(k, seed, fc, time.Hour).Run(ctx, &hist)
 
 	count := map[string]int{}
 	for _, name := range fc.puts {
@@ -181,7 +190,7 @@ func TestWorker_MixAndScope(t *testing.T) {
 	defer cancel()
 	sc := &scopeClient{fakeClient: fakeClient{limit: 1500, cancel: cancel}}
 	var hist History
-	NewWorker(k, seed, sc).Run(ctx, &hist)
+	NewWorker(k, seed, sc, time.Hour).Run(ctx, &hist)
 
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
@@ -238,7 +247,7 @@ func (s *scopeClient) List(_ context.Context, prefix string) ([]string, error) {
 
 func TestWorker_StopFinishesCurrentOp(t *testing.T) {
 	fc := &fakeClient{limit: 50}
-	w := NewWorker(0, 5, fc)
+	w := NewWorker(0, 5, fc, time.Hour)
 	fc.cancel = w.Stop // called from inside the 50th op
 	var hist History
 	done := make(chan struct{})
@@ -259,4 +268,117 @@ func TestWorker_StopFinishesCurrentOp(t *testing.T) {
 	for _, op := range hist.Operations() {
 		assert.False(t, op.Output.(Output).Ambiguous, "an op stopped by Stop is not cut short: %v", op)
 	}
+}
+
+// scriptClient answers the successive Puts of a name with script[name]
+// in turn (nil: success), then falls back to fakeClient, and records
+// when each Put was made.
+type scriptClient struct {
+	fakeClient
+	script map[string][]error
+	putAt  map[string][]time.Time
+}
+
+func (c *scriptClient) Put(_ context.Context, name string, _ []byte) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.tick()
+	if c.putAt == nil {
+		c.putAt = map[string][]time.Time{}
+	}
+	n := len(c.putAt[name])
+	c.putAt[name] = append(c.putAt[name], c.clock)
+	c.nextID++
+	id := fmt.Sprintf("id-%d", c.nextID)
+	if n < len(c.script[name]) {
+		return id, c.script[name][n]
+	}
+	if err, ok := c.putErr[name]; ok {
+		return id, err
+	}
+	return id, nil
+}
+
+// runScripted runs worker k against sc, on sc's clock, until sc's limit.
+func runScripted(k int, seed uint64, sc *scriptClient, reuse time.Duration) *History {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sc.cancel = cancel
+	w := NewWorker(k, seed, sc, reuse)
+	w.now = sc.now
+	var hist History
+	w.Run(ctx, &hist)
+	return &hist
+}
+
+// putsOf returns the recorded Put outputs of name, in order.
+func putsOf(h *History, name string) []Output {
+	var outs []Output
+	for _, op := range h.Operations() {
+		if in := op.Input.(Input); in.Kind == OpPut && in.Name == name {
+			outs = append(outs, op.Output.(Output))
+		}
+	}
+	return outs
+}
+
+var (
+	errLeaderDown = fmt.Errorf("upload: %w", status.Error(codes.Unavailable, "leader isolated"))
+	errTaken      = fmt.Errorf("upload: %w", dfsclient.ErrNameTaken)
+)
+
+func TestWorker_ReusesNameAfterDelay(t *testing.T) {
+	const seed, k, reuse = 4, 0, 30 * time.Second
+	name := Name(seed, k, 0)
+	sc := &scriptClient{
+		fakeClient: fakeClient{limit: 2000},
+		script:     map[string][]error{name: {errLeaderDown}},
+	}
+	hist := runScripted(k, seed, sc, reuse)
+
+	at := sc.putAt[name]
+	require.GreaterOrEqual(t, len(at), 2, "the name is Put again once the delay is over")
+	assert.GreaterOrEqual(t, at[1].Sub(at[0]), reuse, "not before the delay")
+	outs := putsOf(hist, name)
+	assert.True(t, outs[0].Ambiguous, "%+v", outs[0])
+	assert.True(t, outs[1].OK, "%+v", outs[1])
+}
+
+func TestWorker_NameTakenAfterFailureIsDropped(t *testing.T) {
+	const seed, k, reuse = 4, 0, 30 * time.Second
+	failed, healthy := Name(seed, k, 0), Name(seed, k, 1)
+	sc := &scriptClient{
+		fakeClient: fakeClient{limit: 3000, putErr: map[string]error{healthy: errTaken}},
+		// A leftover reservation answers NameTaken twice, then is gone.
+		script: map[string][]error{failed: {errLeaderDown, errTaken, errTaken, nil}},
+	}
+	hist := runScripted(k, seed, sc, reuse)
+
+	// The failed name: each NameTaken is dropped and retires it again.
+	at := sc.putAt[failed]
+	require.GreaterOrEqual(t, len(at), 4)
+	for i := 1; i < 4; i++ {
+		assert.GreaterOrEqual(t, at[i].Sub(at[i-1]), reuse, "Put %d came before the delay", i)
+	}
+	outs := putsOf(hist, failed)
+	require.GreaterOrEqual(t, len(outs), 2)
+	assert.True(t, outs[0].Ambiguous, "%+v", outs[0])
+	assert.True(t, outs[1].OK, "the NameTakens in between are not recorded: %+v", outs[1])
+	for _, out := range outs {
+		assert.False(t, out.NameTaken, "a NameTaken on a once-failed name is recorded")
+	}
+
+	// A never-failed name: every NameTaken is recorded, none retires it.
+	outs = putsOf(hist, healthy)
+	assert.Len(t, outs, len(sc.putAt[healthy]))
+	for _, out := range outs {
+		assert.True(t, out.NameTaken, "%+v", out)
+	}
+	at = sc.putAt[healthy]
+	require.GreaterOrEqual(t, len(at), 2)
+	minGap := at[1].Sub(at[0])
+	for i := 2; i < len(at); i++ {
+		minGap = min(minGap, at[i].Sub(at[i-1]))
+	}
+	assert.Less(t, minGap, reuse, "a NameTaken on a never-failed name retires it")
 }

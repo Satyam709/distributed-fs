@@ -36,10 +36,26 @@ const rpcTimeout = 10 * time.Second
 // Expected final state
 // ---------------------------------------------------------------------------
 
-// File is a file a Put stored: its ID and the SHA-256 of its content.
+// File is a file a Put stored: its ID and the SHA-256 of its content, or
+// of any of Alt when it is one of several Puts' (see ExpectedState).
 type File struct {
 	FileID string
 	SHA    [32]byte
+	Alt    [][32]byte
+}
+
+// newFile returns file id whose content has one of shas (at least one).
+func newFile(id string, shas [][32]byte) File {
+	f := File{FileID: id, SHA: shas[0]}
+	if len(shas) > 1 {
+		f.Alt = slices.Clone(shas[1:])
+	}
+	return f
+}
+
+// matches reports whether content with SHA-256 sha may be f's.
+func (f File) matches(sha [32]byte) bool {
+	return sha == f.SHA || slices.Contains(f.Alt, sha)
 }
 
 // Expected is what one name may hold once the workload has stopped.
@@ -49,14 +65,15 @@ type File struct {
 //     never deleted (no Delete of its ID was even attempted).
 //   - Maybe are files the name may hold, or not: an ambiguous Put's file
 //     that no Stat ever found, or a file whose Delete was ambiguous.
-//   - Unknown is the SHA of an ambiguous Put whose file ID is unknown (no
-//     Stat pinned it): the name may hold a file with an ID seen nowhere
-//     else, and its content must then be that Put's.
+//   - Unknown are the SHAs of the name's ambiguous Puts whose file ID is
+//     unknown, if not every one of them was pinned by a Stat: the name may
+//     hold a file with an ID seen nowhere else, and its content must then
+//     be one of those Puts'.
 //   - Gone are the IDs a Delete definitely removed.
 type Expected struct {
 	Required *File
 	Maybe    []File
-	Unknown  *[32]byte
+	Unknown  [][32]byte
 	Gone     map[string]bool
 }
 
@@ -76,8 +93,8 @@ func (e Expected) explain(fileID string) (File, error) {
 			return f, nil
 		}
 	}
-	if e.Unknown != nil {
-		return File{FileID: fileID, SHA: *e.Unknown}, nil
+	if len(e.Unknown) > 0 {
+		return newFile(fileID, e.Unknown), nil
 	}
 	return File{}, fmt.Errorf("holds file %s, which no Put explains", fileID)
 }
@@ -103,8 +120,9 @@ func (e Expected) explainMissing() error {
 //   - A definite Delete makes it Gone; an ambiguous one makes it Maybe.
 //   - An ambiguous Put's file nobody found is Maybe, or Unknown if its ID
 //     is unknown. A Stat that finds an ID no Put of the name returned pins
-//     it to that Put (a name has at most one: a failed Put retires the
-//     name).
+//     it to one of the name's unknown-ID Puts (a name can have several, as
+//     a retired name is Put again later): it is known, and its content is
+//     that of one of them. Each pin uses up one of those Puts.
 //
 // An error means the history itself names a file no Put explains.
 func ExpectedState(h *History) (map[string]Expected, error) {
@@ -114,12 +132,16 @@ func ExpectedState(h *History) (map[string]Expected, error) {
 
 	type fileState struct {
 		name           string
-		sha            [32]byte
-		known          bool // acknowledged by its Put, or found by a Stat
-		deleted, maybe bool // a definite / an ambiguous Delete
+		shas           [][32]byte // its content's SHA-256 is one of these
+		known          bool       // acknowledged by its Put, or found by a Stat
+		deleted, maybe bool       // a definite / an ambiguous Delete
+	}
+	type unknownPuts struct {
+		shas [][32]byte // of every unknown-ID Put of the name
+		left int        // how many of them no Stat has pinned
 	}
 	files := map[string]*fileState{}
-	unknown := map[string]*[32]byte{} // name -> SHA of its unknown-ID Put
+	unknown := map[string]*unknownPuts{}
 
 	// Puts first, so every Stat and Delete meets the files they made.
 	for _, r := range ops {
@@ -127,11 +149,16 @@ func ExpectedState(h *History) (map[string]Expected, error) {
 			continue
 		}
 		if r.out.FileID == "" {
-			sha := r.in.SHA
-			unknown[r.in.Name] = &sha
+			u := unknown[r.in.Name]
+			if u == nil {
+				u = &unknownPuts{}
+				unknown[r.in.Name] = u
+			}
+			u.shas = append(u.shas, r.in.SHA)
+			u.left++
 			continue
 		}
-		files[r.out.FileID] = &fileState{name: r.in.Name, sha: r.in.SHA, known: r.out.OK}
+		files[r.out.FileID] = &fileState{name: r.in.Name, shas: [][32]byte{r.in.SHA}, known: r.out.OK}
 	}
 	var errs []error
 	for _, r := range ops {
@@ -139,12 +166,13 @@ func ExpectedState(h *History) (map[string]Expected, error) {
 			continue
 		}
 		f, ok := files[r.out.FileID]
+		u := unknown[r.in.Name]
 		switch {
 		case ok && f.name == r.in.Name:
 			f.known = true
-		case !ok && unknown[r.in.Name] != nil:
-			files[r.out.FileID] = &fileState{name: r.in.Name, sha: *unknown[r.in.Name], known: true}
-			delete(unknown, r.in.Name)
+		case !ok && u != nil && u.left > 0:
+			files[r.out.FileID] = &fileState{name: r.in.Name, shas: slices.Clone(u.shas), known: true}
+			u.left--
 		default:
 			errs = append(errs, fmt.Errorf("stat of %s found file %s, which no Put of the name explains", r.in.Name, r.out.FileID))
 		}
@@ -176,7 +204,7 @@ func ExpectedState(h *History) (map[string]Expected, error) {
 	for _, id := range slices.Sorted(maps.Keys(files)) {
 		f := files[id]
 		e := get(f.name)
-		file := File{FileID: id, SHA: f.sha}
+		file := newFile(id, f.shas)
 		switch {
 		case f.deleted:
 			e.Gone[id] = true
@@ -189,9 +217,12 @@ func ExpectedState(h *History) (map[string]Expected, error) {
 		}
 		exp[f.name] = e
 	}
-	for name, sha := range unknown {
+	for name, u := range unknown {
+		if u.left == 0 {
+			continue
+		}
 		e := get(name)
-		e.Unknown = sha
+		e.Unknown = slices.Clone(u.shas)
 		exp[name] = e
 	}
 	return exp, errors.Join(errs...)
@@ -211,6 +242,9 @@ type Invariants struct {
 	meta  pb_meta.MetadataServiceClient
 	admin pb_meta.AdminServiceClient
 	dir   string // download directory
+
+	// Verified is what the last CheckDownloads verified.
+	Verified Downloads
 }
 
 // NewInvariants returns the invariants of the run of c with seed. It is
@@ -264,19 +298,39 @@ func pollUntil(ctx context.Context, deadline time.Time, try func(context.Context
 // retrying cannot fix that.
 var errWrongContent = errors.New("wrong content")
 
+// Downloads counts what CheckDownloads verified: names holding their
+// Required file, names holding an optional one (Maybe or Unknown), each
+// downloaded with the right SHA-256, and names rightly empty.
+type Downloads struct {
+	Required, Optional, Empty int
+}
+
+// nameState is what checkName found a name to hold.
+type nameState int
+
+const (
+	nameEmpty nameState = iota
+	nameRequired
+	nameOptional
+)
+
 // CheckDownloads checks every name of the run against final (see
 // ExpectedState): a name with a Required file holds it; any file a name
 // holds is one a Put explains, and downloads through the SDK with the
 // SHA-256 of that Put's data. Transient errors are retried until
-// deadline; wrong content fails at once.
+// deadline; wrong content fails at once. It counts what it verified in
+// iv.Verified.
 func (iv *Invariants) CheckDownloads(ctx context.Context, final map[string]Expected, deadline time.Time) error {
+	iv.Verified = Downloads{}
 	var errs []error
 	for k := range NumWorkers {
 		for i := range NamesPerWorker {
 			name := Name(iv.seed, k, i)
 			var wrong error
+			var found nameState
 			err := pollUntil(ctx, deadline, func(ctx context.Context) error {
-				err := iv.checkName(ctx, name, final[name])
+				var err error
+				found, err = iv.checkName(ctx, name, final[name])
 				if errors.Is(err, errWrongContent) {
 					wrong = err
 					return nil
@@ -288,27 +342,40 @@ func (iv *Invariants) CheckDownloads(ctx context.Context, final map[string]Expec
 			}
 			if err != nil {
 				errs = append(errs, fmt.Errorf("%s: %w", name, err))
+				continue
+			}
+			switch found {
+			case nameRequired:
+				iv.Verified.Required++
+			case nameOptional:
+				iv.Verified.Optional++
+			default:
+				iv.Verified.Empty++
 			}
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// checkName checks what name holds against e.
-func (iv *Invariants) checkName(ctx context.Context, name string, e Expected) error {
+// checkName checks what name holds against e, and says what it holds.
+func (iv *Invariants) checkName(ctx context.Context, name string, e Expected) (nameState, error) {
 	statCtx, cancel := context.WithTimeout(ctx, rpcTimeout)
 	resp, err := iv.meta.StatFile(statCtx, &pb_meta.StatFileRequest{FileName: name})
 	cancel()
 	if status.Code(err) == codes.NotFound {
-		return e.explainMissing()
+		return nameEmpty, e.explainMissing()
 	}
 	if err != nil {
-		return fmt.Errorf("stat: %w", err)
+		return nameEmpty, fmt.Errorf("stat: %w", err)
 	}
 	fileID := resp.GetFile().GetFileId()
 	want, err := e.explain(fileID)
 	if err != nil {
-		return err
+		return nameEmpty, err
+	}
+	held := nameOptional
+	if e.Required != nil {
+		held = nameRequired
 	}
 
 	dlCtx, cancel := context.WithTimeout(ctx, 2*rpcTimeout)
@@ -316,19 +383,20 @@ func (iv *Invariants) checkName(ctx context.Context, name string, e Expected) er
 	out := filepath.Join(iv.dir, strings.ReplaceAll(name, "/", "_"))
 	res, err := iv.sdk.Download(dlCtx, name, out, nil)
 	if err != nil {
-		return fmt.Errorf("download: %w", err)
+		return held, fmt.Errorf("download: %w", err)
 	}
 	if res.FileID != fileID {
-		return fmt.Errorf("download got file %s, stat %s", res.FileID, fileID)
+		return held, fmt.Errorf("download got file %s, stat %s", res.FileID, fileID)
 	}
 	got, err := fileSHA(out)
 	if err != nil {
-		return err
+		return held, err
 	}
-	if got != want.SHA {
-		return fmt.Errorf("%w: file %s downloads with SHA-256 %x, its Put's data has %x", errWrongContent, fileID, got, want.SHA)
+	if !want.matches(got) {
+		return held, fmt.Errorf("%w: file %s downloads with SHA-256 %x, its Put's data has %x (or one of %d others)",
+			errWrongContent, fileID, got, want.SHA, len(want.Alt))
 	}
-	return nil
+	return held, nil
 }
 
 func fileSHA(path string) ([32]byte, error) {
@@ -470,7 +538,10 @@ func (ev StatusEvent) String() string {
 }
 
 // CheckNoFalseDeaths checks that no storage node outside faulted (node
-// IDs the injector ever killed or isolated) was ever marked dead in log.
+// IDs the injector ever killed or isolated) was ever marked dead in log
+// (Guarantee 5). The runner's log covers the fault phase and the quiet
+// tail, from the first poll until the workers stop; it is not polled
+// during the checks that follow (see Run).
 func CheckNoFalseDeaths(_ context.Context, log []StatusEvent, faulted map[string]bool) error {
 	var errs []error
 	for _, ev := range log {
