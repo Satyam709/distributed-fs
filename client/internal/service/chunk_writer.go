@@ -37,7 +37,7 @@ type chunkPlan struct {
 // least MinWrite nodes confirm it. A failed run blames nodes: they are
 // dropped from the chain, excluded from later picks, and the chain is
 // topped back up to RF through ReplacePipelineNode before the next run,
-// which carries a higher generation. It returns nil only after CommitChunk
+// which carries a higher, clock-based generation. It returns nil only after CommitChunk
 // succeeded.
 func (s *UploadService) writeChunk(ctx context.Context, fileID string, d chunker.ChunkDescriptor, data []byte, p chunkPlan) error {
 	// An unknown quorum (zero) must never reach the loop: W = 0 would
@@ -74,7 +74,10 @@ func (s *UploadService) writeChunk(ctx context.Context, fileID string, d chunker
 			return err
 		}
 
-		gen++
+		// Clock based like repair's generations (R14), so a resumed or
+		// retried write outranks a claim of an earlier writeChunk call
+		// still being torn down; strictly increasing within the call.
+		gen = max(gen+1, uint64(time.Now().UnixNano()))
 		res, err := s.storage.WriteChunk(ctx, chain, pipeline.Header{
 			ChunkID: d.ChunkID, FileID: fileID, Generation: gen, Size: size, SHA256: sha,
 		}, data)

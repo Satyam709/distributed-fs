@@ -253,9 +253,11 @@ The authoritative protocol rules are the comments in
 - **Generation**: each node keeps at most one live write claim per chunk.
   A header with a **newer** generation supersedes an older write in
   progress (the old stream ends with `STALE_GENERATION`); an **equal or
-  older** one is refused with `STALE_GENERATION` and ack seqno `-1`. The
-  client starts at generation 1 and increments it on every retry of a
-  chunk; repair copies use a clock-based generation. A committed chunk is
+  older** one is refused with `STALE_GENERATION` and ack seqno `-1`. Both the
+  client and repair copies use clock-based generations (Unix nanoseconds):
+  each client run of a chunk takes `max(previous + 1, now)`, so it is
+  strictly increasing within a write and a resumed or retried write
+  outranks a claim of an earlier attempt still being torn down. A committed chunk is
   protected by the store's idempotent commit, not by the generation.
 - **Ack timeout** (`STORAGE_PIPELINE_ACK_TIMEOUT`, default 30s): the base
   of every ack wait. A stage waits for each downstream ack before reporting

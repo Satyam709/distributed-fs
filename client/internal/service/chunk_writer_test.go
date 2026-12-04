@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"testing"
+	"time"
 
 	"github.com/satyam709/distributed-fs/client/internal/chunker"
 	"github.com/satyam709/distributed-fs/client/internal/manifest"
@@ -59,6 +60,7 @@ func failOnce(code pb.WriteStatus) storageclient.FailSpec {
 
 func TestUploadChunk_HappyPath(t *testing.T) {
 	svc, meta, storage := newWriterHarness(t)
+	before := uint64(time.Now().UnixNano())
 
 	err := svc.writeChunk(context.Background(), testFileID, testDescriptor(), testChunkData, testPlan(n1, n2, n3))
 	require.NoError(t, err)
@@ -66,7 +68,7 @@ func TestUploadChunk_HappyPath(t *testing.T) {
 	require.Len(t, storage.WriteCalls, 1)
 	call := storage.WriteCalls[0]
 	assert.Equal(t, []metadataclient.Node{n1, n2, n3}, call.Chain)
-	assert.Equal(t, uint64(1), call.Header.Generation)
+	assert.GreaterOrEqual(t, call.Header.Generation, before, "the generation is clock based (R14)")
 	assert.Equal(t, testChunkID, call.Header.ChunkID)
 	assert.Equal(t, testFileID, call.Header.FileID)
 	assert.Equal(t, int64(len(testChunkData)), call.Header.Size)
@@ -98,8 +100,8 @@ func TestUploadChunk_MidStreamFailureReplaces(t *testing.T) {
 	assert.Equal(t, testFileID, rep.FileID)
 
 	require.Len(t, storage.WriteCalls, 2)
-	assert.Equal(t, uint64(1), storage.WriteCalls[0].Header.Generation)
-	assert.Equal(t, uint64(2), storage.WriteCalls[1].Header.Generation)
+	assert.Greater(t, storage.WriteCalls[1].Header.Generation, storage.WriteCalls[0].Header.Generation,
+		"every run carries a higher generation")
 	assert.Equal(t, []metadataclient.Node{n1, n3, n4}, storage.WriteCalls[1].Chain)
 
 	require.Len(t, meta.CommitChunkCalls, 1)
@@ -155,7 +157,8 @@ func TestUploadChunk_CommitRetryIdempotent(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Len(t, storage.WriteCalls, 2)
-	assert.Equal(t, uint64(2), storage.WriteCalls[1].Header.Generation)
+	assert.Greater(t, storage.WriteCalls[1].Header.Generation, storage.WriteCalls[0].Header.Generation,
+		"the rerun carries a higher generation")
 	assert.Equal(t, []metadataclient.Node{n1, n2, n3}, storage.WriteCalls[1].Chain)
 	require.Len(t, meta.CommitChunkCalls, 2)
 	assert.Equal(t, meta.CommitChunkCalls[0], meta.CommitChunkCalls[1], "the rerun commits the same chunk again")
@@ -215,5 +218,19 @@ func TestUploadChunk_RejectsUnknownQuorum(t *testing.T) {
 			assert.Empty(t, meta.ReplacePipelineNodeCalls)
 			assert.Empty(t, meta.CommitChunkCalls)
 		})
+	}
+}
+
+// R14: generations do not restart at 1 for every writeChunk. A resumed
+// write of a chunk must outrank the interrupted one, whose claim may still
+// be live on a node, or it would be refused with STALE_GENERATION.
+func TestUploadChunk_GenerationsIncreaseAcrossCalls(t *testing.T) {
+	svc, _, storage := newWriterHarness(t)
+	for range 3 {
+		require.NoError(t, svc.writeChunk(context.Background(), testFileID, testDescriptor(), testChunkData, testPlan(n1, n2, n3)))
+	}
+	require.Len(t, storage.WriteCalls, 3)
+	for i := 1; i < len(storage.WriteCalls); i++ {
+		assert.Greater(t, storage.WriteCalls[i].Header.Generation, storage.WriteCalls[i-1].Header.Generation, "call %d", i)
 	}
 }

@@ -189,9 +189,10 @@ Each chunk is written by a loop of at most `RETRY_ATTEMPTS` attempts
    means the upload expired (see below).
 2. **Check the quorum.** If the chain has fewer than W nodes, the chunk
    fails with `ErrInsufficientReplicas`.
-3. **Write.** Send the chunk through the chain with the next generation
-   (1, 2, 3, … per chunk), so a retry supersedes any write of the previous
-   attempt still running on a node.
+3. **Write.** Send the chunk through the chain with the next generation,
+   `max(previous + 1, now in Unix nanoseconds)`, so a retry or a resumed
+   upload supersedes any write of an earlier attempt still running on a
+   node.
 4. **Commit at W.** If the final ack confirms the chunk (status `OK` with
    the chunk's SHA256) on **at least W nodes**, call `CommitChunk` with
    exactly those nodes. The chunk is done only once `CommitChunk`
