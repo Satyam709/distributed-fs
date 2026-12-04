@@ -266,6 +266,25 @@ Deletes go back on a later heartbeat response's `delete_chunk_ids`, each checked
 | `Heartbeat` | Storage node | Update last seen time; return piggybacked repair jobs |
 | `ReportRepairResult` | Storage node | Report repair job outcome |
 
+## gRPC Service Methods (AdminService)
+
+`AdminService` (`proto/metadata/v1/admin.proto`) is served on the same gRPC
+port as `MetadataService`. It is read-only and meant for operators and the
+web console. Every RPC is a leader-only read: it calls `verifyLeader` first,
+so a follower answers with the usual `FailedPrecondition` redirect and
+`leaderclient` follows it.
+
+| Method | Description |
+|---|---|
+| `ClusterStatus` | Raft leader ID, term, commit and applied index; the members of the raft configuration (suffrage, leader flag, and the gRPC address and location they registered, empty until they do); every storage node sorted by ID, with status, free space, chunk count, location and the leader's last heartbeat time (`0` when this leader has not seen one); the chunk health counts; RF, W and the generation time |
+| `ListRepairJobs` | Repair jobs with the given status (`pending`, `in-progress`, `done`, `failed`, `abandoned`; empty for all, anything else is `InvalidArgument`), newest first by update time. `limit` ≤ 0 means 100; it is capped at 1000 |
+| `FileLayout` | A file of any status (including `creating`), by `file_id` or by `file_name` (exactly one, else `InvalidArgument`; unknown is `NotFound`), with each chunk in index order and its replicas' node address, status and location. Replicas are listed in the order the client confirmed them at commit, which is the write chain order; replicas added later by repair or block reports follow. A deleted file's purged chunks are omitted |
+
+Chunk health classifies every chunk: `allocated` and `deleting` chunks have
+their own buckets; a `lost` chunk, or a complete one with no replica on an
+alive or suspect node, is lost; a complete chunk with fewer serving replicas
+than RF is under-replicated; any other is healthy.
+
 ---
 
 ## Multi-Node Cluster Setup
@@ -332,5 +351,6 @@ export METADATA_BOOTSTRAP=false
 | `server` | `metadata/server/chunk_handlers.go` | Chunk operations |
 | `server` | `metadata/server/node_handlers.go` | Node registration/heartbeat |
 | `server` | `metadata/server/repair_handlers.go` | Repair reporting |
+| `server` | `metadata/server/admin_handler.go` | AdminService: cluster status, repair jobs, file layout |
 | `store` | `metadata/store/boltstore.go` | BoltDB Raft log/stable store |
 | `watcher` | `metadata/watcher/node_watcher.go` | Heartbeat timeout detection |

@@ -26,6 +26,7 @@ func NewGRPCServer(deps *HandlerDeps) *grpc.Server {
 	)
 	handler := NewMetadataServiceHandler(deps)
 	pb.RegisterMetadataServiceServer(grpcServer, handler)
+	pb.RegisterAdminServiceServer(grpcServer, NewAdminServiceHandler(deps))
 	return grpcServer
 }
 

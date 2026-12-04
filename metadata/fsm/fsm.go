@@ -1495,6 +1495,54 @@ func (mfsm *MetadataFSM) filterChunkIDs(keep func(*ChunkRecord) bool) []string {
 	return chunkIDs
 }
 
+// ChunkHealth counts the registered chunks by health; see ChunkHealthCounts.
+type ChunkHealth struct {
+	Healthy, UnderReplicated, Lost, Allocated, Deleting int64
+}
+
+// ChunkHealthCounts classifies every chunk against the replication factor
+// rf. Allocated and deleting chunks count in their own buckets. A lost
+// chunk, or a complete one with no serving replica (NodeStatus.Serves), is
+// Lost; a complete chunk with fewer than rf serving replicas is
+// UnderReplicated; any other is Healthy.
+func (mfsm *MetadataFSM) ChunkHealthCounts(rf int) ChunkHealth {
+	// Lock order matches ReplicaView: chunk registry before node registry.
+	mfsm.crMutex.RLock()
+	defer mfsm.crMutex.RUnlock()
+	mfsm.nrMutex.RLock()
+	defer mfsm.nrMutex.RUnlock()
+
+	var h ChunkHealth
+	for _, chunk := range mfsm.chunkRegistry {
+		switch chunk.Status {
+		case ChunkStatusAllocated:
+			h.Allocated++
+			continue
+		case ChunkStatusDeleting:
+			h.Deleting++
+			continue
+		case ChunkStatusLost:
+			h.Lost++
+			continue
+		}
+		serving := 0
+		for _, nodeID := range chunk.Replicas {
+			if node, ok := mfsm.nodeRegistry[nodeID]; ok && node.Status.Serves() {
+				serving++
+			}
+		}
+		switch {
+		case chunk.Status == ChunkStatusComplete && serving == 0:
+			h.Lost++
+		case chunk.Status == ChunkStatusComplete && serving < rf:
+			h.UnderReplicated++
+		default:
+			h.Healthy++
+		}
+	}
+	return h
+}
+
 // Node reads
 
 // GetNode performs a read-locked lookup of a NodeEntry by node ID and

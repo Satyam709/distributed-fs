@@ -8,7 +8,6 @@ import (
 	"github.com/google/uuid"
 	pb "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	"github.com/satyam709/distributed-fs/internal/chunking"
-	"github.com/satyam709/distributed-fs/internal/topology"
 	"github.com/satyam709/distributed-fs/metadata/fsm"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -117,7 +116,7 @@ func nodeInfos(nodes []fsm.NodeEntry) []*pb.NodeInfo {
 			NodeId:    n.NodeID,
 			Address:   n.Address,
 			FreeSpace: int64(n.FreeSpace),
-			Location:  topology.Location{Zone: n.Zone, Region: n.Region, Geo: n.Geo}.ToProto(),
+			Location:  nodeLocation(n),
 		})
 	}
 	return out
