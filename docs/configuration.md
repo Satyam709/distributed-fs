@@ -133,7 +133,7 @@ Full config reference: [docs/metadata.md](metadata.md)
 | Setting | Default | Purpose |
 |---|---|---|
 | `STORAGE_CAPACITY_BYTES` | `0` | Most bytes of chunk data the node stores; `0` means only the free space of the filesystem holding `STORAGE_DATA_DIR` limits it |
-| `STORAGE_HEARTBEAT_INTERVAL` | `3s` | Heartbeat period. Keep it well below `METADATA_SUSPECT_TIMEOUT` |
+| `STORAGE_HEARTBEAT_INTERVAL` | `3s` | Heartbeat period. Keep it well below `METADATA_SUSPECT_TIMEOUT`. Each heartbeat RPC may take one interval, but at least 2s and at most 10s |
 | `STORAGE_FULL_BLOCK_REPORT_INTERVAL` | `10m` | How often a heartbeat carries a full block report unprompted. Other heartbeats carry only the chunks added and removed since the last one, and metadata asks for a full report when it needs one |
 | `STORAGE_SHUTDOWN_TIMEOUT` | `15s` | Time in-flight RPCs get to finish on shutdown before they are cancelled |
 

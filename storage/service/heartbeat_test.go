@@ -574,6 +574,8 @@ func TestHeartbeat_JournalOverflowForcesFullReport(t *testing.T) {
 }
 
 func TestHeartbeatRPCTimeout(t *testing.T) {
-	assert.Equal(t, 3*time.Second, heartbeatRPCTimeout(3*time.Second), "capped by the interval")
+	assert.Equal(t, 2*time.Second, heartbeatRPCTimeout(200*time.Millisecond), "a short interval gets the 2s floor")
+	assert.Equal(t, 3*time.Second, heartbeatRPCTimeout(3*time.Second), "the default interval: one interval, unchanged")
+	assert.Equal(t, 10*time.Second, heartbeatRPCTimeout(30*time.Second), "capped at 10s")
 	assert.Equal(t, 10*time.Second, heartbeatRPCTimeout(time.Minute), "capped at 10s")
 }

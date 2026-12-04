@@ -25,11 +25,20 @@ const (
 	droppedJobReportTimeout = 5 * time.Second
 )
 
-// heartbeatRPCTimeout bounds one Heartbeat RPC: at most 10s, and never more
-// than one interval, so a hung RPC cannot delay the next beat by more than
-// an interval.
+// minHeartbeatRPCTimeout is the least time one Heartbeat RPC is given,
+// however short the interval.
+const minHeartbeatRPCTimeout = 2 * time.Second
+
+// heartbeatRPCTimeout bounds one Heartbeat RPC: one interval, but at least
+// minHeartbeatRPCTimeout and at most 10s. The floor decouples the latency
+// a node tolerates from how often it beats: with a short interval, a link
+// slower than one interval would otherwise fail every beat and get a live
+// node marked dead. Beats run one at a time and the ticker drops the ticks
+// a slow beat overlaps, so a slow RPC only spaces beats out, and a hung
+// one delays the next beat by at most the timeout. With the default 3s
+// interval the timeout is the interval, as before.
 func heartbeatRPCTimeout(interval time.Duration) time.Duration {
-	return min(10*time.Second, interval)
+	return min(10*time.Second, max(interval, minHeartbeatRPCTimeout))
 }
 
 // HeartbeatConfig sets how often the node heartbeats and how often a

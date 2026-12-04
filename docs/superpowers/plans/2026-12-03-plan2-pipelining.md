@@ -103,7 +103,7 @@
 **Interfaces:**
 - **`DeleteFile`:** no FSM pre-read. It always proposes `CmdDeleteFile` and maps `errors.Is(err, fsm.ErrFileNotFound)` to `{Success: true}`. The FSM already returns `ErrFileNotFound` for unknown and already-deleted files.
 - **`DispatchForNode`:** after a successful transition, it re-reads the job with `rs.fsm.GetRepairJob(job.JobID)` and returns that copy. The local `job.Dispatches++` bookkeeping is deleted.
-- **Heartbeat timeout:** `func heartbeatRPCTimeout(interval time.Duration) time.Duration` returns `min(10*time.Second, interval)`. The beat uses it instead of the `heartbeatTimeout` constant, which is deleted.
+- **Heartbeat timeout:** `func heartbeatRPCTimeout(interval time.Duration) time.Duration` returns `min(10*time.Second, interval)`. The beat uses it instead of the `heartbeatTimeout` constant, which is deleted. *(Superseded in Plan 4, ruling R18: `min(10*time.Second, max(interval, 2*time.Second))`, so that a link slower than a short interval does not fail every beat.)*
 
 - [ ] **Step 1: Write failing tests:**
   - `TestDeleteFile_UnknownIDProposesAndSucceeds`: use the existing single-node harness in `file_handler_test.go`. Delete an ID that never existed → success, and the raft log index advanced, so a command was proposed.
