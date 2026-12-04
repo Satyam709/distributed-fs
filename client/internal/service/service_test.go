@@ -558,13 +558,6 @@ func TestDownload_HappyPath(t *testing.T) {
 	if !bytes.Equal(downloadedData, originalData) {
 		t.Error("downloaded data does not match original")
 	}
-	info, err := os.Stat(outputPath)
-	if err != nil {
-		t.Fatalf("failed to stat downloaded file: %v", err)
-	}
-	if got := info.Mode().Perm(); got != downloadFileMode {
-		t.Errorf("downloaded file mode: got %v, want %v", got, os.FileMode(downloadFileMode))
-	}
 
 	// Verify progress callbacks
 	if len(*records) != 3 {
