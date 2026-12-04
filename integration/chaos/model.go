@@ -82,14 +82,32 @@ type entry struct {
 	SHA    [32]byte
 }
 
-// modelState maps names to complete files. Steps never mutate a state:
-// they return a changed copy.
-type modelState map[string]entry
+// modelState is the namespace: files maps names to complete files, and
+// seen holds every FileID ever bound to a name (deleted ones included),
+// so an entry of unknown FileID cannot be pinned to an old file. Steps
+// never mutate a state: they return a changed copy.
+type modelState struct {
+	files map[string]entry
+	seen  map[string]bool
+}
 
+func newModelState() modelState {
+	return modelState{files: map[string]entry{}, seen: map[string]bool{}}
+}
+
+// with returns s with name bound to e.
 func (s modelState) with(name string, e entry) modelState {
-	next := maps.Clone(s)
-	next[name] = e
+	next := modelState{files: maps.Clone(s.files), seen: s.seen}
+	next.files[name] = e
+	if e.FileID != "" && !s.seen[e.FileID] {
+		next.seen = maps.Clone(s.seen)
+		next.seen[e.FileID] = true
+	}
 	return next
+}
+
+func (s modelState) equal(o modelState) bool {
+	return maps.Equal(s.files, o.files) && maps.Equal(s.seen, o.seen)
 }
 
 // Model is the linearizability model of the namespace: a map from names to
@@ -107,12 +125,12 @@ func (s modelState) with(name string, e entry) modelState {
 // never took effect, and lack files an ambiguous Delete never removed.
 func Model() porcupine.Model {
 	return porcupine.Model{
-		Init: func() any { return modelState{} },
+		Init: func() any { return newModelState() },
 		Step: func(state, input, output any) (bool, any) {
 			return step(state.(modelState), input.(Input), output.(Output))
 		},
 		Equal: func(a, b any) bool {
-			return maps.Equal(a.(modelState), b.(modelState))
+			return a.(modelState).equal(b.(modelState))
 		},
 		Hash:              hashState,
 		DescribeOperation: describeOperation,
@@ -122,10 +140,20 @@ func Model() porcupine.Model {
 
 // step applies one operation to s, reporting whether s could have
 // answered out.
+//
+// A Stat that finds an entry of unknown FileID pins it to the FileID it
+// saw, unless that FileID was already seen: a file once bound to a name
+// (and maybe deleted since) cannot be the ambiguous Put's new file.
+//
+// Delete never removes an entry of unknown FileID. That relies on the
+// Worker's Stat-before-Delete: the Delete's FileID comes from a Stat that
+// found the name, which pinned any unknown FileID first; an entry still
+// unknown at the Delete was added after that file was removed, so it is a
+// different file.
 func step(s modelState, in Input, out Output) (bool, modelState) {
 	switch in.Kind {
 	case OpPut:
-		_, taken := s[in.Name]
+		_, taken := s.files[in.Name]
 		switch {
 		case out.OK:
 			if taken {
@@ -144,13 +172,16 @@ func step(s modelState, in Input, out Output) (bool, modelState) {
 		}
 
 	case OpStat:
-		e, found := s[in.Name]
+		e, found := s.files[in.Name]
 		switch {
 		case out.OK:
 			if !found {
 				return false, s
 			}
 			if e.FileID == "" {
+				if s.seen[out.FileID] {
+					return false, s
+				}
 				e.FileID = out.FileID
 				return true, s.with(in.Name, e)
 			}
@@ -165,8 +196,8 @@ func step(s modelState, in Input, out Output) (bool, modelState) {
 		if !out.OK && !out.Ambiguous {
 			return true, s
 		}
-		next := maps.Clone(s)
-		maps.DeleteFunc(next, func(_ string, e entry) bool {
+		next := modelState{files: maps.Clone(s.files), seen: s.seen}
+		maps.DeleteFunc(next.files, func(_ string, e entry) bool {
 			return e.FileID != "" && e.FileID == in.FileID
 		})
 		return true, next
@@ -176,7 +207,7 @@ func step(s modelState, in Input, out Output) (bool, modelState) {
 			return true, s
 		}
 		var want []string
-		for name := range s {
+		for name := range s.files {
 			if strings.HasPrefix(name, in.Prefix) {
 				want = append(want, name)
 			}
@@ -188,13 +219,15 @@ func step(s modelState, in Input, out Output) (bool, modelState) {
 	return false, s
 }
 
+// hashState hashes the files only; equal states have equal files, so
+// equal hashes.
 func hashState(state any) uint64 {
 	s := state.(modelState)
 	h := fnv.New64a()
-	for _, name := range slices.Sorted(maps.Keys(s)) {
+	for _, name := range slices.Sorted(maps.Keys(s.files)) {
 		_, _ = h.Write([]byte(name))
 		_, _ = h.Write([]byte{0})
-		_, _ = h.Write([]byte(s[name].FileID))
+		_, _ = h.Write([]byte(s.files[name].FileID))
 		_, _ = h.Write([]byte{0})
 	}
 	return h.Sum64()
@@ -234,9 +267,9 @@ func describeOperation(input, output any) string {
 
 func describeState(state any) string {
 	s := state.(modelState)
-	parts := make([]string, 0, len(s))
-	for _, name := range slices.Sorted(maps.Keys(s)) {
-		id := s[name].FileID
+	parts := make([]string, 0, len(s.files))
+	for _, name := range slices.Sorted(maps.Keys(s.files)) {
+		id := s.files[name].FileID
 		if id == "" {
 			id = "?"
 		}

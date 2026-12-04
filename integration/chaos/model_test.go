@@ -127,6 +127,34 @@ func TestModel_AmbiguousPutEitherWay(t *testing.T) {
 		assert.False(t, s.linearizable())
 	})
 
+	t.Run("an unknown id cannot pin to a deleted file", func(t *testing.T) {
+		// The resurrected file A is not the ambiguous Put's new file.
+		s := newSeqHistory()
+		s.add(0, putIn("p/a", shaA), Output{OK: true, FileID: "A"})
+		s.add(1, deleteIn("p/a", "A"), Output{OK: true})
+		s.add(0, putIn("p/a", shaB), Output{Ambiguous: true})
+		s.add(1, statIn("p/a"), Output{OK: true, FileID: "A"})
+		assert.False(t, s.linearizable())
+	})
+
+	t.Run("an unknown id cannot pin to another name's file", func(t *testing.T) {
+		s := newSeqHistory()
+		s.add(0, putIn("p/b", shaA), Output{OK: true, FileID: "B"})
+		s.add(0, putIn("p/a", shaB), Output{Ambiguous: true})
+		s.add(1, statIn("p/a"), Output{OK: true, FileID: "B"})
+		assert.False(t, s.linearizable())
+	})
+
+	t.Run("an unknown id pins to a fresh file after a delete", func(t *testing.T) {
+		s := newSeqHistory()
+		s.add(0, putIn("p/a", shaA), Output{OK: true, FileID: "A"})
+		s.add(1, deleteIn("p/a", "A"), Output{OK: true})
+		s.add(0, putIn("p/a", shaB), Output{Ambiguous: true})
+		s.add(1, statIn("p/a"), Output{OK: true, FileID: "C"})
+		s.add(2, statIn("p/a"), Output{OK: true, FileID: "C"})
+		assert.True(t, s.linearizable())
+	})
+
 	t.Run("a known id must match", func(t *testing.T) {
 		s := newSeqHistory()
 		s.add(0, putIn("p/a", shaA), Output{Ambiguous: true, FileID: "A"})
@@ -214,10 +242,19 @@ func TestModel_ListMatches(t *testing.T) {
 
 func TestModel_EqualAndDescribe(t *testing.T) {
 	m := Model()
-	a := modelState{"p/a": {FileID: "A", SHA: shaA}}
-	assert.True(t, m.Equal(a, modelState{"p/a": {FileID: "A", SHA: shaA}}))
-	assert.False(t, m.Equal(a, modelState{"p/a": {FileID: "A", SHA: shaB}}))
-	assert.False(t, m.Equal(a, modelState{}))
+	empty := newModelState()
+	a := empty.with("p/a", entry{FileID: "A", SHA: shaA})
+	assert.True(t, m.Equal(a, newModelState().with("p/a", entry{FileID: "A", SHA: shaA})))
+	assert.False(t, m.Equal(a, empty.with("p/a", entry{FileID: "A", SHA: shaB})))
+	assert.False(t, m.Equal(a, empty))
+	assert.Equal(t, map[string]bool{}, empty.seen, "with copies seen, never mutates it")
+
+	// Same files, different seen FileIDs: different states, same hash.
+	_, gone := step(a, deleteIn("p/a", "A"), Output{OK: true})
+	assert.False(t, m.Equal(gone, empty))
+	assert.Equal(t, m.Hash(gone), m.Hash(empty))
+	assert.Equal(t, "{}", m.DescribeState(gone))
+	assert.Equal(t, "{p/a=A}", m.DescribeState(a))
 
 	assert.Equal(t, "put(p/a) -> ok A", m.DescribeOperation(putIn("p/a", shaA), Output{OK: true, FileID: "A"}))
 	assert.Equal(t, "put(p/a) -> ambiguous", m.DescribeOperation(putIn("p/a", shaA), Output{Ambiguous: true}))

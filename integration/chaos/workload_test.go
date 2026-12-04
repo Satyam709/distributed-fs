@@ -109,6 +109,11 @@ func TestWorker_RetiresNameAfterFailedPut(t *testing.T) {
 	unavailable := Name(seed, k, 0)
 	invalid := Name(seed, k, 1)
 	taken := Name(seed, k, 2)
+	// A retried CommitFile can meet its own file deleted by another
+	// worker: NotFound, or ErrUploadExpired wrapping it, after the Put took
+	// effect. Both are ambiguous for a Put.
+	notFound := Name(seed, k, 3)
+	expired := Name(seed, k, 4)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -119,6 +124,9 @@ func TestWorker_RetiresNameAfterFailedPut(t *testing.T) {
 			unavailable: fmt.Errorf("upload: %w", status.Error(codes.Unavailable, "leader isolated")),
 			invalid:     status.Error(codes.InvalidArgument, "bad"),
 			taken:       fmt.Errorf("upload: %w", dfsclient.ErrNameTaken),
+			notFound:    fmt.Errorf("upload: CommitFile failed: %w", status.Error(codes.NotFound, "file deleted")),
+			expired: fmt.Errorf("%w: CommitFile: %w", dfsclient.ErrUploadExpired,
+				status.Error(codes.NotFound, "file deleted")),
 		},
 	}
 	var hist History
@@ -131,10 +139,13 @@ func TestWorker_RetiresNameAfterFailedPut(t *testing.T) {
 	}
 	assert.Equal(t, 1, count[unavailable], "an ambiguously failed Put retires its name")
 	assert.Equal(t, 1, count[invalid], "a definitely failed Put retires its name")
+	assert.Equal(t, 1, count[notFound], "a Put failing NotFound retires its name")
+	assert.Equal(t, 1, count[expired], "a Put failing ErrUploadExpired retires its name")
 	assert.Greater(t, count[taken], 1, "NameTaken does not retire the name")
 
 	// The history says what happened: ambiguous, never failed.
 	var sawAmbiguous, sawFailed, sawTaken bool
+	sawNotFound := map[string]bool{}
 	for _, op := range hist.Operations() {
 		in, out := op.Input.(Input), op.Output.(Output)
 		assert.Equal(t, k, op.ClientId)
@@ -146,6 +157,10 @@ func TestWorker_RetiresNameAfterFailedPut(t *testing.T) {
 			sawAmbiguous = true
 			assert.True(t, out.Ambiguous, "%+v", out)
 			assert.False(t, out.OK)
+		case notFound, expired:
+			sawNotFound[in.Name] = true
+			assert.True(t, out.Ambiguous, "%s: %+v", in.Name, out)
+			assert.False(t, out.OK || out.NameTaken, "%+v", out)
 		case invalid:
 			sawFailed = true
 			assert.False(t, out.Ambiguous || out.OK || out.NameTaken, "%+v", out)
@@ -156,6 +171,7 @@ func TestWorker_RetiresNameAfterFailedPut(t *testing.T) {
 		}
 	}
 	assert.True(t, sawAmbiguous && sawFailed && sawTaken)
+	assert.Len(t, sawNotFound, 2)
 }
 
 func TestWorker_MixAndScope(t *testing.T) {

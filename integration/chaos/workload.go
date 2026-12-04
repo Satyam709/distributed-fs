@@ -62,7 +62,8 @@ type Client interface {
 // Classify reports whether err is a definite failure: one after which the
 // operation certainly had no effect. Every other error is ambiguous: the
 // operation may or may not have taken effect, so it must never be recorded
-// as failed. A nil error is not a failure.
+// as failed. A nil error is not a failure. Puts use the narrower
+// putFailedDefinitely.
 func Classify(err error) (definiteFailure bool) {
 	if err == nil {
 		return false
@@ -75,6 +76,20 @@ func Classify(err error) (definiteFailure bool) {
 		return true
 	}
 	return false
+}
+
+// putFailedDefinitely is Classify for a Put, which is narrower: only
+// InvalidArgument (and NameTaken, which the caller checks first) is
+// definite. NotFound is not: a CommitFile applied with its response lost
+// is retried by the leader client, and if another worker deleted the file
+// meanwhile the retry answers NotFound (ErrUploadExpired from the SDK)
+// although the Put took effect. Recording that as failed would make
+// Porcupine report a false violation (Review Focus 1).
+func putFailedDefinitely(err error) bool {
+	if errors.Is(err, dfsclient.ErrUploadExpired) {
+		return false
+	}
+	return status.Code(err) == codes.InvalidArgument
 }
 
 func isNameTaken(err error) bool {
@@ -156,7 +171,7 @@ func (w *Worker) put(ctx context.Context, hist *History) {
 		out = Output{OK: true, FileID: id}
 	case isNameTaken(err):
 		out = Output{NameTaken: true}
-	case Classify(err):
+	case putFailedDefinitely(err):
 		// Failed without effect; Output{} says so.
 	default:
 		out = Output{Ambiguous: true, FileID: id}
