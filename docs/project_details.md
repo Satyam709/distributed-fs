@@ -64,16 +64,14 @@ The system separates the control plane (metadata cluster) from the data plane (s
 
 | Method | Type | Caller | Description |
 |---|---|---|---|
-| `PutChunk` | Client streaming | Client | Upload a chunk to primary node |
+| `WriteChunk` | Bidirectional streaming | Client, storage node | Write a chunk through a chain of nodes (pipelined chain replication); also used for repair copies |
 | `GetChunk` | Server streaming | Client | Download a chunk |
 | `DeleteChunk` | Unary | Metadata | Evict a chunk |
 | `VerifyChunk` | Unary | Metadata | Check chunk integrity |
 
-### ReplicationService (in `proto/storage/v1/storage.proto`)
-
-| Method | Type | Caller | Description |
-|---|---|---|---|
-| `ReplicateChunk` | Bidirectional streaming | Storage node | P2P chunk replication |
+There is no separate ReplicationService any more: `PutChunk` and
+`ReplicateChunk` were replaced by `WriteChunk` (see
+[storage.md](storage.md#write-path-the-writechunk-pipeline)).
 
 ---
 
@@ -83,12 +81,15 @@ The system separates the control plane (metadata cluster) from the data plane (s
 1. Client splits file into 4MB chunks
 2. Client generates file_id (UUID), computes chunk_ids as SHA256(file_id + chunk_index)
 3. Client writes local manifest
-4. Client → MetadataService.CreateFile → receives placement per chunk (primary + replicas)
-5. Client → StorageService.PutChunk (to primary node for each chunk, in parallel)
-6. Primary writes locally, fans out P2P replication to replicas
-7. Primary → MetadataService.CommitChunk (after replication quorum)
+4. Client → MetadataService.CreateFile → receives a write pipeline per chunk (up to RF nodes), plus W and RF
+5. Client → StorageService.WriteChunk to the pipeline's first node (each chunk in parallel);
+   every node stores the chunk and forwards it to the next, acks flow back
+6. On a failure the client drops the blamed nodes, gets replacements via
+   MetadataService.ReplacePipelineNode and rewrites the chunk with a higher generation
+7. Client → MetadataService.CommitChunk with the nodes that confirmed (at least W);
+   chunks below RF are repaired up to RF
 8. Client → MetadataService.CommitFile (after all chunks committed)
-9. Client deletes manifest
+9. Client deletes manifest (kept on failure for `dfs-cli upload --resume`)
 ```
 
 ## File Download Flow

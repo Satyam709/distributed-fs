@@ -120,9 +120,11 @@ sequenceDiagram
 
     Note over Client,S2: Phase 3: File Upload
     Client->>Metadata: CreateFile(fileId, chunkIds)
-    Metadata-->>Client: placements [{chunk1→S1,S2}]
-    Client->>S1: PutChunk(chunk1, replicateTo=[S2])
-    S1->>S2: ReplicateChunk(chunk1)
+    Metadata-->>Client: pipelines [{chunk1→S1,S2}], W, RF
+    Client->>S1: WriteChunk(header{downstream=[S2]}, packets)
+    S1->>S2: WriteChunk(forwarded packets)
+    S2-->>S1: acks
+    S1-->>Client: acks (S1, S2 statuses)
     Client->>Metadata: CommitChunk(chunk1, [S1,S2])
     Client->>Metadata: CommitFile(fileId)
 
@@ -137,7 +139,7 @@ sequenceDiagram
 | # | Scenario | What it validates |
 |---|----------|-------------------|
 | 1 | **RegisterNode → Heartbeat** | Storage node appears in FSM, watcher tracks it, heartbeats update last-seen |
-| 2 | **CreateFile → PutChunk → CommitChunk → GetFile → GetChunk** | Full upload+download round-trip across metadata & storage |
+| 2 | **CreateFile → WriteChunk → CommitChunk → GetFile → GetChunk** | Full upload+download round-trip across metadata & storage |
 | 3 | **Heartbeat carries repair jobs** | After under-replication, heartbeat response includes `RepairInstruction` |
 | 4 | **Node death → repair triggered** | Stop a storage node, watcher marks it suspect/dead, repair scheduler creates jobs |
 
@@ -395,49 +397,22 @@ func TestUploadAndDownload(t *testing.T) {
     require.NoError(t, err)
     require.Len(t, createResp.Placements, 1)
 
-    primary := createResp.Placements[0].Primary
-    t.Logf("primary placement: %s @ %s", primary.NodeId, primary.Address)
+    chain := testutil.PlacementChain(createResp.Placements[0])
+    t.Logf("write chain: %v", testutil.NodeIDs(chain))
 
-    // 3. PutChunk to the primary storage node
-    // Connect to the assigned primary
-    conn, _ := grpc.Dial(primary.Address,
-        grpc.WithTransportCredentials(insecure.NewCredentials()))
-    defer conn.Close()
-    storageClient := pb_storage.NewStorageServiceClient(conn)
-
+    // 3+4. Write the chunk through its WriteChunk pipeline and commit it
+    // with every chain node confirmed (testutil.WriteChunkData followed by
+    // testutil.CommitChunkData, as a client does).
     data := []byte("hello distributed world!")
-    checksum := sha256.Sum256(data)
+    checksum := testutil.UploadChunkData(t, ctx, testCluster.metaClient, chain, fileID, chunkID, data)
 
-    stream, err := storageClient.PutChunk(ctx)
-    require.NoError(t, err)
-
-    err = stream.Send(&pb_storage.PutChunkRequest{
-        ChunkId:  chunkID,
-        FileId:   fileID,
-        Data:     data,
-        Checksum: checksum[:],
-        IsLast:   true,
-    })
-    require.NoError(t, err)
-
-    putResp, err := stream.CloseAndRecv()
-    require.NoError(t, err)
-    assert.Equal(t, int32(200), putResp.Response.Code)
-
-    // 4. CommitChunk
-    _, err = testCluster.metaClient.CommitChunk(ctx, &pb_meta.CommitChunkRequest{
-        ChunkId:        chunkID,
-        FileId:         fileID,
-        ConfirmedNodes: []string{primary.NodeId},
-        Checksum:       checksum[:],
-    })
-    require.NoError(t, err)
+    storageClient := testutil.DialStorage(t, chain[0].Addr)
 
     // 5. CommitFile
     _, err = testCluster.metaClient.CommitFile(ctx, &pb_meta.CommitFileRequest{
         FileId:   fileID,
         FileSize: int64(len(data)),
-        Checksum: checksum[:],
+        Checksum: checksum,
     })
     require.NoError(t, err)
 

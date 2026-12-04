@@ -13,26 +13,27 @@
                                  └──┬──────┬──────┬──────┘
                                     │      │      │
                           register  │      │      │  heartbeat
-                          heartbeats│      │      │  commit_chunk
+                          heartbeats│      │      │  repair results
                                     │      │      │
                ┌────────────────────┼──────┼──────┼────────────────┐
                │                    ▼      ▼      ▼                │
                │           ┌─────────────────────────┐             │
                │           │    Storage Nodes        │             │
-               │           │                         │             │
-         ┌─────┴──────┐    │  storage-1 :4000        │ ── P2P ──   │
-         │   Client    │   │  storage-2 :4000        │ Replicate   │
-         │             │   │  storage-3 :4000        │   Chunk     │
+               │           │                         │  WriteChunk │
+         ┌─────┴──────┐    │  storage-1 :4000        │  pipeline:  │
+         │   Client    │   │  storage-2 :4000        │  1 → 2 → 3  │
+         │             │   │  storage-3 :4000        │             │
          │  dfs-cli    │──►│                         │             │
          │             │   └─────────────────────────┘             │
-         └────────────┘                                            │
+         └────────────┘   (client also calls metadata: CreateFile, │
+                           CommitChunk, ReplacePipelineNode, ...)  │
 ```
 
 The system uses three components connected via gRPC:
 
-1. **Metadata Cluster** — storage nodes register, heartbeat, and commit chunks. Clients create/list/get files and get chunk placements.
-2. **Storage Nodes** — clients upload and download chunks. Storage nodes replicate chunks to each other (P2P).
-3. **Client** — talks to metadata for file operations and to storage nodes for chunk operations.
+1. **Metadata Cluster** — storage nodes register, heartbeat and report repair results. Clients create/list/get files, get a write pipeline per chunk, replace failed pipeline nodes and commit chunks.
+2. **Storage Nodes** — clients write chunks through a chain of storage nodes (`WriteChunk`: each node stores the chunk and forwards it to the next) and download chunks from any replica. Repair copies chunks between storage nodes over the same `WriteChunk` RPC.
+3. **Client** — talks to metadata for file operations and to storage nodes for chunk operations; it commits each chunk once at least W nodes confirmed it.
 
 ---
 
@@ -57,6 +58,13 @@ Environment variables take precedence over JSON file values. Defaults are applie
 | `METADATA_BOOTSTRAP` | `true` for the first node in a new cluster |
 | `METADATA_RAFT_ADVERTISE` | Advertised Raft address (required for Docker/multi-host) |
 | `METADATA_GRPC_ADVERTISE` | Advertised gRPC address that followers hand out when redirecting clients and storage nodes to the leader (required for Docker/multi-host) |
+
+### Replication and Write Quorum
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `METADATA_REPLICATION_FACTOR` | `3` | Target replica count per chunk (RF) |
+| `METADATA_MIN_WRITE_REPLICAS` | `2` | Write quorum W: the fewest nodes that must confirm a chunk before the client may commit it; below RF the chunk is then repaired up to RF. Must satisfy `1 ≤ W ≤ RF`, so a single-replica setup (RF 1) must also set W to 1. JSON key `min_write_replicas` |
 
 ### Failure Detection, Repair and Garbage Collection
 
@@ -117,6 +125,15 @@ Full config reference: [docs/metadata.md](metadata.md)
 
 The JSON keys are `capacity_bytes`, `heartbeat_interval`, `full_block_report_interval` and `shutdown_timeout`. Durations must be positive.
 
+### Write Pipeline
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `STORAGE_PIPELINE_WINDOW` | `16` | Most `WriteChunk` packets (64 KiB each) a pipeline stage holds received but not yet acked upstream |
+| `STORAGE_PIPELINE_ACK_TIMEOUT` | `30s` | How long a stage waits for each downstream ack before reporting the next node unreachable, and, mid-chunk, for the next packet from upstream before aborting |
+
+The JSON keys are `pipeline_window` and `pipeline_ack_timeout`; both must be positive. See [storage.md](storage.md#write-path-the-writechunk-pipeline) for the protocol.
+
 Shutting a storage node down does not deregister it, so a restart does not trigger re-replication: metadata marks a node that stays away dead after `METADATA_DEAD_TIMEOUT` and repairs then.
 
 ### Typical Docker Deployment
@@ -145,6 +162,18 @@ Full config reference: [docs/storage.md](storage.md)
 |---|---|
 | `METADATA_ADDRS` | Comma-separated list of metadata node gRPC addresses |
 
+### Upload Pipeline, Retries and Local Paths
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `PIPELINE_WINDOW` | `16` | Most `WriteChunk` packets in flight per chunk upload (> 0) |
+| `PIPELINE_ACK_TIMEOUT` | `30s` | How long the oldest unacked packet may wait for its ack (> 0) |
+| `RETRY_ATTEMPTS` | `5` | Write attempts per chunk; failed nodes are replaced between attempts |
+| `MANIFEST_DIR` | `<UserCacheDir>/dfs/manifests` (else `.dfs/manifests`) | Resumable-upload manifests (`dfs-cli upload --resume`) |
+| `OUTPUT_DIR` | `.` | Default download directory; must exist |
+
+`FRAME_SIZE` is gone: uploads now travel in fixed 64 KiB `WriteChunk` packets.
+
 ### Typical Usage
 
 ```bash
@@ -164,7 +193,7 @@ Full config reference: [docs/client.md](client.md)
 |---|---|---|---|
 | Metadata | 4001 (default) | gRPC | Client and storage node API |
 | Metadata | 5001 (default) | TCP | Raft internal communication |
-| Storage | 4000 (default) | gRPC | Client chunk operations + P2P replication |
+| Storage | 4000 (default) | gRPC | Client chunk reads/writes, `WriteChunk` forwarding between storage nodes, repair copies |
 
 In multi-node Docker deployments, the `run-cluster.sh` script auto-assigns ports:
 

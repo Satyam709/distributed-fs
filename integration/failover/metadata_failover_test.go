@@ -730,15 +730,19 @@ func TestRedirectTrailer_UsesAdvertisedAddrs(t *testing.T) {
 		raftAddrs[i] = nodeAddrs{bind: "0.0.0.0:" + port, advertise: "127.0.0.1:" + port}
 	}
 
+	// The bootstrap node (index 0) is built last so that its PeerAddrs,
+	// the cluster's initial configuration, hold the final addresses of
+	// its peers: testutil.NewMetadataApp moves a node to a fresh port if
+	// its raft port was taken in the meantime.
 	apps := make([]*metadata.MetadataApp, n)
-	for i := range n {
+	for i := n - 1; i >= 0; i-- {
 		peers := map[string]string{}
 		for j := range n {
 			if j != i {
 				peers[ids[j]] = raftAddrs[j].advertise
 			}
 		}
-		app, err := metadata.NewMetadataApp(metadata.NodeConfig{
+		app, err := testutil.NewMetadataApp(metadata.NodeConfig{
 			NodeID:            ids[i],
 			GRPCAddr:          "0.0.0.0:0",
 			RaftAddr:          raftAddrs[i].bind,
@@ -770,6 +774,7 @@ func TestRedirectTrailer_UsesAdvertisedAddrs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewMetadataApp %d: %v", i, err)
 		}
+		raftAddrs[i] = nodeAddrs{bind: app.Config.RaftAddr, advertise: app.Config.RaftAdvertise}
 		apps[i] = app
 	}
 	defer func() {

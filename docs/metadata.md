@@ -29,7 +29,8 @@ Only the Raft leader handles write operations. Followers redirect clients to the
 | `METADATA_RAFT_DIR` | string | `./data/metadata/raft` | Raft log and snapshot directory |
 | `METADATA_PEER_ADDRS` | string | — | Comma-separated `nodeID:addr` pairs (e.g., `node-2:node-2:5002,node-3:node-3:5003`) |
 | `METADATA_BOOTSTRAP` | bool | `false` | `true` for the first node in a new cluster |
-| `METADATA_REPLICATION_FACTOR` | int | `3` | Target replica count per chunk |
+| `METADATA_REPLICATION_FACTOR` | int | `3` | Target replica count per chunk (RF) |
+| `METADATA_MIN_WRITE_REPLICAS` | int | `2` | Write quorum W: the fewest nodes that must confirm a chunk before its first commit is accepted. Requires `1 ≤ W ≤ RF`; lowering RF to 1 therefore also requires setting this to 1 |
 | `METADATA_SUSPECT_TIMEOUT` | duration | `10s` | Time without a heartbeat before a node is marked suspect (still serves, still counts toward RF) |
 | `METADATA_DEAD_TIMEOUT` | duration | `30s` | Time without a heartbeat before a node is marked dead, its replicas evicted and re-replicated; also how long a draining node may go silent |
 | `METADATA_WATCHER_INTERVAL` | duration | `5s` | NodeWatcher sweep frequency. Must satisfy watcher interval < suspect timeout < dead timeout |
@@ -63,6 +64,7 @@ Only the Raft leader handles write operations. Followers redirect clients to the
   },
   "bootstrap": true,
   "replication_factor": 3,
+  "min_write_replicas": 2,
   "suspect_timeout": "10s",
   "dead_timeout": "30s",
   "watcher_interval": "5s",
@@ -83,7 +85,25 @@ Only the Raft leader handles write operations. Followers redirect clients to the
 }
 ```
 
-The liveness, repair and garbage-collection settings must all be positive; the node refuses to start otherwise.
+The liveness, repair and garbage-collection settings must all be positive; the node refuses to start otherwise. `min_write_replicas` must satisfy `1 ≤ min_write_replicas ≤ replication_factor`.
+
+### Write Quorum (W) and Replication Factor (RF)
+
+Chunks are written by the client through a `WriteChunk` pipeline of up to
+RF storage nodes (see [storage.md](storage.md#write-path-the-writechunk-pipeline)
+and [client.md](client.md#upload-recovery-loop-and-the-w-rule)). Metadata
+enforces the quorum at both ends:
+
+- **Placement** (`CreateFile`): each chunk gets a pipeline of up to RF live
+  nodes, most free space first. Fewer than RF is accepted as long as at
+  least W nodes are available; otherwise `CreateFile` fails with
+  `ResourceExhausted`. The response carries W and RF.
+- **Commit** (`CommitChunk`): the first commit of a chunk must name at
+  least W confirmed, registered nodes, or the FSM rejects it
+  (`ErrTooFewReplicas` → `ResourceExhausted`, which the client treats as a
+  failed attempt and retries). A chunk committed on fewer than RF nodes is
+  queued for repair immediately, and repair tops it up to RF.
+- **Node replacement** (`ReplacePipelineNode`): see the method table.
 
 ---
 
@@ -124,8 +144,8 @@ The liveness, repair and garbage-collection settings must all be positive; the n
 ### External Connections
 
 ```
-Clients ──────► gRPC :4001 (CreateFile, GetFile, ListFiles, etc.)
-Storage Nodes ► gRPC :4001 (RegisterNode, Heartbeat, CommitChunk, ReportRepairResult)
+Clients ──────► gRPC :4001 (CreateFile, StatFile, CommitChunk, ReplacePipelineNode, CommitFile, ...)
+Storage Nodes ► gRPC :4001 (RegisterNode, Heartbeat, ReportCorruption, ReportRepairResult)
 Peers ◄───────► Raft :5001 (log replication, leader election)
 ```
 
@@ -194,13 +214,15 @@ Runs on the Raft leader only. Sweeps the NodeRegistry at `WatcherInterval` (defa
 
 ## Repair Scheduling
 
-Runs on the Raft leader only. Triggered when a node is marked dead.
+Runs on the Raft leader only. Triggered when a node is marked dead, when a
+chunk is committed with fewer than RF replicas (a write that met only the
+quorum W), when a corrupt replica is reported, and by the periodic rescan.
 
-1. Scan all chunks that had a replica on the dead node
+1. Scan all chunks that had a replica on the dead node (or take the chunk that triggered the request)
 2. For each chunk below `ReplicationFactor`, pick a source node (live replica) and a target node (PlacementStrategy — most free space)
 3. Create RepairJob via Raft command
 4. Piggyback repair instruction on next heartbeat response to the source node
-5. Source node replicates chunk to target node via P2P
+5. Source node copies the chunk to the target node as a one-node `WriteChunk` pipeline
 6. Source reports the result, echoing the target and dispatch token; metadata credits only a report for the job's current target and dispatch
 
 ### Piggyback Delivery
@@ -230,12 +252,13 @@ Deletes go back on a later heartbeat response's `delete_chunk_ids`, each checked
 
 | Method | Caller | Description |
 |---|---|---|
-| `CreateFile` | Client | Create file with chunk list, return placements per chunk |
+| `CreateFile` | Client | Create file with chunk list; return a write pipeline (up to RF nodes, at least W) per chunk, plus W and RF |
 | `GetFile` | Client | Return file metadata + chunk list with live node addresses |
 | `DeleteFile` | Client | Delete file, enqueue eviction for all chunk replicas. Idempotent: an already-deleted or unknown ID succeeds |
 | `ListFiles` | Client | List files with optional prefix filter |
 | `CommitFile` | Client | Mark file as complete |
-| `CommitChunk` | Storage node | Update chunk with confirmed replica nodes |
+| `CommitChunk` | Client | Record the nodes that confirmed a chunk's write (≥ W on the first commit) with its checksum and size; queue repair if below RF |
+| `ReplacePipelineNode` | Client | For a chunk of a file still being uploaded, pick up to `count` live nodes (RF when `count` ≤ 0, never more than RF), excluding the given node IDs, so the client can rebuild a pipeline after node failures. Proposes nothing. Returns W and RF too. `ResourceExhausted` when no node is available, `NotFound` when the chunk or upload is gone, `InvalidArgument` when the chunk belongs to another file |
 | `GetChunkLocations` | Client | Return live node addresses for a chunk |
 | `ReportCorruption` | Storage node | Remove node from replica list, trigger repair |
 | `RegisterNode` | Storage node | Register or re-register node with inventory |

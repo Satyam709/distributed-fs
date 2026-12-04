@@ -119,11 +119,11 @@ docker compose -f scripts/docker-compose.yml down
 ### Upload flow
 
 1. Client splits the file into 4 MB chunks, computes chunk IDs as `SHA256(file_id + chunk_index)`, writes a local manifest
-2. Client calls `CreateFile` on metadata — receives chunk placement (primary + replicas)
-3. Client streams each chunk to its primary storage node in parallel
-4. Primary writes locally, fans out replication to replica nodes via P2P
-5. Primary calls `CommitChunk` to metadata after replication quorum
-6. Client calls `CommitFile` after all chunks are committed
+2. Client calls `CreateFile` on metadata — receives a write pipeline per chunk (up to RF storage nodes) and the write quorum W
+3. Client writes each chunk, in parallel, with one `WriteChunk` stream to the first node of its pipeline; each node stores the chunk and forwards it to the next (pipelined chain replication)
+4. On a node failure the client drops the blamed node, gets a replacement via `ReplacePipelineNode` and rewrites the chunk
+5. Client calls `CommitChunk` with the nodes that confirmed the chunk (at least W); chunks below RF are repaired up to RF
+6. Client calls `CommitFile` after all chunks are committed (an interrupted upload resumes with `dfs-cli upload --resume`)
 
 ### Download flow
 
@@ -136,7 +136,7 @@ docker compose -f scripts/docker-compose.yml down
 1. Storage nodes send heartbeats every 3 seconds to metadata
 2. Metadata marks a node Suspect after 10s of silence, Dead after 30s
 3. Dead nodes trigger repair: metadata enqueues jobs, piggybacks them on heartbeat responses to source nodes
-4. Source nodes replicate missing chunks to new targets using the same P2P engine as upload
+4. Source nodes copy missing chunks to new targets over the same `WriteChunk` RPC as uploads (a one-node pipeline)
 5. Restarted nodes with stale replicas are reconciled — stale chunks evicted automatically
 
 ---
@@ -182,10 +182,7 @@ integration/                  - integration tests (e2e, failover, meta_storage)
 Handles file lifecycle (create, commit, get, delete), chunk placement, node registration, heartbeats, and repair coordination. Called by both clients and storage nodes.
 
 ### StorageService (`proto/storage/v1/`)
-Client-facing service on storage nodes. Handles chunk upload (client streaming), chunk download (server streaming), eviction, and verification.
-
-### ReplicationService (`proto/storage/v1/`)
-Internal P2P service between storage nodes. Handles chunk replication using bidirectional streaming for flow control. Clients never call this directly.
+The only service on storage nodes, used by clients and peers alike. `WriteChunk` (bidirectional streaming) writes a chunk through a chain of nodes and carries repair copies; `GetChunk` (server streaming) downloads; `DeleteChunk` and `VerifyChunk` evict and verify. See [docs/storage.md](docs/storage.md#write-path-the-writechunk-pipeline).
 
 ---
 
@@ -220,7 +217,7 @@ make clean             # remove data and manifest directories
 ## Design Decisions
 
 - **Raft for metadata** — avoids single point of failure; automatic leader election ensures availability through minority node failures.
-- **P2P replication** — the primary storage node owns fan-out, keeping metadata lightweight regardless of data volume. Metadata only records outcomes, never transfers bytes.
+- **Pipelined chain replication** — each storage node forwards a chunk to the next node of its pipeline, so every node sends it once; the client commits at a write quorum W and repair tops chunks up to RF. Metadata only records outcomes, never transfers bytes.
 - **Fixed-size chunking** — predictable and simple. Content-defined chunking adds complexity without benefit for a write-once system without deduplication.
 - **Atomic rename for chunk writes** — writing to `.tmp` then renaming guarantees a crash never leaves a corrupt visible chunk.
 - **Piggyback repair on heartbeats** — storage nodes already call metadata every 3s; using that channel for repair delivery avoids metadata maintaining outbound connections.

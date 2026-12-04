@@ -105,6 +105,11 @@ func NewMetadataApp(config NodeConfig, opts ...AppOption) (*MetadataApp, error) 
 	}
 
 	if err := app.initRaft(); err != nil {
+		// Release the raft log store, so the same RaftDir can be opened
+		// again (bolt holds an exclusive file lock until closed).
+		if closeErr := app.store.Close(); closeErr != nil {
+			app.logger.Error("bolt store close error", closeErr)
+		}
 		return nil, err
 	}
 

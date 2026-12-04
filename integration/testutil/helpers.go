@@ -48,11 +48,14 @@ package testutil
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
-	"os"
+	"net"
 	"slices"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -68,7 +71,9 @@ import (
 	"github.com/satyam709/distributed-fs/storage/store"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 // TB is the subset of testing.TB used by cluster constructors.
@@ -86,21 +91,84 @@ type TB interface {
 // Port allocator
 // ---------------------------------------------------------------------------
 
-var raftPort atomic.Int32
+// Raft addresses must be known before a metadata node starts (peers list
+// each other, and a bootstrap configuration names every member), so the
+// raft transport cannot simply bind port 0. Instead the kernel picks a port
+// that is free on every interface at the time of the call, the probe
+// listener is released, and the port is handed out once per process. The
+// short window before the raft transport binds the port is covered by
+// newMetadataApp, which retries with a fresh port on EADDRINUSE.
 
-func init() {
-	raftPort.Store(20000 + int32(os.Getpid()%100)*300)
-}
+const (
+	// raftPortProbes bounds the attempts to get a port not yet handed out.
+	raftPortProbes = 100
+	// raftBindAttempts bounds the attempts to start a metadata node whose
+	// raft port was taken in the meantime.
+	raftBindAttempts = 5
+)
+
+var (
+	raftPortsMu sync.Mutex
+	raftPorts   = map[int]bool{} // ports handed out by this process
+)
 
 func nextRaftAddr() string {
-	port := raftPort.Add(1)
-	return fmt.Sprintf("127.0.0.1:%d", port)
+	raftPortsMu.Lock()
+	defer raftPortsMu.Unlock()
+	for range raftPortProbes {
+		l, err := net.Listen("tcp4", "0.0.0.0:0")
+		if err != nil {
+			panic(fmt.Sprintf("testutil: probe a free raft port: %v", err))
+		}
+		port := l.Addr().(*net.TCPAddr).Port
+		_ = l.Close()
+		if !raftPorts[port] {
+			raftPorts[port] = true
+			return fmt.Sprintf("127.0.0.1:%d", port)
+		}
+	}
+	panic(fmt.Sprintf("testutil: no fresh raft port after %d probes", raftPortProbes))
 }
 
-// NextRaftAddr returns the next available RAFT address for test clusters.
-// Exported for use by per-test cluster constructors.
+// NextRaftAddr returns a 127.0.0.1 address whose port was free on every
+// interface when probed and is never handed out twice by this process.
+// Prefer NewMetadataApp to start a node on it: it retries with a fresh port
+// if the port was taken before the raft transport bound it.
 func NextRaftAddr() string {
 	return nextRaftAddr()
+}
+
+// withPort returns hostPort with its port replaced by port's.
+func withPort(hostPort, port string) string {
+	host, _, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		return hostPort
+	}
+	return net.JoinHostPort(host, port)
+}
+
+// newMetadataApp builds a metadata node from cfg. When its raft port turns
+// out to be taken (EADDRINUSE), it moves the raft address, and the raft
+// advertise address if set, to a fresh port and tries again. The returned
+// app's Config holds the addresses it bound.
+func newMetadataApp(cfg metadata.NodeConfig) (*metadata.MetadataApp, error) {
+	var err error
+	for range raftBindAttempts {
+		var app *metadata.MetadataApp
+		app, err = metadata.NewMetadataApp(cfg)
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			return app, err
+		}
+		_, port, splitErr := net.SplitHostPort(nextRaftAddr())
+		if splitErr != nil {
+			return nil, splitErr
+		}
+		cfg.RaftAddr = withPort(cfg.RaftAddr, port)
+		if cfg.RaftAdvertise != "" {
+			cfg.RaftAdvertise = withPort(cfg.RaftAdvertise, port)
+		}
+	}
+	return nil, fmt.Errorf("raft port still in use after %d attempts: %w", raftBindAttempts, err)
 }
 
 // Repair scheduler timings for single-metadata test clusters: ticks and
@@ -114,8 +182,86 @@ const (
 // MetaOption adjusts a metadata node's config before the node is built.
 type MetaOption func(*metadata.NodeConfig)
 
-// StorageOption adjusts a storage node's config before the node is built.
-type StorageOption func(*storage.StorageNodeConfig)
+// StorageSetup is how one storage node of a test cluster is built.
+type StorageSetup struct {
+	// Index is the node's position in the cluster (storage-<Index>).
+	Index int
+	// Config is the node's config, adjustable before the node is built.
+	Config *storage.StorageNodeConfig
+	// CapacityBytes caps the node's disk store. It steers placement, which
+	// prefers the nodes with the most free space.
+	CapacityBytes uint64
+	// NodeOptions are passed to storage.NewStorageNode.
+	NodeOptions []storage.NodeOption
+}
+
+// StorageOption adjusts a storage node before it is built.
+type StorageOption func(*StorageSetup)
+
+// defaultStorageCapacity is a test storage node's disk store capacity.
+const defaultStorageCapacity = 256 * 1024 * 1024
+
+// ForStorageNode applies opts to storage node i only.
+func ForStorageNode(i int, opts ...StorageOption) StorageOption {
+	return func(s *StorageSetup) {
+		if s.Index != i {
+			return
+		}
+		for _, opt := range opts {
+			opt(s)
+		}
+	}
+}
+
+// WithStorageServerOptions adds gRPC server options (for example
+// interceptors) to the storage node.
+func WithStorageServerOptions(o ...grpc.ServerOption) StorageOption {
+	return func(s *StorageSetup) {
+		s.NodeOptions = append(s.NodeOptions, storage.WithServerOptions(o...))
+	}
+}
+
+// WithStorageCapacity caps the storage node's disk store at bytes. Combine
+// with ForStorageNode to give nodes different capacities and so fix the
+// order in which placement picks them.
+func WithStorageCapacity(bytes uint64) StorageOption {
+	return func(s *StorageSetup) {
+		s.CapacityBytes = bytes
+	}
+}
+
+// FailWriteChunkOnce returns a stream interceptor that breaks the first
+// WriteChunk stream it sees: once the stream has received afterPackets data
+// packets (the header does not count), its next RecvMsg fails with
+// codes.Unavailable, as if the upstream connection had dropped. Every later
+// stream, and every other method, passes through.
+func FailWriteChunkOnce(afterPackets int) grpc.StreamServerInterceptor {
+	var used atomic.Bool
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if info.FullMethod != pb_storage.StorageService_WriteChunk_FullMethodName || !used.CompareAndSwap(false, true) {
+			return handler(srv, ss)
+		}
+		return handler(srv, &failingWriteStream{ServerStream: ss, after: afterPackets})
+	}
+}
+
+// failingWriteStream fails RecvMsg once after data packets went through.
+type failingWriteStream struct {
+	grpc.ServerStream
+	after int
+	seen  int
+}
+
+func (f *failingWriteStream) RecvMsg(m any) error {
+	if f.seen >= f.after {
+		return status.Errorf(codes.Unavailable, "injected failure after %d data packets", f.seen)
+	}
+	err := f.ServerStream.RecvMsg(m)
+	if p, ok := m.(*pb_storage.WritePacket); ok && err == nil && p.GetData() != nil {
+		f.seen++
+	}
+	return err
+}
 
 // FastLiveness shortens failure detection and repair so tests can wait for
 // a node to turn dead (or alive again) within seconds: suspect after 1s
@@ -131,9 +277,9 @@ func FastLiveness(c *metadata.NodeConfig) {
 
 // FastStorage makes a storage node heartbeat every 200ms and send a full
 // block report every second.
-func FastStorage(c *storage.StorageNodeConfig) {
-	c.HeartbeatInterval = 200 * time.Millisecond
-	c.FullBlockReportInterval = 1 * time.Second
+func FastStorage(s *StorageSetup) {
+	s.Config.HeartbeatInterval = 200 * time.Millisecond
+	s.Config.FullBlockReportInterval = 1 * time.Second
 }
 
 // storageSpec is what a storage node was started with, kept so the node
@@ -145,6 +291,8 @@ type storageSpec struct {
 	rf        int
 	opts      []StorageOption
 	checksums interface{ CleanUp() }
+	nodeID    string      // set by start
+	store     store.Store // the current incarnation's disk store
 }
 
 // ---------------------------------------------------------------------------
@@ -209,7 +357,7 @@ func StartTestClusterWith(t TB, numStorage int, metaCfg metadata.NodeConfig, sto
 	t.Helper()
 	c := &TestCluster{}
 
-	app, err := metadata.NewMetadataApp(metaCfg)
+	app, err := newMetadataApp(metaCfg)
 	if err != nil {
 		t.Fatalf("NewMetadataApp: %v", err)
 	}
@@ -272,6 +420,16 @@ func (c *TestCluster) RestartStorageNode(t TB, i int) {
 	c.StorageCs[i] = pb_storage.NewStorageServiceClient(conn)
 }
 
+// Store returns the disk store of storage node i (its current incarnation).
+func (c *TestCluster) Store(i int) store.Store {
+	return c.storageSpecs[i].store
+}
+
+// NodeID returns the node ID of storage node i.
+func (c *TestCluster) NodeID(i int) string {
+	return c.storageSpecs[i].nodeID
+}
+
 func (c *TestCluster) Shutdown() {
 	for _, conn := range c.StorageConns {
 		_ = conn.Close()
@@ -330,7 +488,12 @@ func StartMultiMetadataCluster(t TB, numNodes int, metaOpts ...MetaOption) *Mult
 		raftAddrs[nodeID] = nextRaftAddr()
 	}
 
-	for i := range numNodes {
+	// Build the bootstrap node (index 0) last: only its PeerAddrs matter,
+	// as they form the cluster's initial configuration, so it must see the
+	// final address of every peer, including any that newMetadataApp moved
+	// to a fresh port.
+	mc.Apps = make([]*metadata.MetadataApp, numNodes)
+	for i := numNodes - 1; i >= 0; i-- {
 		nodeID := fmt.Sprintf("meta-test-%d", i+1)
 		raftDir := t.TempDir()
 
@@ -373,11 +536,12 @@ func StartMultiMetadataCluster(t TB, numNodes int, metaOpts ...MetaOption) *Mult
 			opt(&metaCfg)
 		}
 
-		app, err := metadata.NewMetadataApp(metaCfg)
+		app, err := newMetadataApp(metaCfg)
 		if err != nil {
 			t.Fatalf("NewMetadataApp %d: %v", i, err)
 		}
-		mc.Apps = append(mc.Apps, app)
+		raftAddrs[nodeID] = app.Config.RaftAdvertiseAddr()
+		mc.Apps[i] = app
 	}
 
 	errCh := make(chan error, numNodes)
@@ -552,29 +716,6 @@ func (s *storageSpec) start(t TB, logger *logging.CLogger, cleanups *[]func()) (
 	*cleanups = append(*cleanups, cs.CleanUp)
 	s.checksums = cs
 
-	journal := service.NewJournal()
-	ds, err := store.NewDiskStore(
-		store.WithChecksumStore(cs),
-		store.WithRootDir(dir),
-		store.WithSplitLevel(2),
-		store.WithCapacityLimit(256*1024*1024),
-		store.WithChangeListener(journal),
-	)
-	if err != nil {
-		t.Fatalf("disk store %d: %v", i, err)
-	}
-	report, err := ds.Recover()
-	if err != nil {
-		t.Fatalf("disk store %d recover: %v", i, err)
-	}
-	t.Logf("storage node %d recovery: %+v", i, report)
-
-	rp := retry.Policy{MaxAttempts: 3, Base: 100 * time.Millisecond, Max: 5 * time.Second, Multiplier: 2.0}
-	mc, err := metaclient.NewMetadataClient(metaAddrs, rp, 10*time.Second)
-	if err != nil {
-		t.Fatalf("metaclient %d: %v", i, err)
-	}
-
 	nodeID := fmt.Sprintf("storage-%d", i)
 	cfg := storage.StorageNodeConfig{
 		NodeID:            nodeID,
@@ -594,11 +735,35 @@ func (s *storageSpec) start(t TB, logger *logging.CLogger, cleanups *[]func()) (
 		PipelineWindow:          storage.DefaultStoragePipelineWindow,
 		PipelineAckTimeout:      storage.DefaultStoragePipelineAckTimeout,
 	}
+	setup := &StorageSetup{Index: i, Config: &cfg, CapacityBytes: defaultStorageCapacity}
 	for _, opt := range s.opts {
-		opt(&cfg)
+		opt(setup)
 	}
 
-	node, err := storage.NewStorageNode(cfg, logger, ds, mc, journal)
+	journal := service.NewJournal()
+	ds, err := store.NewDiskStore(
+		store.WithChecksumStore(cs),
+		store.WithRootDir(dir),
+		store.WithSplitLevel(2),
+		store.WithCapacityLimit(setup.CapacityBytes),
+		store.WithChangeListener(journal),
+	)
+	if err != nil {
+		t.Fatalf("disk store %d: %v", i, err)
+	}
+	report, err := ds.Recover()
+	if err != nil {
+		t.Fatalf("disk store %d recover: %v", i, err)
+	}
+	t.Logf("storage node %d recovery: %+v", i, report)
+
+	rp := retry.Policy{MaxAttempts: 3, Base: 100 * time.Millisecond, Max: 5 * time.Second, Multiplier: 2.0}
+	mc, err := metaclient.NewMetadataClient(metaAddrs, rp, 10*time.Second)
+	if err != nil {
+		t.Fatalf("metaclient %d: %v", i, err)
+	}
+
+	node, err := storage.NewStorageNode(cfg, logger, ds, mc, journal, setup.NodeOptions...)
 	if err != nil {
 		t.Fatalf("NewStorageNode %d: %v", i, err)
 	}
@@ -606,6 +771,7 @@ func (s *storageSpec) start(t TB, logger *logging.CLogger, cleanups *[]func()) (
 		t.Fatalf("StorageNode.Start %d: %v", i, err)
 	}
 
+	s.nodeID, s.store = nodeID, ds
 	addr := node.BoundAddr()
 	t.Logf("storage node %q listening on %s", nodeID, addr)
 	return node, addr
@@ -731,8 +897,10 @@ func BuildMetaConfig(nodeID, raftAddr, raftDir string, bootstrap bool, replicati
 }
 
 // NewMetadataApp creates and returns a MetadataApp from the given config.
+// If the raft port was taken since it was allocated, it retries on a fresh
+// port; the app's Config holds the address it bound.
 func NewMetadataApp(cfg metadata.NodeConfig) (*metadata.MetadataApp, error) {
-	return metadata.NewMetadataApp(cfg)
+	return newMetadataApp(cfg)
 }
 
 // DialMeta dials a metadata node and returns the connection and client.

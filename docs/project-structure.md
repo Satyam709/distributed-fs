@@ -17,7 +17,7 @@ distributed-fs/
 │   │       └── metadata.proto
 │   └── storage/
 │       └── v1/
-│           └── storage.proto        ← StorageService + ReplicationService
+│           └── storage.proto        ← StorageService (WriteChunk pipeline, GetChunk, ...)
 │
 ├── gen/                            ← generated proto code, never edit manually
 │   └── proto/

@@ -54,10 +54,10 @@ Thin wrapper around StorageService gRPC stubs. One instance per storage node add
 
 Methods needed:
 
-- `PutChunk(chunk_id, file_id, chunk_index, data, checksum, replicate_to)` → opens client stream, sends frames, closes and receives response
+- `WriteChunk(chain, header, data)` → opens a `WriteChunk` stream to the chain's first node and sends the chunk as 64 KiB packets through `internal/pipeline.Send`; returns the per-node statuses of the final ack
 - `GetChunk(chunk_id, offset)` → opens server stream, receives frames, writes to provided writer
 
-Framing logic lives here — PutChunk splits data into 32KB frames and sends them one by one. GetChunk receives frames and assembles into the provided writer.
+> Superseded: the write path is now WriteChunk (pipelined chain replication; `PutChunk` and `FRAME_SIZE` are gone); see docs/storage.md.
 
 ---
 
@@ -68,7 +68,7 @@ Orchestrates the full upload of one file. Takes chunk descriptors + placement ma
 Responsibilities:
 
 - Semaphore-limited goroutine pool — max N concurrent chunk uploads (configurable, default 4)
-- For each chunk: read bytes from file at the correct offset, compute checksum, call `StorageClient.PutChunk`
+- For each chunk: read bytes from file at the correct offset, compute checksum, write it through its pipeline with `StorageClient.WriteChunk` and commit it with `CommitChunk` once at least W nodes confirm (see docs/client.md, "Upload recovery loop")
 - On success: update manifest status to done
 - On failure: retry up to 3 times before marking failed
 - Collect results — report which chunks succeeded and which failed

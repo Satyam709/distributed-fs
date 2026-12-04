@@ -1,18 +1,23 @@
 package storage
 
 import (
+	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	pb_storage "github.com/satyam709/distributed-fs/gen/proto/storage/v1"
 	"github.com/satyam709/distributed-fs/internal/logging"
 	"github.com/satyam709/distributed-fs/storage/metaclient"
 	"github.com/satyam709/distributed-fs/storage/service"
 	"github.com/satyam709/distributed-fs/storage/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
-func makeNode(t *testing.T, addr string) *StorageNode {
+func makeNode(t *testing.T, addr string, opts ...NodeOption) *StorageNode {
 	t.Helper()
 
 	dir := t.TempDir()
@@ -56,6 +61,7 @@ func makeNode(t *testing.T, addr string) *StorageNode {
 		ds,
 		&metaclient.MockMetaForNode{},
 		journal,
+		opts...,
 	)
 	require.NoError(t, err)
 	return node
@@ -71,6 +77,28 @@ func TestStorageNode_StartAndStop(t *testing.T) {
 	node := makeNode(t, ":0") // OS picks an available port
 	require.NoError(t, node.Start())
 	node.Stop() // must not hang or panic
+}
+
+// TestStorageNode_WithServerOptions_InstallsInterceptor checks that server
+// options passed with WithServerOptions reach the node's gRPC server.
+func TestStorageNode_WithServerOptions_InstallsInterceptor(t *testing.T) {
+	var calls atomic.Int32
+	count := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+		calls.Add(1)
+		return h(ctx, req)
+	}
+	node := makeNode(t, "127.0.0.1:0", WithServerOptions(grpc.UnaryInterceptor(count)))
+	require.NoError(t, node.Start())
+	t.Cleanup(node.Stop)
+
+	conn, err := grpc.NewClient(node.BoundAddr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _ = pb_storage.NewStorageServiceClient(conn).VerifyChunk(ctx, &pb_storage.VerifyChunkRequest{ChunkId: "absent"})
+
+	assert.Equal(t, int32(1), calls.Load(), "the interceptor must see the VerifyChunk call")
 }
 
 // TestStorageNode_Stop_BeforeStart checks that calling Stop on a node that

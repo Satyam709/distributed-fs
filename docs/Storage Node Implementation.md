@@ -55,6 +55,8 @@ Used for resumable uploads — if upload fails halfway, client reads manifest, s
 
 ## 3. Upload Flow (End to End)
 
+> Superseded: the write path is now WriteChunk; see docs/storage.md.
+
 ```
 CLIENT                        METADATA                   STORAGE NODES
   │                               │                            │
@@ -90,9 +92,8 @@ CLIENT                        METADATA                   STORAGE NODES
 
 **Key rules:**
 
-- Client uploads to primary node only — never directly to replicas
-- Primary handles P2P fan-out to replica nodes concurrently
-- `CommitChunk` is called by the **storage node**, not the client — metadata only records confirmed durable state
+- Client opens one `WriteChunk` stream to the first node of the chunk's pipeline; each node stores the chunk and forwards it to the next (no primary fan-out)
+- `CommitChunk` is called by the **client**, with the nodes the final ack confirmed (at least W) — metadata only records confirmed durable state
 - `CommitFile` is called by the client only after all chunks are committed
 - Metadata does not touch chunk bytes at any point
 
@@ -182,8 +183,7 @@ StorageNode
   │     └── RetryPolicy
   ├── HeartbeatSender
   └── gRPC Server
-        ├── StorageServiceHandler
-        └── ReplicationServiceHandler
+        └── StorageServiceHandler (WriteChunk → pipeline Stage)
 ```
 
 ### ChunkStore Interface
@@ -207,7 +207,7 @@ One instance per active write. Responsibilities:
 
 ### ChunkReader
 
-One instance per active read. Reads `.chunk` file in 32KB frames, returns each frame with `isLast` flag. Used by both `GetChunk` (client download) and `ReplicateChunk` (peer transfer) — same primitive.
+One instance per active read. Reads `.chunk` file in 32KB frames, returns each frame with `isLast` flag. Used by both `GetChunk` (client download) and repair copies over `WriteChunk` — same primitive.
 
 ### PeerDialer
 
@@ -221,6 +221,9 @@ gRPC connection pool to other storage nodes.
 - `CloseAll()` — graceful shutdown
 
 ### ReplicationManager
+
+> Superseded: the write path is now WriteChunk; see docs/storage.md.
+(It now only runs repair jobs, copying each chunk to its target as a one-node `WriteChunk` pipeline.)
 
 Core P2P engine. Two entry points, one underlying primitive.
 
@@ -302,7 +305,7 @@ notices the absence through its suspect/dead timeouts):
 
 | Method | Type | Caller | Input | Output | Notes |
 | --- | --- | --- | --- | --- | --- |
-| `PutChunk` | Client streaming | Client | frames: chunk_id, file_id, index, offset, data, is_last, checksum, replicate_to (on first frame) | success, bytes_written, checksum confirmed | Triggers replication fan-out after finalize |
+| `WriteChunk` | Bidirectional streaming | Client, storage node | header (chunk_id, file_id, generation, downstream, expected size and SHA256), then 64 KiB data packets | one ack per packet with every chain node's status | Pipelined chain replication and repair copies; see docs/storage.md |
 | `GetChunk` | Server streaming | Client | chunk_id, offset, max_bytes | frames: data, offset, is_last | ChunkReader streams in 32KB frames |
 | `DeleteChunk` | Unary | Metadata | chunk_id | ack | Eviction — idempotent, not an error if already gone |
 | `VerifyChunk` | Unary | Metadata | chunk_id, expected_checksum | valid bool, actual_checksum | Reports corruption if mismatch |
@@ -310,6 +313,9 @@ notices the absence through its suspect/dead timeouts):
 ---
 
 ### ReplicationService (storage node → storage node, internal only)
+
+> Superseded: the write path is now WriteChunk; see docs/storage.md.
+(Removed: peers now use `StorageService.WriteChunk`. Kept below for history.)
 
 | Method | Type | Caller | Input | Output | Notes |
 | --- | --- | --- | --- | --- | --- |
@@ -328,17 +334,18 @@ Client
   ├── MetadataService.CommitFile       after all chunks done
   ├── MetadataService.ListFiles        browse
   ├── MetadataService.GetChunkLocations  during download
-  ├── StorageService.PutChunk          one call per chunk, upload
+  ├── MetadataService.CommitChunk      per chunk, once ≥ W nodes confirmed
+  ├── MetadataService.ReplacePipelineNode  when pipeline nodes fail
+  ├── StorageService.WriteChunk        one stream per chunk attempt, upload
   └── StorageService.GetChunk          one call per chunk, download
 
 Storage Node (as gRPC client)
   ├── MetadataService.RegisterNode     on startup
   ├── MetadataService.DeregisterNode   on an explicit drain (admin action)
   ├── MetadataService.Heartbeat        every 3s
-  ├── MetadataService.CommitChunk      after replication complete
   ├── MetadataService.ReportCorruption when verify fails
   ├── MetadataService.ReportRepairFailure when repair job exhausts retries
-  └── ReplicationService.ReplicateChunk  peer to peer chunk transfer
+  └── StorageService.WriteChunk        forwarding down a pipeline, and repair copies
 
 Metadata Node (as gRPC client)
   ├── StorageService.DeleteChunk       eviction instructions
@@ -348,6 +355,8 @@ Metadata Node (as gRPC client)
 ---
 
 ## 8. P2P Replication Flow
+
+> Superseded: the write path is now WriteChunk; see docs/storage.md.
 
 ### Upload Path (client-triggered)
 
@@ -441,8 +450,8 @@ Resolution during reconciliation:
 | chunk_index storage | Implicit array position in file record | No separate field needed, reassembly is trivial |
 | Directory layout | Two-level sharding (ab/12/...) | Scales to millions of chunks without inode limits |
 | Write strategy | tmp → fsync → atomic rename | Crash safety — no partial chunks ever visible |
-| Replication trigger | Primary node owns fan-out | Keeps metadata lightweight, no per-chunk coordination |
-| CommitChunk caller | Storage node, not client | Metadata only records confirmed durable state |
+| Replication | Pipelined chain replication (`WriteChunk`): each node forwards to the next | Each node sends a chunk once; failures are blamed per node so the client can replace them |
+| CommitChunk caller | Client, with the nodes the final ack confirmed (≥ W) | Metadata only records confirmed durable state |
 | Repair job delivery | Piggybacked on heartbeat response | Metadata never opens connections to storage nodes |
 | Connection pooling | RWMutex + health check + keepalive | Reuse connections, detect dead peers fast |
 | Concurrency limit | Semaphore on outbound streams (max 8) | Prevent disk/network saturation |

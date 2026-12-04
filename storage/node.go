@@ -50,14 +50,26 @@ type StorageNode struct {
 	registerer         service.NodeRegisterer
 	journal            *service.Journal
 	heartbeatSender    *service.HeartbeatSender
+	serverOpts         []grpc.ServerOption
 	stopOnce           sync.Once
+}
+
+// NodeOption adjusts a StorageNode at construction.
+type NodeOption func(*StorageNode)
+
+// WithServerOptions adds gRPC server options, applied after the node's own
+// (for example interceptors, used by tests to inject failures).
+func WithServerOptions(o ...grpc.ServerOption) NodeOption {
+	return func(s *StorageNode) {
+		s.serverOpts = append(s.serverOpts, o...)
+	}
 }
 
 // NewStorageNode constructs a StorageNode. journal must be the change
 // listener of store (see store.WithChangeListener), registered before
 // Recover, so that heartbeats report every chunk added or removed. Returns an
 // error if any argument is nil. Call Start to bind and begin serving.
-func NewStorageNode(cfg StorageNodeConfig, logger *logging.CLogger, store store.Store, metaClient metaclient.StorageMetadataClientInterface, journal *service.Journal) (*StorageNode, error) {
+func NewStorageNode(cfg StorageNodeConfig, logger *logging.CLogger, store store.Store, metaClient metaclient.StorageMetadataClientInterface, journal *service.Journal, opts ...NodeOption) (*StorageNode, error) {
 	if store == nil {
 		return nil, errors.New("StorageNode: store must not be nil")
 	}
@@ -79,7 +91,7 @@ func NewStorageNode(cfg StorageNodeConfig, logger *logging.CLogger, store store.
 		AckTimeout: cfg.PipelineAckTimeout,
 	}, store, dialer, pipeline.NewRegistry(), logger)
 
-	return &StorageNode{
+	node := &StorageNode{
 		config:             cfg,
 		store:              store,
 		logger:             logger,
@@ -88,7 +100,11 @@ func NewStorageNode(cfg StorageNodeConfig, logger *logging.CLogger, store store.
 		peerDialer:         dialer,
 		replicationManager: manager,
 		stage:              stage,
-	}, nil
+	}
+	for _, opt := range opts {
+		opt(node)
+	}
+	return node, nil
 }
 
 // GetNodeID returns the unique identifier for this storage node.
@@ -179,7 +195,7 @@ func (s *StorageNode) Start() (err error) {
 	}()
 
 	// 2. Wire gRPC services.
-	s.grpcServer = grpc.NewServer(serverOptions(s.config)...)
+	s.grpcServer = grpc.NewServer(append(serverOptions(s.config), s.serverOpts...)...)
 
 	storageServer, err := server.NewStorageServerHandler(s.store, s.logger, s.metaClient, s.config.NodeID, s.stage)
 	if err != nil {
