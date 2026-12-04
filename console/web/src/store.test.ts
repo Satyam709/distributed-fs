@@ -188,6 +188,22 @@ describe("reduce", () => {
     expect(up.recentEvents.map((e) => e.type)).toEqual(["backend_unavailable", "backend_recovered"]);
   });
 
+  it("a snapshot with a cluster clears backend unavailability", () => {
+    // A reconnect during an outage misses backend_recovered: the hub
+    // publishes it once and replays nothing to new subscribers.
+    const s = withSnapshot({ cluster: cluster(), repairs: [] });
+    const down = reduce(s, { type: "backend_unavailable", at_unix_ms: at, data: {} });
+    const got = reduce(down, { type: "snapshot", snapshot: { cluster: cluster(), repairs: [] } });
+    expect(got.backendAvailable).toBe(true);
+  });
+
+  it("a snapshot without a cluster keeps backend unavailability", () => {
+    const s = withSnapshot({ cluster: cluster(), repairs: [] });
+    const down = reduce(s, { type: "backend_unavailable", at_unix_ms: at, data: {} });
+    const got = reduce(down, { type: "snapshot", snapshot: { cluster: null, repairs: [] } });
+    expect(got.backendAvailable).toBe(false);
+  });
+
   it("events before the first cluster are only logged", () => {
     const s = withSnapshot({ cluster: null, repairs: [] });
     const got = reduce(s, {

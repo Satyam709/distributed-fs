@@ -48,8 +48,9 @@ export const initialState: ClusterState = {
  * Applies one message to the state. It is pure: the input is never
  * mutated.
  *
- * A snapshot replaces the cluster and the repair jobs; the event log is
- * kept, so it survives the stream reconnecting. A cluster message installs
+ * A snapshot replaces the cluster and the repair jobs, and one with a
+ * cluster marks the backend available; the event log is kept, so it
+ * survives the stream reconnecting. A cluster message installs
  * a status fetched from GET /api/cluster. Every event is appended to
  * recentEvents; events that need a cluster status are only logged until
  * one arrives.
@@ -57,7 +58,15 @@ export const initialState: ClusterState = {
 export function reduce(state: ClusterState, msg: ClusterMessage): ClusterState {
   switch (msg.type) {
     case "snapshot":
-      return { ...state, cluster: msg.snapshot.cluster, repairs: msg.snapshot.repairs };
+      return {
+        ...state,
+        cluster: msg.snapshot.cluster,
+        repairs: msg.snapshot.repairs,
+        // The hub sends backend_recovered once and replays nothing, so a
+        // stream reopened after a recovery would never see it; a snapshot
+        // carrying a cluster proves the backend has been reachable.
+        backendAvailable: msg.snapshot.cluster !== null || state.backendAvailable,
+      };
     case "cluster":
       return { ...state, cluster: msg.cluster };
     default: {

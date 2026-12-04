@@ -2,6 +2,9 @@ module github.com/satyam709/distributed-fs
 
 go 1.25.6
 
+// The web UI's npm dependencies can ship Go packages; keep them out of ./...
+ignore ./console/web/node_modules
+
 require (
 	github.com/google/uuid v1.6.0
 	github.com/hashicorp/raft v1.7.3
