@@ -1159,3 +1159,37 @@ func TestTick_ClosesFailedJobOfDeletedChunk(t *testing.T) {
 	assert.Equal(t, fsm.RepairStatusDone, h.job("j1").Status, "no deficit: the chunk is being deleted")
 	assert.Empty(t, h.prop.ofType(fsm.CmdCreateRepairJob))
 }
+
+func TestNodeRegistered_RequeuesItsDispatchedJobs(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b")
+	h.completeChunk("c2", "a", "b")
+	h.createJob("j1", "c1", "a", "c") // dispatched to a, which restarts
+	h.createJob("j2", "c2", "b", "c") // dispatched to b, which does not
+	h.rs.DispatchForNode("a")
+	h.rs.DispatchForNode("b")
+
+	h.clock.Set(t0.Add(10 * time.Second)) // far within the job timeout
+	h.rs.NodeRegistered("a")
+
+	j1 := h.job("j1")
+	assert.Equal(t, fsm.RepairStatusFailed, j1.Status, "a's dispatched job was lost with its process")
+	assert.Zero(t, j1.Attempts, "a restart is not the job's failure")
+	assert.Equal(t, fsm.RepairStatusInProgress, h.job("j2").Status, "another source's job is untouched")
+
+	// The retry path re-plans it right away.
+	h.clock.Set(t0.Add(12 * time.Second))
+	h.rs.Tick()
+	assert.Equal(t, fsm.RepairStatusPending, h.job("j1").Status)
+
+	// A success a's old process still managed to report is accepted.
+	h2 := newHarness(t)
+	h2.completeChunk("c1", "a", "b")
+	h2.createJob("j1", "c1", "a", "c")
+	dispatched := h2.rs.DispatchForNode("a")
+	require.Len(t, dispatched, 1)
+	h2.rs.NodeRegistered("a")
+	require.NoError(t, h2.rs.OnJobComplete(reportFor(dispatched[0], true, "")))
+	assert.Equal(t, fsm.RepairStatusDone, h2.job("j1").Status)
+	assert.Contains(t, h2.replicas("c1"), "c")
+}

@@ -351,6 +351,33 @@ func (rs *RepairScheduler) DispatchForNode(nodeID string) []fsm.RepairJob {
 	return dispatched
 }
 
+// NodeRegistered tells the scheduler that nodeID registered, which a
+// storage node does when it starts: its repair queue is in memory, so any
+// job dispatched to it as the source before is lost, and no report will
+// come. Such in-progress jobs go back through the retry path at once
+// (without spending an attempt) instead of waiting out JobTimeout: a node
+// that restarted within the dead timeout never stops being a valid source,
+// so nothing else reclaims them. A success the node still reports for one
+// is accepted (see OnJobComplete). Nothing happens on a follower.
+func (rs *RepairScheduler) NodeRegistered(nodeID string) {
+	if !rs.proposer.IsLeader() {
+		return
+	}
+	rs.planMu.Lock()
+	defer rs.planMu.Unlock()
+	jobs, _ := rs.fsm.GetJobsByStatus(fsm.RepairStatusInProgress)
+	now := rs.cfg.Now()
+	for _, job := range jobs {
+		if job.SourceNodeID != nodeID {
+			continue
+		}
+		rs.logger.Info("requeueing repair job of a restarted source", "jobID", job.JobID, "chunkID", job.ChunkID, "nodeID", nodeID)
+		if err := ignoreConflict(rs.requeue(job, now, "source node restarted before reporting")); err != nil {
+			rs.logger.Warn("failed to requeue repair job", "jobID", job.JobID, "err", err)
+		}
+	}
+}
+
 // RepairReport is a storage node's report on one dispatch of a repair job.
 type RepairReport struct {
 	JobID string

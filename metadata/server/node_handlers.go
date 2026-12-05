@@ -40,6 +40,11 @@ func (h *MetadataServiceHandler) RegisterNode(ctx context.Context, req *pb.Regis
 
 	// Registration counts as a heartbeat for liveness purposes.
 	h.deps.Watcher.Observe(req.NodeId)
+	// A registering node has just started: repair jobs dispatched to it
+	// before were lost with its old process.
+	if h.deps.Scheduler != nil {
+		h.deps.Scheduler.NodeRegistered(req.NodeId)
+	}
 
 	// The registration's chunk list is a full block report. It is applied
 	// in the background; its deletes go out on a later heartbeat.
