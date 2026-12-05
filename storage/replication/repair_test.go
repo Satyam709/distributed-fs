@@ -20,7 +20,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"sync"
 )
 
 const mgr_chunkId = "deadbeef0123456789ab"
@@ -299,4 +302,62 @@ func TestReplicationManager_Stop_DrainsWorkers(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Stop() timed out — possible deadlock")
 	}
+}
+
+// flakyMeta fails the first failures repair reports with code, then
+// records them like recordingMeta.
+type flakyMeta struct {
+	*recordingMeta
+	code     codes.Code
+	mu       sync.Mutex
+	failures int
+	calls    int
+}
+
+func (m *flakyMeta) ReportRepairResult(ctx context.Context, in *pb_meta.ReportRepairResultRequest, opts ...grpc.CallOption) (*pb_meta.ReportRepairResultResponse, error) {
+	m.mu.Lock()
+	m.calls++
+	fail := m.calls <= m.failures
+	m.mu.Unlock()
+	if fail {
+		return nil, status.Error(m.code, "metadata leader unavailable")
+	}
+	return m.recordingMeta.ReportRepairResult(ctx, in, opts...)
+}
+
+func (m *flakyMeta) callCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.calls
+}
+
+// TestRepair_ReportRetriedUntilRecorded is the regression test for a repair
+// job left in-progress past the convergence deadline (chaos mixed, seed 5):
+// its source sent its one report while the metadata leader was down, and
+// nothing else ever closed the job until the scheduler's 2 min job
+// timeout. A report that fails transiently is now retried until recorded.
+func TestRepair_ReportRetriedUntilRecorded(t *testing.T) {
+	meta := &flakyMeta{recordingMeta: newRecordingMeta(), code: codes.Unavailable, failures: 3}
+	mgr, ds := makeManagerWith(t, meta)
+	writeChunk(t, ds, mgr_chunkId, testPayload(64*1024))
+	target := startTarget(t, "node-t")
+
+	require.True(t, mgr.EnqueueRepair(target.job(mgr_chunkId)))
+	rep := waitRepair(t, meta.recordingMeta)
+	assert.True(t, rep.JobSucceed, rep.Error)
+	assert.Equal(t, 4, meta.callCount(), "three failed attempts, then the recorded one")
+}
+
+// TestRepair_ReportNotRetriedForUnknownJob: metadata no longer knowing the
+// job ends the retries.
+func TestRepair_ReportNotRetriedForUnknownJob(t *testing.T) {
+	meta := &flakyMeta{recordingMeta: newRecordingMeta(), code: codes.NotFound, failures: 100}
+	mgr, ds := makeManagerWith(t, meta)
+	writeChunk(t, ds, mgr_chunkId, testPayload(64*1024))
+	target := startTarget(t, "node-t")
+
+	require.True(t, mgr.EnqueueRepair(target.job(mgr_chunkId)))
+	require.Eventually(t, func() bool { return meta.callCount() >= 1 }, 15*time.Second, 10*time.Millisecond)
+	time.Sleep(time.Second) // longer than the first backoff
+	assert.Equal(t, 1, meta.callCount())
 }

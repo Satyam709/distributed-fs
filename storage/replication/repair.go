@@ -17,6 +17,8 @@ import (
 	"github.com/satyam709/distributed-fs/storage/corruption"
 	"github.com/satyam709/distributed-fs/storage/metaclient"
 	"github.com/satyam709/distributed-fs/storage/store"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -24,6 +26,13 @@ const (
 	repairQueueCap       = 256 // buffered repair job channel
 	numRepairWorkers     = 4
 	repairReportTimeout  = 10 * time.Second // bounds one repair result report
+	// repairReportWindow bounds how long a repair result report is retried
+	// (see report); the scheduler's job timeout is the net beyond it.
+	repairReportWindow = time.Minute
+	// repairReportBackoff is the first wait between report attempts; it
+	// doubles up to repairReportMaxBackoff.
+	repairReportBackoff    = 200 * time.Millisecond
+	repairReportMaxBackoff = 5 * time.Second
 )
 
 // RepairJob is a single repair instruction piggybacked on a heartbeat response.
@@ -58,6 +67,10 @@ type ReplicationManager struct {
 	inflight   map[string]struct{} // key: "chunkID:target" — dedup in-flight repairs
 	inflightMu sync.Mutex
 
+	// reportWindow and reportBackoff time the retries of a repair result
+	// report (repairReportWindow, repairReportBackoff; tests shorten them).
+	reportWindow, reportBackoff time.Duration
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -78,8 +91,11 @@ func NewReplicationManager(dialer *PeerDialer, s store.Store, client metaclient.
 		corruption: corruption.NewHandler(s, client, nodeID, logger),
 		inflight:   make(map[string]struct{}),
 		logger:     logger,
-		ctx:        ctx,
-		cancel:     cancel,
+
+		reportWindow:  repairReportWindow,
+		reportBackoff: repairReportBackoff,
+		ctx:           ctx,
+		cancel:        cancel,
 	}
 }
 
@@ -266,14 +282,50 @@ func (m *ReplicationManager) repair(job RepairJob) {
 		)
 	}
 
-	ctx, cancel := context.WithTimeout(m.ctx, repairReportTimeout)
-	defer cancel()
-	if _, reportErr := m.metaclient.ReportRepairResult(ctx, report); reportErr != nil {
+	if reportErr := m.report(report); reportErr != nil {
 		m.logger.Warn("repair worker: failed to report repair result",
 			slog.String("jobId", job.JobID),
 			slog.String("chunkId", job.ChunkID),
 			slog.Bool("succeeded", report.JobSucceed),
 			slog.String("error", reportErr.Error()),
 		)
+	}
+}
+
+// report sends a repair result to metadata, retrying with backoff until it
+// is recorded, metadata no longer knows the job (NotFound) or rejects the
+// report (InvalidArgument), reportWindow passes or the manager stops.
+//
+// Only the report tells metadata the job is over: lost, it leaves the job
+// in-progress, blocking any other repair of the chunk, until the
+// scheduler's job timeout (2 min by default). One attempt (with the leader
+// client's own short retries) is easily lost to a leader election, during
+// which no leader answers and a proposal may fail. Retrying is safe: the
+// scheduler ignores a report that no longer matches the job's dispatch or
+// state, duplicates included.
+func (m *ReplicationManager) report(req *pb_meta.ReportRepairResultRequest) error {
+	deadline := time.Now().Add(m.reportWindow)
+	wait := m.reportBackoff
+	for {
+		ctx, cancel := context.WithTimeout(m.ctx, repairReportTimeout)
+		_, err := m.metaclient.ReportRepairResult(ctx, req)
+		cancel()
+		switch status.Code(err) {
+		case codes.OK:
+			return nil
+		case codes.NotFound, codes.InvalidArgument:
+			return err
+		}
+		if time.Now().Add(wait).After(deadline) {
+			return fmt.Errorf("gave up after %v: %w", m.reportWindow, err)
+		}
+		m.logger.Info("repair worker: report failed, retrying",
+			slog.String("jobId", req.JobId), slog.String("error", err.Error()), slog.Duration("in", wait))
+		select {
+		case <-m.ctx.Done():
+			return err
+		case <-time.After(wait):
+		}
+		wait = min(2*wait, repairReportMaxBackoff)
 	}
 }
