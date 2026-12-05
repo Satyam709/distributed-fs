@@ -439,9 +439,10 @@ func fileSHA(path string) ([32]byte, error) {
 }
 
 // CheckReplication polls ClusterStatus until no chunk is under-replicated,
-// lost or allocated, and fails if that does not happen by deadline.
+// lost or allocated, and fails if that does not happen by deadline. Its
+// failure carries a dump of every chunk below RF (see replicationReport).
 func (iv *Invariants) CheckReplication(ctx context.Context, deadline time.Time) error {
-	return pollUntil(ctx, deadline, func(ctx context.Context) error {
+	err := pollUntil(ctx, deadline, func(ctx context.Context) error {
 		ctx, cancel := context.WithTimeout(ctx, rpcTimeout)
 		defer cancel()
 		resp, err := iv.admin.ClusterStatus(ctx, &pb_meta.ClusterStatusRequest{})
@@ -455,6 +456,82 @@ func (iv *Invariants) CheckReplication(ctx context.Context, deadline time.Time) 
 		}
 		return nil
 	})
+	if err != nil {
+		err = fmt.Errorf("%w\n%s", err, iv.replicationReport(ctx))
+	}
+	return err
+}
+
+// replicationReport describes, for a failed CheckReplication, every chunk
+// the leader's FSM holds below ReplicationFactor (or allocated): its
+// replica view, which storage nodes hold it on disk and whether their copy
+// verifies, and its repair jobs; and every storage node as the FSM sees it
+// next to its real address.
+func (iv *Invariants) replicationReport(ctx context.Context) string {
+	f := iv.c.LeaderFSM()
+	if f == nil {
+		return "replication report: no metadata leader"
+	}
+	var b strings.Builder
+	b.WriteString("replication report:\n")
+	index := map[string]int{}
+	for i := range NumStorage {
+		id := iv.c.StorageNodeID(i)
+		index[id] = i
+		e, err := f.GetNode(id)
+		if err != nil {
+			fmt.Fprintf(&b, "  node %s: not in the FSM (%v); real addr %s\n", id, err, iv.c.StorageAddr(i))
+			continue
+		}
+		fmt.Fprintf(&b, "  node %s: status %s, FSM addr %s, real addr %s\n", id, e.Status, e.Address, iv.c.StorageAddr(i))
+	}
+	jobs := map[string][]string{}
+	jctx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	resp, err := iv.admin.ListRepairJobs(jctx, &pb_meta.ListRepairJobsRequest{Limit: 1000})
+	cancel()
+	if err != nil {
+		fmt.Fprintf(&b, "  repair jobs: %v\n", err)
+	}
+	for _, j := range resp.GetJobs() {
+		jobs[j.GetChunkId()] = append(jobs[j.GetChunkId()], fmt.Sprintf("%s %s->%s %s attempts=%d err=%q",
+			j.GetJobId(), j.GetSourceNodeId(), j.GetTargetNodeId(), j.GetStatus(), j.GetAttempts(), j.GetError()))
+	}
+	ids := append(f.ListChunkIDs(fsm.ChunkStatusComplete), f.ListChunkIDs(fsm.ChunkStatusAllocated)...)
+	for _, id := range ids {
+		view, err := f.ReplicaView(id)
+		if err != nil {
+			continue
+		}
+		rec, err := f.GetChunk(id)
+		if err != nil || (rec.Status == fsm.ChunkStatusComplete && view.Durable >= ReplicationFactor) {
+			continue
+		}
+		var serving, sources []string
+		for _, n := range view.Serving {
+			serving = append(serving, n.NodeID)
+		}
+		for _, n := range view.Sources {
+			sources = append(sources, n.NodeID)
+		}
+		var onDisk []string
+		for i := range NumStorage {
+			st := iv.c.Store(i)
+			if !st.Exists(id) {
+				continue
+			}
+			state := "ok"
+			if _, err := st.Verify(id); err != nil {
+				state = "corrupt"
+			}
+			onDisk = append(onDisk, iv.c.StorageNodeID(i)+"("+state+")")
+		}
+		fmt.Fprintf(&b, "  chunk %s (file %s, %s): replicas %v, serving %v, sources %v, on disk %v\n",
+			id, rec.FileID, rec.Status, view.Replicas, serving, sources, onDisk)
+		for _, j := range jobs[id] {
+			fmt.Fprintf(&b, "    job %s\n", j)
+		}
+	}
+	return b.String()
 }
 
 // CheckNoOrphans polls until every chunk each storage node stores is one
