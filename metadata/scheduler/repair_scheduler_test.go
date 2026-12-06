@@ -1160,6 +1160,29 @@ func TestTick_ClosesFailedJobOfDeletedChunk(t *testing.T) {
 	assert.Empty(t, h.prop.ofType(fsm.CmdCreateRepairJob))
 }
 
+// NodeRegistered runs in the RegisterNode RPC handler, so it must not wait
+// behind a running tick: its transitions are conditional and need no lock.
+func TestNodeRegistered_DoesNotWaitForPlanning(t *testing.T) {
+	h := newHarness(t)
+	h.completeChunk("c1", "a", "b")
+	h.createJob("j1", "c1", "a", "c")
+	h.rs.DispatchForNode("a")
+
+	h.rs.planMu.Lock() // simulate a long tick in progress
+	done := make(chan struct{})
+	go func() {
+		h.rs.NodeRegistered("a")
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("NodeRegistered waited for planMu")
+	}
+	h.rs.planMu.Unlock()
+	assert.Equal(t, fsm.RepairStatusFailed, h.job("j1").Status, "requeued")
+}
+
 func TestNodeRegistered_RequeuesItsDispatchedJobs(t *testing.T) {
 	h := newHarness(t)
 	h.completeChunk("c1", "a", "b")

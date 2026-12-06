@@ -89,8 +89,8 @@ type RepairScheduler struct {
 	// planMu serialises planning (ticks, request handling, TriggerRepair)
 	// so two callers cannot both see the same deficit and over-schedule a
 	// chunk.
-	// Dispatch and result handling need no lock: they rely on the FSM's
-	// conditional job updates instead.
+	// Dispatch, result handling and NodeRegistered's requeues need no
+	// lock: they rely on the FSM's conditional job updates instead.
 	planMu     sync.Mutex
 	lastRescan time.Time // guarded by planMu; zero forces a rescan
 
@@ -358,13 +358,14 @@ func (rs *RepairScheduler) DispatchForNode(nodeID string) []fsm.RepairJob {
 // (without spending an attempt) instead of waiting out JobTimeout: a node
 // that restarted within the dead timeout never stops being a valid source,
 // so nothing else reclaims them. A success the node still reports for one
-// is accepted (see OnJobComplete). Nothing happens on a follower.
+// is accepted (see OnJobComplete). Nothing happens on a follower. Like
+// dispatch and result handling, it takes no lock: it runs on the
+// RegisterNode RPC path, and each requeue is conditional on the job still
+// being in progress, so a tick that moved the job first wins.
 func (rs *RepairScheduler) NodeRegistered(nodeID string) {
 	if !rs.proposer.IsLeader() {
 		return
 	}
-	rs.planMu.Lock()
-	defer rs.planMu.Unlock()
 	jobs, _ := rs.fsm.GetJobsByStatus(fsm.RepairStatusInProgress)
 	now := rs.cfg.Now()
 	for _, job := range jobs {
