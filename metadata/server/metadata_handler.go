@@ -2,15 +2,14 @@ package server
 
 import (
 	"context"
-	"errors"
 	"sync"
-	"sync/atomic"
 
 	"github.com/hashicorp/raft"
 	pb "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	"github.com/satyam709/distributed-fs/internal/logging"
 	"github.com/satyam709/distributed-fs/internal/raftutil"
 	"github.com/satyam709/distributed-fs/metadata/fsm"
+	"github.com/satyam709/distributed-fs/metadata/leadership"
 	"github.com/satyam709/distributed-fs/metadata/placement"
 	"github.com/satyam709/distributed-fs/metadata/reconcile"
 	"github.com/satyam709/distributed-fs/metadata/scheduler"
@@ -29,8 +28,12 @@ const (
 )
 
 type HandlerDeps struct {
-	Raft              *raft.Raft
-	FSM               *fsm.MetadataFSM
+	Raft *raft.Raft
+	FSM  *fsm.MetadataFSM
+	// Ready tells whether this leader's FSM has caught up with its term;
+	// the node RPCs and the first read of a term wait for it (see
+	// awaitApplied). The app shares it with the leader-local components.
+	Ready             *leadership.Readiness
 	Scheduler         *scheduler.RepairScheduler
 	Watcher           *watcher.NodeWatcher
 	Reports           *reconcile.Worker // applies block reports off the RPC path
@@ -55,10 +58,6 @@ type MetadataServiceHandler struct {
 	// term is the raft term the leader-local state belongs to.
 	term            uint64
 	heartbeatsCount map[string]int
-	// appliedTerm is the latest raft term in which this node, as leader,
-	// saw its FSM apply a barrier: everything committed before it became
-	// leader is in its local state (see verifyLeader).
-	appliedTerm atomic.Uint64
 }
 
 func NewMetadataServiceHandler(deps *HandlerDeps) *MetadataServiceHandler {
@@ -137,29 +136,26 @@ func (h *MetadataServiceHandler) verifyLeader(ctx context.Context) error {
 
 // awaitApplied makes sure, once per term, that this leader's FSM has
 // applied everything committed before the term began (see verifyLeader).
+// It catches up through the app's leadership.Readiness, the one the
+// leader-local components (repair scheduler, node watcher, report worker)
+// act on, so they act too once it returns: a node RPC that hands work to
+// the scheduler is not silently ignored while the app's own catch-up runs.
 func (h *MetadataServiceHandler) awaitApplied(ctx context.Context) error {
-	term := h.deps.Raft.CurrentTerm()
-	if h.appliedTerm.Load() >= term {
+	if h.deps.Ready.IsLeader() {
 		return nil
 	}
-	done := make(chan error, 1)
-	go func() { done <- h.deps.Raft.Barrier(0).Error() }()
+	done := make(chan bool, 1)
+	go func() { done <- h.deps.Ready.CatchUp(ctx) }()
 	select {
 	case <-ctx.Done():
 		return status.FromContextError(ctx.Err()).Err()
-	case err := <-done:
-		switch {
-		case errors.Is(err, raft.ErrNotLeader), errors.Is(err, raft.ErrLeadershipLost):
-			return h.leaderRedirect(ctx)
-		case err != nil:
-			return status.Errorf(codes.Unavailable, "waiting for the log to apply: %v", err)
-		}
-	}
-	// A term only grows; keep the highest one seen.
-	for {
-		cur := h.appliedTerm.Load()
-		if cur >= term || h.appliedTerm.CompareAndSwap(cur, term) {
+	case ok := <-done:
+		if ok {
 			return nil
 		}
+		if err := ctx.Err(); err != nil {
+			return status.FromContextError(err).Err()
+		}
+		return h.leaderRedirect(ctx)
 	}
 }

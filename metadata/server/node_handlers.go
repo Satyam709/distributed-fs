@@ -19,6 +19,11 @@ func (h *MetadataServiceHandler) RegisterNode(ctx context.Context, req *pb.Regis
 	if !h.isLeader() {
 		return nil, h.leaderRedirect(ctx)
 	}
+	// The scheduler requeues the node's lost jobs from the FSM, and only
+	// once this leader has caught up (see awaitApplied).
+	if err := h.awaitApplied(ctx); err != nil {
+		return nil, err
+	}
 	h.resetOnNewTerm()
 	receivedAt := time.Now()
 
@@ -57,6 +62,9 @@ func (h *MetadataServiceHandler) DeregisterNode(ctx context.Context, req *pb.Der
 	if !h.isLeader() {
 		return nil, h.leaderRedirect(ctx)
 	}
+	if err := h.awaitApplied(ctx); err != nil {
+		return nil, err
+	}
 
 	_, err := h.deps.FSM.GetNode(req.NodeId)
 	if err != nil {
@@ -86,6 +94,11 @@ func (h *MetadataServiceHandler) DeregisterNode(ctx context.Context, req *pb.Der
 func (h *MetadataServiceHandler) Heartbeat(ctx context.Context, req *pb.HeartbeatRequest) (*pb.HeartbeatResponse, error) {
 	if !h.isLeader() {
 		return nil, h.leaderRedirect(ctx)
+	}
+	// A new leader's FSM may not yet hold the node's registration, which
+	// would answer NotFound and force a needless re-registration.
+	if err := h.awaitApplied(ctx); err != nil {
+		return nil, err
 	}
 	h.resetOnNewTerm()
 	receivedAt := time.Now()

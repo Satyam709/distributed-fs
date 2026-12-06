@@ -17,6 +17,12 @@ func (h *MetadataServiceHandler) ReportRepairResult(ctx context.Context, req *pb
 	if !h.isLeader() {
 		return nil, h.leaderRedirect(ctx)
 	}
+	// The scheduler reads the job from the FSM: wait until it holds what
+	// earlier leaders committed, or a new leader could answer NotFound,
+	// which the node treats as final, or ignore the report as stale.
+	if err := h.awaitApplied(ctx); err != nil {
+		return nil, err
+	}
 	err := h.deps.Scheduler.OnJobComplete(scheduler.RepairReport{
 		JobID:         req.JobId,
 		TargetNodeID:  req.TargetNodeId,

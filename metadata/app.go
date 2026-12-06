@@ -260,6 +260,7 @@ func (a *MetadataApp) Run(ctx context.Context) error {
 	deps := &server.HandlerDeps{
 		Raft:              a.raft,
 		FSM:               a.FSM,
+		Ready:             a.ready,
 		Scheduler:         a.Scheduler,
 		Watcher:           a.watcher,
 		Reports:           a.reports,

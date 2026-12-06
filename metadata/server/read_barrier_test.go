@@ -10,6 +10,7 @@ import (
 	pb "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	"github.com/satyam709/distributed-fs/internal/logging"
 	"github.com/satyam709/distributed-fs/metadata/fsm"
+	"github.com/satyam709/distributed-fs/metadata/leadership"
 	"github.com/satyam709/distributed-fs/metadata/placement"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -57,17 +58,10 @@ func (f *heldFSM) Release() {
 	}
 }
 
-// TestReads_WaitForCommittedEntriesOfEarlierLeaders is the regression test
-// for a stale read the chaos harness found (mixed, seed 1): a metadata node
-// restarted from its snapshot, won the next election and, having confirmed
-// its leadership with VerifyLeader, answered a Stat from its FSM before
-// applying the entries an earlier leader had committed and acknowledged. It
-// returned a file deleted 10 s before.
-//
-// Here the leader's FSM is held behind a committed Delete. The first read of
-// the term must wait for the FSM to catch up and must not see the file.
-func TestReads_WaitForCommittedEntriesOfEarlierLeaders(t *testing.T) {
-	logger := logging.NewCLogger()
+// newHeldRaft starts a one-node in-memory raft cluster over a heldFSM and
+// returns once the node leads.
+func newHeldRaft(t *testing.T, logger *logging.CLogger) (*heldFSM, *raft.Raft) {
+	t.Helper()
 	m := &heldFSM{MetadataFSM: fsm.NewEmptyMetadataFsm(logger)}
 
 	cfg := raft.DefaultConfig()
@@ -85,9 +79,24 @@ func TestReads_WaitForCommittedEntriesOfEarlierLeaders(t *testing.T) {
 		Servers: []raft.Server{{ID: cfg.LocalID, Address: addr}},
 	}).Error())
 	require.Eventually(t, func() bool { return r.State() == raft.Leader }, 5*time.Second, 10*time.Millisecond)
+	return m, r
+}
+
+// TestReads_WaitForCommittedEntriesOfEarlierLeaders is the regression test
+// for a stale read the chaos harness found (mixed, seed 1): a metadata node
+// restarted from its snapshot, won the next election and, having confirmed
+// its leadership with VerifyLeader, answered a Stat from its FSM before
+// applying the entries an earlier leader had committed and acknowledged. It
+// returned a file deleted 10 s before.
+//
+// Here the leader's FSM is held behind a committed Delete. The first read of
+// the term must wait for the FSM to catch up and must not see the file.
+func TestReads_WaitForCommittedEntriesOfEarlierLeaders(t *testing.T) {
+	logger := logging.NewCLogger()
+	m, r := newHeldRaft(t, logger)
 
 	h := NewMetadataServiceHandler(&HandlerDeps{
-		Raft: r, FSM: m.MetadataFSM, TargetPlacement: placement.MostFreeSpaceStrategy{},
+		Raft: r, FSM: m.MetadataFSM, Ready: leadership.NewReadiness(r, time.Second), TargetPlacement: placement.MostFreeSpaceStrategy{},
 		Logger: logger, ReplicationFactor: 1, MinWriteReplicas: 1,
 	})
 	registerNode(t, h, "node-a", "10.0.0.1:4000")
@@ -126,6 +135,6 @@ func TestReads_WaitForCommittedEntriesOfEarlierLeaders(t *testing.T) {
 	assert.Equal(t, codes.NotFound, status.Code(a.err), "resp=%v err=%v", a.resp, a.err)
 
 	// Later reads in the term need no barrier and see the same state.
-	_, err = h.StatFile(context.Background(), &pb.StatFileRequest{FileName: "a"})
+	_, err := h.StatFile(context.Background(), &pb.StatFileRequest{FileName: "a"})
 	assert.Equal(t, codes.NotFound, status.Code(err))
 }

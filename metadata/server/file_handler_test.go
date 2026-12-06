@@ -10,6 +10,7 @@ import (
 	pb "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	"github.com/satyam709/distributed-fs/internal/logging"
 	"github.com/satyam709/distributed-fs/metadata/fsm"
+	"github.com/satyam709/distributed-fs/metadata/leadership"
 	"github.com/satyam709/distributed-fs/metadata/placement"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -49,6 +50,7 @@ func newSingleNodeHandler(t *testing.T) *MetadataServiceHandler {
 	return NewMetadataServiceHandler(&HandlerDeps{
 		Raft:              r,
 		FSM:               m,
+		Ready:             leadership.NewReadiness(r, time.Second),
 		TargetPlacement:   placement.MostFreeSpaceStrategy{},
 		Logger:            logger,
 		ReplicationFactor: 1,
