@@ -73,7 +73,7 @@ any_alive() {
 
 cleanup() {
     local status=$?
-    trap - EXIT INT TERM
+    trap - EXIT INT TERM HUP
     if [[ ${#PIDS[@]} -gt 0 ]]; then
         kill "${PIDS[@]}" 2> /dev/null || true
         # Storage nodes drain for up to their shutdown timeout (15s).
@@ -166,7 +166,17 @@ done
 }
 SAFE_REF="${REF//\//-}"
 LABEL="${LABEL:-$SAFE_REF}"
+# The label names files and directories that are deleted under .bench, so
+# it must stay one plain path component.
+if ! [[ "$LABEL" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$LABEL" == *..* ]]; then
+    echo "Error: --label must be letters, digits, '.', '_' or '-', without '..': $LABEL" >&2
+    exit 1
+fi
 SHA="$(git -C "$ROOT_DIR" rev-parse --short "$REF^{commit}")"
+# HEAD builds the working tree, so record whether it had local changes.
+if [[ "$REF" == HEAD && -n "$(git -C "$ROOT_DIR" status --porcelain --untracked-files=no)" ]]; then
+    SHA="$SHA-dirty"
+fi
 
 busy=()
 for addr in "$META_GRPC_ADDR" "$META_RAFT_ADDR" "${STORAGE_ADDRS[@]}"; do
@@ -185,6 +195,7 @@ fi
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 129' HUP
 mkdir -p "$BENCH_DIR"
 
 if [[ "$REF" == HEAD ]]; then

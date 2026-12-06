@@ -8,7 +8,7 @@ import (
 
 func TestSummarize_Percentiles(t *testing.T) {
 	durations := make([]time.Duration, 0, 100)
-	// Shuffled order: Summarize must sort.
+	// Descending order: Summarize must sort.
 	for i := 100; i >= 1; i-- {
 		durations = append(durations, time.Duration(i)*time.Millisecond)
 	}

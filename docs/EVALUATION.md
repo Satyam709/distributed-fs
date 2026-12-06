@@ -46,7 +46,123 @@ Two back-to-back `make bench` runs on 2026-12-06, A and B. `HEAD` was `5ab1ab9`,
 | B | fan-out | 13.26 s | 13.75 s | 19.4 | 1.022 s | 1.570 s | 217.8 |
 | B | pipeline | 6.84 s | 6.89 s | 38.3 | 1.860 s | 3.333 s | 121.0 |
 
-MB/s is MiB per second. The raw JSON of both runs is in the task report (`.superpowers/sdd/2026-12-04-plan4-guarantees-chaos/task-6-report.md`).
+MB/s is MiB per second. The raw `dfs-bench` output of both runs follows. Durations are in nanoseconds.
+
+<details>
+<summary>Run A, fan-out (<code>.bench/fanout.json</code>)</summary>
+
+```json
+{
+  "label": "fanout",
+  "ref": "v0-fanout@667e89b",
+  "upload": {
+    "N": 20,
+    "P50": 13409889742,
+    "P99": 14564941160,
+    "Mean": 13393956863,
+    "MBps": 18.996293436724333
+  },
+  "download": {
+    "N": 20,
+    "P50": 997034792,
+    "P99": 1282402247,
+    "Mean": 1000268074,
+    "MBps": 254.0579150895627
+  },
+  "files": 20,
+  "size": 67108864,
+  "concurrency": 4
+}
+```
+
+</details>
+
+<details>
+<summary>Run A, pipeline (<code>.bench/pipeline.json</code>)</summary>
+
+```json
+{
+  "label": "pipeline",
+  "ref": "HEAD@5ab1ab9",
+  "upload": {
+    "N": 20,
+    "P50": 6845615944,
+    "P99": 6874186761,
+    "Mean": 6687821212,
+    "MBps": 38.26847301820351
+  },
+  "download": {
+    "N": 20,
+    "P50": 1844364596,
+    "P99": 2986709376,
+    "Mean": 1947198184,
+    "MBps": 129.71475622954753
+  },
+  "files": 20,
+  "size": 67108864,
+  "concurrency": 4
+}
+```
+
+</details>
+
+<details>
+<summary>Run B, fan-out (<code>.bench/fanout.json</code>)</summary>
+
+```json
+{
+  "label": "fanout",
+  "ref": "v0-fanout@667e89b",
+  "upload": {
+    "N": 20,
+    "P50": 13261191165,
+    "P99": 13754498082,
+    "Mean": 13121587468,
+    "MBps": 19.382683300013657
+  },
+  "download": {
+    "N": 20,
+    "P50": 1021945349,
+    "P99": 1570167261,
+    "Mean": 1143218402,
+    "MBps": 217.8119044252002
+  },
+  "files": 20,
+  "size": 67108864,
+  "concurrency": 4
+}
+```
+
+</details>
+
+<details>
+<summary>Run B, pipeline (<code>.bench/pipeline.json</code>)</summary>
+
+```json
+{
+  "label": "pipeline",
+  "ref": "HEAD@5ab1ab9",
+  "upload": {
+    "N": 20,
+    "P50": 6839653024,
+    "P99": 6887388620,
+    "Mean": 6678505744,
+    "MBps": 38.31201166357019
+  },
+  "download": {
+    "N": 20,
+    "P50": 1860370065,
+    "P99": 3332902244,
+    "Mean": 2018622212,
+    "MBps": 120.9741903887888
+  },
+  "files": 20,
+  "size": 67108864,
+  "concurrency": 4
+}
+```
+
+</details>
 
 ```mermaid
 xychart-beta
@@ -58,14 +174,21 @@ xychart-beta
 
 ### Interpretation
 
-- **Uploads are about 2x faster with the pipeline.** Throughput rose from 19.0–19.4 to 38.3 MiB/s, and p50 fell from 13.3–13.4 s to 6.8 s. The fan-out path is store-and-forward. The storage logs of a fan-out run show the primary taking 4.6 s to receive and store a 64 MiB chunk, and only then starting the two replica copies, which took another 6.8 s. The pipeline forwards each 64 KiB packet as it arrives, so the three writes overlap, and a chunk takes about as long as its slowest node.
+- **Uploads are about 2x faster with the pipeline.** Throughput rose from 19.0–19.4 to 38.3 MiB/s, and p50 fell from 13.3–13.4 s to 6.8 s. The fan-out path is store-and-forward. In the storage logs of an earlier fan-out attempt, made before the reconciler workaround (its upload path is the same), the primary took 4.6 s to receive and store a 64 MiB chunk. Only then did it start the two replica copies, which took another 6.8 s. The pipeline forwards each 64 KiB packet as it arrives, so the three writes overlap, and a chunk takes about as long as its slowest node.
 - **Pipeline upload latency is much tighter.** Its p99 is within 1% of its p50 (6.87–6.89 s against 6.84–6.85 s). The fan-out p99 is 4–9% above its p50. In the fan-out path, the primary's replica copies compete with the next uploads for the same disk and CPU.
-- **Downloads are slower on `HEAD`: 121–130 MiB/s against 218–254 MiB/s.** Both refs read each chunk from one replica, so the write path does not explain this. `HEAD` does more work per download. Each storage node verifies the stored chunk as it serves a read, so that a corrupt replica is reported and repaired (Guarantee 4). The client also fsyncs the downloaded file before renaming it into place, so that a download is never left half-written. `v0-fanout` does neither. This benchmark does not separate the two costs. Download p99 is also noisier on `HEAD` (2.99–3.33 s), likely because each fsync of 64 MiB contends for the one persistent disk with three other downloads.
+- **Downloads are slower on `HEAD`: 121–130 MiB/s against 218–254 MiB/s.** The write path does not explain this, since both refs read each chunk from one replica. Three read-path differences may. None of them was isolated, so their shares are unknown.
+  - **Client fsync, likely the main cost.** The `HEAD` client fsyncs each downloaded file before renaming it into place (`client/internal/service/download.go`), so a download is never left half-written. `v0-fanout` does not. The client's temp dir is on the same ext4 persistent disk the storage nodes use, so each fsync of 64 MiB competes with the three other downloads for that disk. That also fits `HEAD`'s noisier download p99 (2.99–3.33 s).
+  - **Server-side verification, cheap.** A `HEAD` storage node checks each 64 KiB block of a chunk against its stored CRC32C as it serves a read, so that a corrupt replica is reported and repaired (Guarantee 4). CRC32C is cheap next to a 64 MiB disk read. `v0-fanout`'s `GetChunk` does no check.
+  - **Read hot-spotting.** The `HEAD` client tries a chunk's replicas in the order metadata returns them, with no shuffle. Placement returns them in sorted order, so most reads go to the same node. In run B, `storage-1` served 17 of the 20 `GetChunk` calls; the split was 17/2/1. On `v0-fanout` it was 10/7/3. On `HEAD`, one process does most of the read work, while the other two sit mostly idle.
 - **Limits.** Everything shares 2 vCPUs and one disk over loopback, so the numbers measure the software path under contention, not a network. With real links between nodes, the pipeline also saves the primary's outbound bandwidth: each node sends a chunk once, where a fan-out primary sends it RF−1 times. Loopback cannot show that. Two runs show the spread above; there are not enough runs for confidence intervals.
 
 ### Pending Plan 5: latency-aware vs naive ordering
 
 Plan 5 adds topology. Then chain order can follow measured latency or zones instead of the order placement returns. The benchmark for it will run `dfs-bench` against the same cluster shape with per-node delay (`--netem`, or the same delay injected per node), and compare latency-aware against naive chain ordering on upload p50, p99 and MB/s. Guarantee 2's zone-spread clause is pending Plan 5 for the same reason; see [GUARANTEES.md](GUARANTEES.md).
+
+Related follow-ups, also for Plan 5:
+
+- **Download replica order is never shuffled (read hot-spotting).** The client reads each chunk from its replicas in placement order (see "Interpretation" above). The fix, shuffling or latency-ordering the replicas, belongs with latency-aware ordering. This change leaves the client as it is.
 
 ## Chaos acceptance
 
