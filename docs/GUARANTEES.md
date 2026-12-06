@@ -41,8 +41,10 @@ Every deterministic test named here exists and passed when this file was last up
 | `CheckDownloads` | Every name holds a file that the history allows, or none if that is allowed. Each file it holds downloads through the SDK with the SHA-256 of the Put that wrote it. The pinned file downloads intact too. |
 | `CheckReplication` | ClusterStatus reports 0 under-replicated, 0 lost and 0 allocated chunks. |
 | `CheckNoOrphans` | Every chunk a storage node stores is one the leader's FSM lists on that node. |
+| `CheckDeletesReclaimed` | ClusterStatus reports 0 `deleting` chunks: the FSM recorded every replica of every deleted file's chunks as gone. |
 | `CheckFlipsRepaired` | Every flipped chunk that is still live has a sound replica set: at least RF serving replicas, each present and passing verification. The flipped node is either not listed, or listed again with a copy that verifies. Before this check, the harness forces a read of every replica of each flipped chunk (`ReadFlippedReplicas`), because only a read finds corruption. |
-| `CheckNoFalseDeaths` | No storage node that was never killed or isolated is marked dead during the fault phase and the quiet tail. |
+| `CheckNoFalseDeaths` | No storage node that was never killed or isolated is marked dead during the fault phase and the quiet tail. The runner samples the storage node statuses in every running metadata FSM every 50 ms, and polls ClusterStatus every 500 ms. The samples must cover at least 90% of that window, and at least one poll must succeed. |
+| `CheckNonVacuous` | The run's workload reached a floor: at least 20 acknowledged Puts and 200 operations with a definite outcome. Below it, the other checks judge too little to mean anything. |
 
 **Acceptance:** `make chaos SEEDS=1-20` runs every scenario with seeds 1 to 20, which is 140 runs. It appends one result line per run to `integration/chaos/out/summary.txt`, and ends with a pass total. That file is gitignored. Acceptance results are recorded in [docs/EVALUATION.md, "Chaos acceptance"](EVALUATION.md#chaos-acceptance). Runs of the harness, the acceptance runs among them, found the production bugs listed under "Found by chaos" in Guarantees 1, 2 and 6.
 
@@ -64,7 +66,7 @@ Every scenario runs every check. This table shows the scenarios that put stress 
 | 4. Atomic visibility, immutable files | all 7 | Porcupine, `CheckDownloads` |
 | 5. No false death on leader change | `isolate-leader`, `kill-meta`, `mixed` | `CheckNoFalseDeaths` |
 | 6. Back to RF after under-replication | `kill-storage`, `isolate-storage`, `flip-byte`, `mixed` | `CheckReplication`, `CheckFlipsRepaired` |
-| 7. Deleted and abandoned data reclaimed | all 7 (the workload deletes constantly) | `CheckNoOrphans`, `CheckReplication` (0 allocated) |
+| 7. Deleted and abandoned data reclaimed | all 7 (the workload deletes constantly) | `CheckDeletesReclaimed`, `CheckNoOrphans`, `CheckReplication` (0 allocated) |
 | 8. Mutating RPCs safe to retry | `kill-meta`, `isolate-leader`, `mixed` (where ambiguous operations occur) | Porcupine, `CheckDownloads`, `CheckNoOrphans` |
 
 ### Limits of the whole harness
@@ -198,12 +200,16 @@ Every scenario runs every check. This table shows the scenarios that put stress 
 - `metadata/reconcile` `TestWorker_FullReportNeededOncePerTerm`, `TestApplyFull_KeepsChunkCommittedAfterReport`
 - `storage/service` `TestHeartbeatRPCTimeout`
 - `integration/failover` `TestLeaderFailover_NoFalseNodeDeath`
-- `integration/chaos` `TestCheckNoFalseDeaths`
-- Chaos: `CheckNoFalseDeaths` in every scenario. Only `isolate-leader`, `kill-meta` and `mixed` change the leader. `slow-link` slows gRPC, not raft, so its leader never changes. There, `CheckNoFalseDeaths` checks a related property: added latency causes no false deaths.
+- `integration/chaos` `TestCheckNoFalseDeaths`, `TestCheckNoFalseDeaths_SampledDeath`, `TestDeathSampler_Coverage`, `TestCheckNoFalseDeaths_NeedsObservations`
+- Chaos: `CheckNoFalseDeaths` in every scenario. It judges two observers over the fault phase and the quiet tail:
+  - **FSM samples.** Every 50 ms, the runner reads the storage node statuses in the FSM of every running, unisolated metadata node. Each of those FSMs holds only committed entries, so a sample needs no leader, and it never waits on a metadata restart. A dead mark made within the window, seen in any FSM, is a death. A dead mark that lasts 50 ms or more shows in at least one sample. Only the node's next heartbeat (every 200 ms) undoes a false death. The check fails if no sample succeeded, or if the samples cover less than 90% of the window. Time more than two intervals (100 ms) after the previous successful sample counts as uncovered. On the 2-vCPU dev VM, coverage was 100% in every run of `make chaos SEEDS=1-3`; each summary line reports it as `liveness=`.
+  - **ClusterStatus polls.** Every 500 ms, the runner polls ClusterStatus, as an operator would. It logs and counts failed polls, and fails the check if none succeeded.
+  - Only `isolate-leader`, `kill-meta` and `mixed` change the leader. `slow-link` slows gRPC, not raft, so its leader never changes. There, `CheckNoFalseDeaths` checks a related property: added latency causes no false deaths.
 
 **Related finding by chaos:** `CheckNoFalseDeaths` in `slow-link` found this. It is a latency-induced false death, not a leader-change case, and it occurs at test timings only. The heartbeat RPC timeout was one interval long. That is 200 ms under `FastStorage`, so any slow link blocked heartbeats entirely, and nodes were marked dead falsely. The timeout is now `min(10s, max(interval, 2s))`. The production default (3 s) is unchanged. The test is `TestHeartbeatRPCTimeout`.
 
 **Not covered:**
+- **Deaths shorter than a sample.** A dead mark that a revival undoes within one 50 ms sample interval can go unseen: one made just before the node's next heartbeat arrives. No observer reads the raft log itself, which would see every dead mark.
 - **The judged window.** Deaths are judged over the fault phase and the 5 s quiet tail only. The liveness poller stops with the workers, before the checks. On a 2-CPU machine, the in-process linearizability check can starve heartbeats past the 3 s test dead timeout, and that would be a harness artifact. So a false death during the 90 s convergence window would go unseen. `CheckReplication` still requires the cluster to converge.
 - **Nodes that were faulted.** A node that was ever killed or isolated is excluded for the whole run, so a false death of that node after it healed is not flagged.
 - **Eviction under chaos.** `CheckNoFalseDeaths` looks at deaths only. In chaos, false evictions show up only indirectly, through `CheckReplication` and `CheckDownloads`. `TestLeaderFailover_NoFalseNodeDeath` checks directly that every chunk keeps its 3 replicas through a leader change.
@@ -219,10 +225,11 @@ Every scenario runs every check. This table shows the scenarios that put stress 
 
 **Checked by:**
 - `integration/meta_storage` `TestRepairAfterNodeDeathConverges`, `TestUnderReplicationDetected`, `TestUnderReplicationTriggersRepair`, `TestRepairDoesNotLoop`, `TestPipeline_CommitWThenRepairToRF`, `TestDeadNodeRevival_RestoresReplicas`, `TestListRepairJobs_AfterNodeKill`, `TestPlacementExcludesFullNodes`
-- `metadata/scheduler` `TestTriggerRepair_EvictsDeadNodeAndSchedules`, `TestTick_RescanFindsUnderReplicated`, `TestSchedule_DeficitAccountsForActiveJobs`, `TestSchedule_NoLiveReplicasMarksChunkLost`, `TestTick_TimesOutInProgress`, `TestTick_RetriesFailedAfterBackoff`, `TestTick_ReclaimsPendingJobWithDeadSource`, `TestTick_AbandonsAfterMaxAttempts`, `TestOnJobComplete_SuccessAddsReplica`, `TestNodeRegistered_RequeuesItsDispatchedJobs`
+- `metadata/scheduler` `TestTriggerRepair_EvictsDeadNodeAndSchedules`, `TestTick_RescanFindsUnderReplicated`, `TestSchedule_DeficitAccountsForActiveJobs`, `TestSchedule_NoLiveReplicasMarksChunkLost`, `TestTick_TimesOutInProgress`, `TestTick_RetriesFailedAfterBackoff`, `TestTick_ReclaimsPendingJobWithDeadSource`, `TestTick_AbandonsAfterMaxAttempts`, `TestOnJobComplete_SuccessAddsReplica`, `TestNodeRegistered_RequeuesItsDispatchedJobs`, `TestNodeRegistered_DoesNotWaitForPlanning`
 - `metadata/watcher` `TestSweep_SuspectThenDead`
 - `metadata/reconcile` `TestHeld_LostChunkIsRecovered`, `TestApplyFull_RevivedNodeRestoresReplica`
-- `storage/replication` `TestRepair_CopiesAndReportsWithToken`, `TestRepair_CorruptSourceQuarantinedNotSent`, `TestRepair_ReportRetriedUntilRecorded`, `TestRepair_ReportNotRetriedForUnknownJob`
+- `metadata/server` `TestReportRepairResult_WaitsForCommittedEntriesOfEarlierLeaders`, `TestRegisterNode_RequeuesLostSourceJobsBeforeCatchUp`, `TestHeartbeat_WaitsForCommittedEntriesOfEarlierLeaders`
+- `storage/replication` `TestRepair_CopiesAndReportsWithToken`, `TestRepair_CorruptSourceQuarantinedNotSent`, `TestRepair_ReportRetriedUntilRecorded`, `TestRepair_ReportNotRetriedForUnknownJob`, `TestRepair_RedispatchDuringPendingReportRuns`
 - `storage/service` `TestHeartbeatSender_RetriesFailedStartupRegistration`
 - `integration/chaos` `TestRepair_SourceRestartLosesDispatchedJob`, `TestInvariants_FlippedReplicaRepair`
 - Chaos: `CheckReplication`, and `CheckFlipsRepaired` after flips, in every scenario, especially `kill-storage`, `isolate-storage`, `flip-byte` and `mixed`.
@@ -233,10 +240,13 @@ Every scenario runs every check. This table shows the scenarios that put stress 
   - The cause was inferred from a `kill-storage` seed 4 acceptance failure, a chunk still under-replicated after 90 s, which did not reproduce in 13 reruns. On a failure, `CheckReplication` now dumps the chunks below RF.
 - **A repair result lost in a leader election.** A storage node sent each repair result report once, with 3 short tries, and only logged a failure. A report lost during a leader election left its job in progress until the 2-minute job timeout, blocking other repair of that chunk. The source had not restarted, so the previous fix did not apply. This was found in `mixed` seed 5. The fix (fcae7be) retries the report with backoff (200 ms, doubling to 5 s) for up to 1 minute, until metadata records it, no longer knows the job, or rejects it. Retrying is safe because metadata ignores duplicate and stale reports. The regression test is `TestRepair_ReportRetriedUntilRecorded`.
 
+**Found in review:**
+- **Node RPCs answered from a stale FSM.** A newly elected leader may not yet have applied the entries an earlier leader committed. `ReportRepairResult`, `RegisterNode`, `Heartbeat` and `DeregisterNode` checked only that the node leads before they read the FSM. So a new leader could answer a repair report NotFound, which the source treats as final, or ignore it as a report for an earlier dispatch. Either way the job waited out the 2-minute job timeout. A heartbeat could get NotFound and force a needless re-registration. A registration's requeue of the node's lost repair jobs was skipped while the leader caught up. These RPCs now wait, once per term, for the same catch-up that reads wait for (the raft barrier of 4f828b4, `TestReads_WaitForCommittedEntriesOfEarlierLeaders`). The wait goes through the leader-local components' readiness, so the repair scheduler acts as soon as the RPC goes on. The tests are `TestReportRepairResult_WaitsForCommittedEntriesOfEarlierLeaders`, `TestHeartbeat_WaitsForCommittedEntriesOfEarlierLeaders` and `TestRegisterNode_RequeuesLostSourceJobsBeforeCatchUp`.
+- **A re-dispatch swallowed during a report retry.** A storage node held a repair's in-flight slot (chunk and target) through the report retries, up to 1 minute. A newer dispatch of the same chunk to the same target was dropped as a duplicate, and was never reported. The slot is now released once the copy ends, before the report. The test is `TestRepair_RedispatchDuringPendingReportRuns`.
+
 **Not covered:**
 - **The time bound itself.** No test measures repair time against `DeadTimeout + repair time`. Chaos requires convergence within a fixed 90 s after the workload stops, at test timings.
 - **Death-driven repair in chaos.** Faults heal after 1–3 s, and a node turns dead after 3 s. So not every storage fault reaches a death and a death-driven repair. In chaos, under-replication also comes from W-commits, cut pipelines and quarantined replicas. The deterministic tests above cover the full path from death to repair.
-- **Open gap: repair reports to a new leader (pending the Plan 4 final review).** `ReportRepairResult` checks `isLeader()` but not the apply barrier that reads wait for (`awaitApplied`, the R20 fix). A freshly elected leader may therefore answer NotFound, or judge the report against stale state, before it has applied its log. The source's retry treats NotFound as final. So the job then waits out the 2-minute job timeout, and that chunk's repair is blocked until then.
 - **Long leader outages.** A metadata outage longer than the 1-minute report retry still stalls a repair until the 2-minute job timeout.
 - **Exhausted repairs.** No test checks how, or how fast, a chunk gets back to RF after its repair job is abandoned at the maximum number of attempts (`TestTick_AbandonsAfterMaxAttempts`).
 
@@ -255,15 +265,16 @@ Every scenario runs every check. This table shows the scenarios that put stress 
 - `metadata/reconcile` `TestHeld_UnknownChunkIsDeleted`, `TestHeld_DeletingChunkIsDeleted`, `TestHeld_CompleteUnlistedAtReplicationFactorIsDeleted`, `TestApplyFull_ReturningNodeDeletesChunksOfDeletedFile`
 - `metadata/scheduler` `TestTriggerRepair_PurgesDeletingChunksOfDeadNode`
 - `metadata/server` `TestHeartbeat_CarriesDeleteInstructions`
+- `integration/chaos` `TestInvariants_DeletesReclaimed`
 - `storage/service` `TestHeartbeat_ExecutesDeletes`, `TestHeartbeat_DeleteFailuresAreLeftForLaterInstruction`
 - `storage/store` `TestRecover_RemovesTempFiles`
 - `storage/chunk` `TestChunkWriter_Abort_CleansUpTempFile`
 - Chaos, in every scenario:
   - `CheckNoOrphans`: no node stores a chunk the FSM does not list on it.
+  - `CheckDeletesReclaimed`: no chunk is still `deleting`. So the FSM recorded every replica of every chunk the workload deleted as gone (deleted by its node, or purged when its node turned dead), and purged the deleted files' records. (`CheckNoOrphans` alone would pass with every delete pending, because a `deleting` chunk stays listed on its nodes.)
   - `CheckReplication`: it requires 0 `allocated` chunks, so the uploads that faults cut short must have been collected.
 
 **Not covered:**
-- **Draining `deleting` chunks.** `CheckNoOrphans` does not require `deleting` chunks, or the records of deleted files, to drain from the FSM by the deadline.
 - **Quarantined replicas.** These are kept in `<data dir>/quarantine/` for inspection and are never reclaimed.
 - **Nodes that never return.** A deleted chunk's replica on a node that stays dead is purged from the FSM, but its bytes on that disk are reclaimed only if the node comes back.
 - **No time bound.** No test times reclamation against a bound.
@@ -282,7 +293,7 @@ Every scenario runs every check. This table shows the scenarios that put stress 
 
 **Checked by:**
 - `metadata/fsm` `TestCommitChunk_IdempotentSameChecksum`, `TestCommitChunk_MinReplicasIgnoredOnRecommit`, `TestCommitFile_IdempotentWhenComplete`, `TestEvict_IdempotentWhenAbsent`
-- `metadata/server` `TestDeleteFile_IsIdempotent`, `TestDeleteFile_TwiceSucceeds`, `TestDeleteFile_UnknownIDProposesAndSucceeds`, `TestRegisterMetadataNode_IdempotentNoNewLogEntry`, `TestCreateFile_DuplicateNameIsAlreadyExists`
+- `metadata/server` `TestReportRepairResult_WaitsForCommittedEntriesOfEarlierLeaders`, `TestDeleteFile_IsIdempotent`, `TestDeleteFile_TwiceSucceeds`, `TestDeleteFile_UnknownIDProposesAndSucceeds`, `TestRegisterMetadataNode_IdempotentNoNewLogEntry`, `TestCreateFile_DuplicateNameIsAlreadyExists`
 - `metadata/scheduler` `TestOnJobComplete_StaleReportsAreIgnored`, `TestOnJobComplete_SuccessAfterTimeoutIsCredited`, `TestOnJobComplete_LateReportForEarlierDispatchIsIgnored`
 - `storage/replication` `TestRepair_ReportRetriedUntilRecorded`
 - `storage/server` `TestWriteChunk_IdenticalRetrySucceeds`, `TestDeleteChunk_Idempotent`
@@ -303,5 +314,4 @@ Every scenario runs every check. This table shows the scenarios that put stress 
 - **RPCs with no retry-after-apply test.** No test retries `ReportCorruption`, `RegisterNode` or `DeregisterNode` after the first attempt applied. A `DeregisterNode` retried after it applied answers NotFound (`integration/meta_storage` `TestDeregisterNonexistentNodeFails`), so the caller must read NotFound as done.
 - **CreateFile depends on the client.** A retried CreateFile is safe only because the client supplies the FileID and checks it. A different client that reused a name would get AlreadyExists.
 - **A failed Put reserves its name.** A Put that failed after CreateFile keeps its name until the upload lease expires. A retry under the same name is refused until then. That is safe, but the name cannot be reused immediately.
-- **A repair report retried to a new leader.** See the open gap under Guarantee 6. A report that reaches a leader before it has applied its log can get a NotFound answer, which the source treats as final. This is pending the Plan 4 final review.
 - **Retries are judged by their outcomes.** Chaos does not count how many times each RPC was attempted.

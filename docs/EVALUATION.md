@@ -178,7 +178,7 @@ xychart-beta
 - **Pipeline upload latency is much tighter.** Its p99 is within 1% of its p50 (6.87–6.89 s against 6.84–6.85 s). The fan-out p99 is 4–9% above its p50. In the fan-out path, the primary's replica copies compete with the next uploads for the same disk and CPU.
 - **Downloads are slower on `HEAD`: 121–130 MiB/s against 218–254 MiB/s.** The write path does not explain this, since both refs read each chunk from one replica. Three read-path differences may. None of them was isolated, so their shares are unknown.
   - **Client fsync, likely the main cost.** The `HEAD` client fsyncs each downloaded file before renaming it into place (`client/internal/service/download.go`), so a download is never left half-written. `v0-fanout` does not. The client's temp dir is on the same ext4 persistent disk the storage nodes use, so each fsync of 64 MiB competes with the three other downloads for that disk. That also fits `HEAD`'s noisier download p99 (2.99–3.33 s).
-  - **Server-side verification, cheap.** A `HEAD` storage node checks each 64 KiB block of a chunk against its stored CRC32C as it serves a read, so that a corrupt replica is reported and repaired (Guarantee 4). CRC32C is cheap next to a 64 MiB disk read. `v0-fanout`'s `GetChunk` does no check.
+  - **Server-side verification, cheap.** A `HEAD` storage node checks each 64 KiB block of a chunk against its stored CRC32C as it serves a read, so that a corrupt replica is reported and repaired (Guarantee 3). CRC32C is cheap next to a 64 MiB disk read. `v0-fanout`'s `GetChunk` does no check.
   - **Read hot-spotting.** The `HEAD` client tries a chunk's replicas in the order metadata returns them, with no shuffle. Placement returns them in sorted order, so most reads go to the same node. In run B, `storage-1` served 17 of the 20 `GetChunk` calls; the split was 17/2/1. On `v0-fanout` it was 10/7/3. On `HEAD`, one process does most of the read work, while the other two sit mostly idle.
 - **Limits.** Everything shares 2 vCPUs and one disk over loopback, so the numbers measure the software path under contention, not a network. With real links between nodes, the pipeline also saves the primary's outbound bandwidth: each node sends a chunk once, where a fan-out primary sends it RF−1 times. Loopback cannot show that. Two runs show the spread above; there are not enough runs for confidence intervals.
 
@@ -213,9 +213,13 @@ Related follow-ups, also for Plan 5:
 - "Files verified at the end" is the number of names `CheckDownloads` required to hold a file, each downloaded and matched against its Put's SHA-256. It excludes the pinned file, which is checked separately. No run had optional names (the `+0` in the summary lines).
 - In `flip-byte`, 7 to 9 bytes were flipped per run. Every flipped chunk was still live at the end, except one in each of 2 seeds, whose chunk had been deleted (`flips_live=8/9`). Every live flip passed `CheckFlipsRepaired`.
 
+### After the final review fixes
+
+The final review fixes, after `7134b7e`, changed the harness and the code under test. Node RPCs wait for a new leader's FSM to catch up. A storage node releases a repair's in-flight slot before it reports. The harness adds three checks: `CheckDeletesReclaimed`, `CheckNonVacuous`, and FSM sampling for `CheckNoFalseDeaths`. The 140-run acceptance above predates these fixes. With them, `make chaos SEEDS=1-3` passed 21/21, and every run's FSM samples covered 100% of the judged window (`liveness=100.0%`). The lowest counts in those runs were 83 acknowledged Puts (`isolate-leader`) and 2460 definite operations (`slow-link`), far above the floor of 20 and 200.
+
 ### Per-seed counts for the leader-changing scenarios
 
-These are the counts that [GUARANTEES.md](GUARANTEES.md) points to for Guarantee 1 (thin end-of-run coverage under `isolate-leader`) and Guarantee 2 (ambiguous operations). "Ambig." is the number of ambiguous operations, and "Files" is the number of files `CheckDownloads` verified at the end.
+These are the counts that [GUARANTEES.md](GUARANTEES.md) points to for Guarantee 1 (thin end-of-run coverage under `isolate-leader`) and Guarantee 8 (ambiguous operations). "Ambig." is the number of ambiguous operations, and "Files" is the number of files `CheckDownloads` verified at the end.
 
 | Seed | `isolate-leader` ambig. | `isolate-leader` files | `kill-meta` ambig. | `kill-meta` files | `mixed` ambig. | `mixed` files |
 |---:|---:|---:|---:|---:|---:|---:|
