@@ -208,6 +208,7 @@ The only service on storage nodes, used by clients and peers alike. `WriteChunk`
 ```bash
 make test-all          # run all unit tests
 make integration-test  # run integration tests (real in-process cluster)
+make chaos             # seeded fault-injection scenarios (see docs/GUARANTEES.md)
 make lint              # lint Go + proto files
 make fmt               # format Go + proto files
 make proto-gen         # regenerate protobuf/gRPC code with buf
@@ -238,6 +239,12 @@ make clean             # remove data and manifest directories
 - **Fixed-size chunking** — predictable and simple. Content-defined chunking adds complexity without benefit for a write-once system without deduplication.
 - **Atomic rename for chunk writes** — writing to `.tmp` then renaming guarantees a crash never leaves a corrupt visible chunk.
 - **Piggyback repair on heartbeats** — storage nodes already call metadata every 3s; using that channel for repair delivery avoids metadata maintaining outbound connections.
+
+---
+
+## Guarantees
+
+[docs/GUARANTEES.md](docs/GUARANTEES.md) states the eight guarantees the system makes: linearizable metadata, durable acks, corruption detection, atomic visibility, no false deaths, re-replication, reclamation and safe retries. For each one, it lists the tests that check it, including the in-process chaos scenarios (`make chaos`), and what is not covered yet.
 
 ---
 
