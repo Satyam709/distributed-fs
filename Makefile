@@ -4,7 +4,7 @@
 .PHONY: fmt go-fmt pb-fmt
 .PHONY: fmt-check go-fmt-check pb-fmt-check
 .PHONY: lint go-lint pb-lint
-.PHONY: check-tools run-cluster demo chaos
+.PHONY: check-tools run-cluster demo chaos bench
 proto-gen: check-buf     # regenerate all pb.go files from protos
 	buf generate
 build-storage:   # build storage node binary
@@ -49,6 +49,15 @@ chaos:           # run the chaos scenarios: make chaos [SEEDS=1-20] [SEED=n] [SC
 	echo "chaos: $$passed/$$total runs passed" >> $(CHAOS_SUMMARY); \
 	if [ -n "$$failed" ]; then echo "chaos: failed scenarios:$$failed" >> $(CHAOS_SUMMARY); fi; \
 	cat $(CHAOS_SUMMARY); [ -z "$$failed" ]
+# bench: fan-out (v0-fanout) vs pipeline (HEAD) upload/download benchmark on
+# a native 1 metadata + 3 storage cluster; see docs/EVALUATION.md. Results go
+# to .bench/<label>.json. BENCH_ARGS passes options to scripts/bench.sh,
+# e.g. BENCH_ARGS="--netem 5ms" (needs passwordless sudo).
+BENCH_ARGS ?=
+bench:           # benchmark v0-fanout vs HEAD and print a comparison table
+	./scripts/bench.sh v0-fanout --label fanout $(BENCH_ARGS)
+	./scripts/bench.sh HEAD --label pipeline $(BENCH_ARGS)
+	@./scripts/bench.sh compare .bench/fanout.json .bench/pipeline.json
 run-cluster:     # start cluster via docker compose
 	./scripts/run-cluster.sh -m 1 -s 3 up -d --build
 demo:            # build + run cluster + show logs

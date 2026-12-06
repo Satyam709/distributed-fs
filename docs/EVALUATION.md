@@ -1,0 +1,122 @@
+# Evaluation
+
+This file records measured results:
+
+- the upload and download benchmark of the fan-out write path (tag `v0-fanout`) against the pipelined chain write path (this branch)
+- the chaos acceptance run that judges the scenarios in [GUARANTEES.md](GUARANTEES.md)
+
+Every number here comes from a real run on the machine described under "Setup".
+
+## Fan-out vs pipeline benchmark
+
+### What is compared
+
+| Run | Ref | Write path |
+|---|---|---|
+| `fanout` | `v0-fanout` (`667e89b`) | The client streams each chunk to a primary storage node (`PutChunk`). The primary stores the whole chunk, then copies it to the other replicas concurrently (`ReplicateChunk`), and acks the client once they are done. |
+| `pipeline` | `HEAD` (`5ab1ab9`) | The client opens one `WriteChunk` stream to the first node of the chunk's chain. Each node stores every 64 KiB packet and forwards it to the next node as it arrives. Each node fsyncs the chunk and verifies its SHA-256 before it acks, and the final ack carries every node's status. |
+
+Downloads read each chunk from one replica in both refs.
+
+### Setup
+
+- **Machine:** a GCP VM with 2 vCPUs (AMD EPYC 7B13), 7.7 GiB RAM, a 100 GB persistent disk (ext4), Ubuntu 24.04, kernel 7.0.0-1017-gcp. Nothing else heavy ran during the benchmark.
+- **Go:** go1.27.1 linux/amd64.
+- **Cluster:** `scripts/bench.sh` builds each ref's own `metadata` and `storage` binaries and runs them natively on loopback: 1 metadata node (gRPC `127.0.0.1:15001`, raft `127.0.0.1:15002`) and 3 storage nodes (`127.0.0.1:15101`–`15103`). All 4 processes and the client share the 2 vCPUs and the one disk.
+- **Settings:** each ref's defaults (RF 3 in both refs, and W 2 on `HEAD`), with one exception. On `v0-fanout`, `METADATA_RECONCILE_DELAY` is set to 24h. That ref's reconciler checks each storage node 30 s after it registers, against the chunk list the node reported when it registered. Every chunk committed in those 30 s is then marked missing on all of its replicas, and its download fails with "no replicas available". This happened in one of the first `make bench` attempts. The reconciler is not on the write or read path being measured, so the benchmark pushes it past the run. `HEAD` has no such setting. `scripts/bench.sh` sets a variable only when that ref's `metadata/config.go` or `storage/config.go` reads it.
+- **Load:** `dfs-bench` with its defaults: 20 files of 64 MiB, chunk size = file size (so each file is one chunk, and file latency is chunk latency), 4 files in flight at once. It uploads every file with `UploadReader`, then downloads every file with `Download`.
+- **Command:** `make bench`, which runs `scripts/bench.sh v0-fanout --label fanout`, then `scripts/bench.sh HEAD --label pipeline`, then prints the table below from `.bench/fanout.json` and `.bench/pipeline.json`.
+- **No netem.** The runs used no `--netem`, so every hop is loopback with no added latency. Passwordless sudo exists on this VM, but `tc qdisc add dev lo root netem` is a root-level change to the loopback interface of a shared VM, and the comparison that needs latency (latency-aware vs naive chain ordering) waits for Plan 5. `make bench BENCH_ARGS="--netem 5ms"` runs the same benchmark with added delay.
+
+### How it is measured
+
+- **p50 and p99** are nearest-rank percentiles of the per-file durations: the element at index `ceil(p*N)-1` of the sorted durations. With N = 20, p99 is the slowest file.
+- **MB/s** is the phase's total bytes (20 × 64 MiB) divided by the phase's wall-clock time, in MiB/s. It is not derived from the sum of the per-file durations, since 4 files run at once.
+- **Upload time** includes `UploadReader` copying the payload to a temporary file first. Both refs do this the same way.
+- Each file's first 8 bytes hold its index, so no two files are identical. Each download's size is checked against the upload's.
+
+### Results
+
+Two back-to-back `make bench` runs on 2026-12-06, A and B. `HEAD` was `5ab1ab9`, plus the uncommitted `dfs-bench` files, with no production code changed.
+
+| Run | Write path | Upload p50 | Upload p99 | Upload MB/s | Download p50 | Download p99 | Download MB/s |
+|---|---|---:|---:|---:|---:|---:|---:|
+| A | fan-out | 13.41 s | 14.56 s | 19.0 | 0.997 s | 1.282 s | 254.1 |
+| A | pipeline | 6.85 s | 6.87 s | 38.3 | 1.844 s | 2.987 s | 129.7 |
+| B | fan-out | 13.26 s | 13.75 s | 19.4 | 1.022 s | 1.570 s | 217.8 |
+| B | pipeline | 6.84 s | 6.89 s | 38.3 | 1.860 s | 3.333 s | 121.0 |
+
+MB/s is MiB per second. The raw JSON of both runs is in the task report (`.superpowers/sdd/2026-12-04-plan4-guarantees-chaos/task-6-report.md`).
+
+```mermaid
+xychart-beta
+    title "Upload throughput, 20 x 64 MiB files, 4 at once (MiB/s)"
+    x-axis ["fan-out A", "fan-out B", "pipeline A", "pipeline B"]
+    y-axis "MiB/s" 0 --> 45
+    bar [19.0, 19.4, 38.3, 38.3]
+```
+
+### Interpretation
+
+- **Uploads are about 2x faster with the pipeline.** Throughput rose from 19.0–19.4 to 38.3 MiB/s, and p50 fell from 13.3–13.4 s to 6.8 s. The fan-out path is store-and-forward. The storage logs of a fan-out run show the primary taking 4.6 s to receive and store a 64 MiB chunk, and only then starting the two replica copies, which took another 6.8 s. The pipeline forwards each 64 KiB packet as it arrives, so the three writes overlap, and a chunk takes about as long as its slowest node.
+- **Pipeline upload latency is much tighter.** Its p99 is within 1% of its p50 (6.87–6.89 s against 6.84–6.85 s). The fan-out p99 is 4–9% above its p50. In the fan-out path, the primary's replica copies compete with the next uploads for the same disk and CPU.
+- **Downloads are slower on `HEAD`: 121–130 MiB/s against 218–254 MiB/s.** Both refs read each chunk from one replica, so the write path does not explain this. `HEAD` does more work per download. Each storage node verifies the stored chunk as it serves a read, so that a corrupt replica is reported and repaired (Guarantee 4). The client also fsyncs the downloaded file before renaming it into place, so that a download is never left half-written. `v0-fanout` does neither. This benchmark does not separate the two costs. Download p99 is also noisier on `HEAD` (2.99–3.33 s), likely because each fsync of 64 MiB contends for the one persistent disk with three other downloads.
+- **Limits.** Everything shares 2 vCPUs and one disk over loopback, so the numbers measure the software path under contention, not a network. With real links between nodes, the pipeline also saves the primary's outbound bandwidth: each node sends a chunk once, where a fan-out primary sends it RF−1 times. Loopback cannot show that. Two runs show the spread above; there are not enough runs for confidence intervals.
+
+### Pending Plan 5: latency-aware vs naive ordering
+
+Plan 5 adds topology. Then chain order can follow measured latency or zones instead of the order placement returns. The benchmark for it will run `dfs-bench` against the same cluster shape with per-node delay (`--netem`, or the same delay injected per node), and compare latency-aware against naive chain ordering on upload p50, p99 and MB/s. Guarantee 2's zone-spread clause is pending Plan 5 for the same reason; see [GUARANTEES.md](GUARANTEES.md).
+
+## Chaos acceptance
+
+**Command:** `make chaos SEEDS=1-20`, which runs the 7 scenarios with seeds 1 to 20, 140 runs in all (see [GUARANTEES.md, "The chaos harness"](GUARANTEES.md#the-chaos-harness)).
+
+**Commit:** `5ab1ab9`. Its code is identical to `fcae7be`, because the commits after `fcae7be` change only docs. The run was on the same 2-vCPU VM as the benchmark, before the benchmark ran.
+
+**Result:** 140/140 runs passed, and `make chaos` exited 0.
+
+| Scenario | Passed | Ops per run | Ambiguous ops | Acknowledged Puts | Files verified at the end |
+|---|---:|---:|---:|---:|---:|
+| `kill-storage` | 20/20 | 3100–3395 | 0 | 316–352 | 20–31 |
+| `isolate-storage` | 20/20 | 3106–3503 | 0 | 321–355 | 21–28 |
+| `isolate-leader` | 20/20 | 1986–12406 | 27–36 | 86–157 | 0–8 |
+| `kill-meta` | 20/20 | 2511–12397 | 0–34 | 124–328 | 2–23 |
+| `slow-link` | 20/20 | 2412–3079 | 0 | 236–316 | 19–29 |
+| `flip-byte` | 20/20 | 3109–3647 | 0 | 319–353 | 19–28 |
+| `mixed` | 20/20 | 2146–3581 | 0–22 | 170–361 | 13–26 |
+| **Total** | **140/140** | | | | |
+
+- Ranges are min–max over the 20 seeds.
+- "Files verified at the end" is the number of names `CheckDownloads` required to hold a file, each downloaded and matched against its Put's SHA-256. It excludes the pinned file, which is checked separately. No run had optional names (the `+0` in the summary lines).
+- In `flip-byte`, 7 to 9 bytes were flipped per run. Every flipped chunk was still live at the end, except one in each of 2 seeds, whose chunk had been deleted (`flips_live=8/9`). Every live flip passed `CheckFlipsRepaired`.
+
+### Per-seed counts for the leader-changing scenarios
+
+These are the counts that [GUARANTEES.md](GUARANTEES.md) points to for Guarantee 1 (thin end-of-run coverage under `isolate-leader`) and Guarantee 2 (ambiguous operations). "Ambig." is the number of ambiguous operations, and "Files" is the number of files `CheckDownloads` verified at the end.
+
+| Seed | `isolate-leader` ambig. | `isolate-leader` files | `kill-meta` ambig. | `kill-meta` files | `mixed` ambig. | `mixed` files |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 32 | 3 | 30 | 4 | 0 | 19 |
+| 2 | 35 | 1 | 22 | 10 | 0 | 22 |
+| 3 | 33 | 2 | 14 | 20 | 16 | 13 |
+| 4 | 30 | 6 | 19 | 17 | 5 | 22 |
+| 5 | 27 | 8 | 34 | 2 | 6 | 19 |
+| 6 | 32 | 4 | 13 | 15 | 7 | 22 |
+| 7 | 33 | 2 | 11 | 17 | 0 | 26 |
+| 8 | 33 | 2 | 8 | 20 | 0 | 22 |
+| 9 | 36 | 0 | 5 | 22 | 0 | 22 |
+| 10 | 32 | 5 | 5 | 21 | 13 | 15 |
+| 11 | 31 | 5 | 12 | 17 | 11 | 15 |
+| 12 | 34 | 1 | 18 | 11 | 8 | 20 |
+| 13 | 35 | 5 | 12 | 16 | 17 | 15 |
+| 14 | 32 | 2 | 8 | 21 | 0 | 23 |
+| 15 | 35 | 1 | 11 | 21 | 8 | 20 |
+| 16 | 32 | 3 | 17 | 17 | 8 | 19 |
+| 17 | 28 | 3 | 15 | 16 | 14 | 18 |
+| 18 | 36 | 3 | 0 | 23 | 8 | 23 |
+| 19 | 28 | 5 | 8 | 22 | 0 | 25 |
+| 20 | 36 | 3 | 9 | 22 | 22 | 13 |
+
+### An earlier acceptance run
+
+An earlier acceptance run, on `9b8be89`, passed 139 of 140. Its one failure, `mixed` seed 5, was a production bug, not a harness fault. A storage node's report of a repair result was lost during a leader election, so metadata never recorded the repair. `fcae7be` fixed it: the storage node now retries the report until metadata records it. The run above includes that fix.

@@ -37,3 +37,6 @@ console/web/dist/
 
 # chaos run output (histories, fault logs, summary)
 integration/chaos/out/
+
+# benchmark worktrees, data and results (scripts/bench.sh)
+.bench/
