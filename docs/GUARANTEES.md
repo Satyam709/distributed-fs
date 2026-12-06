@@ -6,7 +6,7 @@ This file states the eight guarantees the system makes, and for each one:
 - the tests that check it
 - what those tests do not cover
 
-Every test named here exists and passes. Package paths are relative to the repository root. Tests in `integration/...` need a build tag:
+Every deterministic test named here exists and passed when this file was last updated. The chaos scenarios (`TestChaos`) are judged by acceptance runs, whose results are in [docs/EVALUATION.md, "Chaos acceptance"](EVALUATION.md#chaos-acceptance). Package paths are relative to the repository root. Tests in `integration/...` need a build tag:
 
 | What | Tag | Command |
 |---|---|---|
@@ -44,7 +44,7 @@ Every test named here exists and passes. Package paths are relative to the repos
 | `CheckFlipsRepaired` | Every flipped chunk that is still live has a sound replica set: at least RF serving replicas, each present and passing verification. The flipped node is either not listed, or listed again with a copy that verifies. Before this check, the harness forces a read of every replica of each flipped chunk (`ReadFlippedReplicas`), because only a read finds corruption. |
 | `CheckNoFalseDeaths` | No storage node that was never killed or isolated is marked dead during the fault phase and the quiet tail. |
 
-**Acceptance:** `make chaos SEEDS=1-20` runs every scenario with seeds 1 to 20, which is 140 runs. It appends one result line per run to `integration/chaos/out/summary.txt`, and ends with a pass total. That file is gitignored. The acceptance results for this harness are recorded in the Plan 4 execution ledger, `.superpowers/sdd/2026-12-04-plan4-guarantees-chaos/progress.md`, which is kept outside version control. Runs of the harness, the acceptance runs among them, found the production bugs listed under "Found by chaos" in Guarantees 1, 2 and 6.
+**Acceptance:** `make chaos SEEDS=1-20` runs every scenario with seeds 1 to 20, which is 140 runs. It appends one result line per run to `integration/chaos/out/summary.txt`, and ends with a pass total. That file is gitignored. Acceptance results are recorded in [docs/EVALUATION.md, "Chaos acceptance"](EVALUATION.md#chaos-acceptance). Runs of the harness, the acceptance runs among them, found the production bugs listed under "Found by chaos" in Guarantees 1, 2 and 6.
 
 A failed run prints `make chaos SEED=<n> SCENARIO=<name>` and saves the following to `integration/chaos/out/<scenario>-<seed>/`:
 
@@ -62,7 +62,7 @@ Every scenario runs every check. This table shows the scenarios that put stress 
 | 2. Upload ack means ≥W fsynced, verified replicas | `kill-storage`, `isolate-storage`, `slow-link`, `mixed` | `CheckDownloads`, Porcupine (acked Puts) |
 | 3. No undetected corrupt byte | `flip-byte`, `mixed` | `CheckDownloads`, `CheckFlipsRepaired` |
 | 4. Atomic visibility, immutable files | all 7 | Porcupine, `CheckDownloads` |
-| 5. No false death on leader change | `isolate-leader`, `kill-meta`, `slow-link`, `mixed` | `CheckNoFalseDeaths` |
+| 5. No false death on leader change | `isolate-leader`, `kill-meta`, `mixed` | `CheckNoFalseDeaths` |
 | 6. Back to RF after under-replication | `kill-storage`, `isolate-storage`, `flip-byte`, `mixed` | `CheckReplication`, `CheckFlipsRepaired` |
 | 7. Deleted and abandoned data reclaimed | all 7 (the workload deletes constantly) | `CheckNoOrphans`, `CheckReplication` (0 allocated) |
 | 8. Mutating RPCs safe to retry | `kill-meta`, `isolate-leader`, `mixed` (where ambiguous operations occur) | Porcupine, `CheckDownloads`, `CheckNoOrphans` |
@@ -102,7 +102,7 @@ Every scenario runs every check. This table shows the scenarios that put stress 
 - **Read RPCs outside the model.** Only Put, Stat, Delete and List are in the model. GetFile, GetChunkLocations and the admin RPCs are not.
 - **Exceeding the tolerance.** The chaos fault budget never takes down more than ⌊(3−1)/2⌋ = 1 metadata node. Losing the majority is tested only for availability, in `TestFollowerCrash_MultipleFollowers` and `TestAllMetaNodesCrash_OperationsFail`. Cluster sizes other than 3 are not tested.
 - **Partitions:** see the harness limits above. Leader isolation is whole-node.
-- **Thin end-of-run coverage under `isolate-leader`.** Each isolation fails the Puts in flight, and their names are retired for a while. So at the end of a run, only a few files are left to download: 2–9 per seed in the gate runs. During the run, Porcupine still checks the acknowledged Puts (about 90–170 per seed) against every Stat and List.
+- **Thin end-of-run coverage under `isolate-leader`.** Each isolation fails the Puts in flight, and their names are retired for a while. So at the end of a run, only a few files are left to download. During the run, Porcupine still checks every acknowledged Put against every Stat and List. The per-seed counts are in [docs/EVALUATION.md, "Chaos acceptance"](EVALUATION.md#chaos-acceptance).
 
 ## 2. An upload ack means every chunk is fsynced and checksum-verified on ≥W replicas, spread across distinct zones when available.
 
@@ -199,9 +199,9 @@ Every scenario runs every check. This table shows the scenarios that put stress 
 - `storage/service` `TestHeartbeatRPCTimeout`
 - `integration/failover` `TestLeaderFailover_NoFalseNodeDeath`
 - `integration/chaos` `TestCheckNoFalseDeaths`
-- Chaos: `CheckNoFalseDeaths` in every scenario, especially `isolate-leader`, `kill-meta`, `slow-link` and `mixed`.
+- Chaos: `CheckNoFalseDeaths` in every scenario. Only `isolate-leader`, `kill-meta` and `mixed` change the leader. `slow-link` slows gRPC, not raft, so its leader never changes. There, `CheckNoFalseDeaths` checks a related property: added latency causes no false deaths.
 
-**Found by chaos (test timings only):** the heartbeat RPC timeout was one interval long. That is 200 ms under `FastStorage`, so any slow link blocked heartbeats entirely, and nodes were marked dead falsely. The timeout is now `min(10s, max(interval, 2s))`. The production default (3 s) is unchanged. The test is `TestHeartbeatRPCTimeout`.
+**Related finding by chaos:** `CheckNoFalseDeaths` in `slow-link` found this. It is a latency-induced false death, not a leader-change case, and it occurs at test timings only. The heartbeat RPC timeout was one interval long. That is 200 ms under `FastStorage`, so any slow link blocked heartbeats entirely, and nodes were marked dead falsely. The timeout is now `min(10s, max(interval, 2s))`. The production default (3 s) is unchanged. The test is `TestHeartbeatRPCTimeout`.
 
 **Not covered:**
 - **The judged window.** Deaths are judged over the fault phase and the 5 s quiet tail only. The liveness poller stops with the workers, before the checks. On a 2-CPU machine, the in-process linearizability check can starve heartbeats past the 3 s test dead timeout, and that would be a harness artifact. So a false death during the 90 s convergence window would go unseen. `CheckReplication` still requires the cluster to converge.
@@ -236,6 +236,7 @@ Every scenario runs every check. This table shows the scenarios that put stress 
 **Not covered:**
 - **The time bound itself.** No test measures repair time against `DeadTimeout + repair time`. Chaos requires convergence within a fixed 90 s after the workload stops, at test timings.
 - **Death-driven repair in chaos.** Faults heal after 1–3 s, and a node turns dead after 3 s. So not every storage fault reaches a death and a death-driven repair. In chaos, under-replication also comes from W-commits, cut pipelines and quarantined replicas. The deterministic tests above cover the full path from death to repair.
+- **Open gap: repair reports to a new leader (pending the Plan 4 final review).** `ReportRepairResult` checks `isLeader()` but not the apply barrier that reads wait for (`awaitApplied`, the R20 fix). A freshly elected leader may therefore answer NotFound, or judge the report against stale state, before it has applied its log. The source's retry treats NotFound as final. So the job then waits out the 2-minute job timeout, and that chunk's repair is blocked until then.
 - **Long leader outages.** A metadata outage longer than the 1-minute report retry still stalls a repair until the 2-minute job timeout.
 - **Exhausted repairs.** No test checks how, or how fast, a chunk gets back to RF after its repair job is abandoned at the maximum number of attempts (`TestTick_AbandonsAfterMaxAttempts`).
 
@@ -294,7 +295,7 @@ Every scenario runs every check. This table shows the scenarios that put stress 
 - `integration/meta_storage` `TestWriteChunkRetryAfterCommit_Succeeds`, `TestUpload_ResumeAfterInterrupt`
 - `integration/chaos` (the checker itself) `TestClassify`, `TestModel_AmbiguousPutEitherWay`, `TestModel_AmbiguousDeleteMayLandLate`
 - Chaos: `kill-meta`, `isolate-leader` and `mixed`.
-  - `kill-meta` and `isolate-leader` produce about 15–35 ambiguous operations per seed; `mixed` produces fewer.
+  - These scenarios produce ambiguous operations; the per-seed counts are in [docs/EVALUATION.md, "Chaos acceptance"](EVALUATION.md#chaos-acceptance).
   - The SDK retries calls internally through leader changes. An operation whose outcome it cannot settle is recorded as ambiguous.
   - A retry that applied twice would show up as a violation in Porcupine, `CheckDownloads` or `CheckNoOrphans`.
 
@@ -302,4 +303,5 @@ Every scenario runs every check. This table shows the scenarios that put stress 
 - **RPCs with no retry-after-apply test.** No test retries `ReportCorruption`, `RegisterNode` or `DeregisterNode` after the first attempt applied. A `DeregisterNode` retried after it applied answers NotFound (`integration/meta_storage` `TestDeregisterNonexistentNodeFails`), so the caller must read NotFound as done.
 - **CreateFile depends on the client.** A retried CreateFile is safe only because the client supplies the FileID and checks it. A different client that reused a name would get AlreadyExists.
 - **A failed Put reserves its name.** A Put that failed after CreateFile keeps its name until the upload lease expires. A retry under the same name is refused until then. That is safe, but the name cannot be reused immediately.
+- **A repair report retried to a new leader.** See the open gap under Guarantee 6. A report that reaches a leader before it has applied its log can get a NotFound answer, which the source treats as final. This is pending the Plan 4 final review.
 - **Retries are judged by their outcomes.** Chaos does not count how many times each RPC was attempted.
