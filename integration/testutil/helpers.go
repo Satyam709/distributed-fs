@@ -722,6 +722,9 @@ func (m *MultiMetaCluster) IsLeader(i int) bool {
 	return leaderAddr != "" && leaderAddr == m.Apps[i].Config.RaftAdvertiseAddr()
 }
 
+// Running reports whether node i is running (not stopped by StopMetaNode).
+func (m *MultiMetaCluster) Running(i int) bool { return !m.isStopped(i) }
+
 func (m *MultiMetaCluster) isStopped(i int) bool {
 	return i < len(m.stopped) && m.stopped[i]
 }

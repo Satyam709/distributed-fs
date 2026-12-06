@@ -7,6 +7,7 @@ package chaos
 
 import (
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -62,6 +63,11 @@ type Cluster struct {
 
 	// mu guards Full's per-node state against concurrent restarts.
 	mu sync.Mutex
+
+	// fsmMu guards fsms, the running metadata nodes' FSMs as RunningMetaFSMs
+	// last read them.
+	fsmMu sync.Mutex
+	fsms  map[int]*fsm.MetadataFSM
 }
 
 // StartCluster starts NumMeta metadata nodes and NumStorage storage nodes
@@ -138,6 +144,33 @@ func (c *Cluster) LeaderFSM() *fsm.MetadataFSM {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.Full.MetaCluster.Apps[i].FSM
+}
+
+// RunningMetaFSMs returns the FSMs of the running, unisolated metadata
+// nodes. Every such FSM holds only committed entries, so a sampler sees
+// the cluster's committed state through any of them, leader or not. It
+// never waits on a restart in progress, which holds the cluster lock for
+// seconds: it then uses the running nodes as it last saw them (a node
+// being restarted was stopped, and is not among them).
+func (c *Cluster) RunningMetaFSMs() []*fsm.MetadataFSM {
+	c.fsmMu.Lock()
+	defer c.fsmMu.Unlock()
+	if c.mu.TryLock() {
+		c.fsms = map[int]*fsm.MetadataFSM{}
+		for i, app := range c.Full.MetaCluster.Apps {
+			if app != nil && c.Full.MetaCluster.Running(i) {
+				c.fsms[i] = app.FSM
+			}
+		}
+		c.mu.Unlock()
+	}
+	var out []*fsm.MetadataFSM
+	for _, i := range slices.Sorted(maps.Keys(c.fsms)) {
+		if !c.Meta[i].Isolated() {
+			out = append(out, c.fsms[i])
+		}
+	}
+	return out
 }
 
 // NameReuseDelay is how long after a failed Put its name may be Put

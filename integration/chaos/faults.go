@@ -613,18 +613,19 @@ func pickFlipNode(holders []int, rng *rand.Rand) int {
 }
 
 // flipOrder returns the order in which FlipByte tries a node's chunks ids:
-// the preferred ones never flipped before (on any node) first, then the
-// others not preferred, each group shuffled. A preferred chunk is flipped
-// at most once, so its other replicas stay sound and repair can always
-// restore it: flipping every replica of a chunk would lose it, a harness
-// artefact rather than a system fault.
+// the preferred ones first, then the others, each group shuffled, leaving
+// out every chunk flipped before (on any node). A chunk is flipped at most
+// once, so its other replicas stay sound and repair can always restore it:
+// flipping every replica of a chunk would lose it, a harness artefact
+// rather than a system fault.
 func flipOrder(ids []string, preferred, flipped map[string]bool, rng *rand.Rand) []string {
 	var first, rest []string
 	for _, id := range ids {
 		switch {
-		case preferred[id] && !flipped[id]:
+		case flipped[id]:
+		case preferred[id]:
 			first = append(first, id)
-		case !preferred[id]:
+		default:
 			rest = append(rest, id)
 		}
 	}

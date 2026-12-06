@@ -567,6 +567,27 @@ func (iv *Invariants) CheckNoOrphans(ctx context.Context, deadline time.Time) er
 	})
 }
 
+// CheckDeletesReclaimed polls ClusterStatus until no chunk is deleting,
+// and fails if that does not happen by deadline (Guarantee 7). A deleted
+// file's chunks stay deleting, and listed on their nodes, until each
+// replica's node has deleted its copy and reported it, or turned dead, so
+// CheckNoOrphans alone would pass with every delete still pending. Once no
+// chunk is deleting, the records of the deleted files are purged too.
+func (iv *Invariants) CheckDeletesReclaimed(ctx context.Context, deadline time.Time) error {
+	return pollUntil(ctx, deadline, func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, rpcTimeout)
+		defer cancel()
+		resp, err := iv.admin.ClusterStatus(ctx, &pb_meta.ClusterStatusRequest{})
+		if err != nil {
+			return fmt.Errorf("cluster status: %w", err)
+		}
+		if n := resp.GetChunkHealth().GetDeleting(); n != 0 {
+			return fmt.Errorf("%d chunks of deleted files still deleting", n)
+		}
+		return nil
+	})
+}
+
 // ---------------------------------------------------------------------------
 // Flipped replicas (Review Focus 4)
 // ---------------------------------------------------------------------------
@@ -736,6 +757,9 @@ type StatusLog struct {
 	mu     sync.Mutex
 	prev   *console.Snapshot
 	events []StatusEvent
+	// okPolls and failedPolls count the polls observed and those that
+	// failed (see PollFailed).
+	okPolls, failedPolls int
 }
 
 // NewStatusLog returns an empty log whose event times count from start.
@@ -755,6 +779,7 @@ func (l *StatusLog) Observe(cs *pb_meta.ClusterStatusResponse) []StatusEvent {
 		prev = &console.Snapshot{Cluster: base}
 	}
 	l.prev = next
+	l.okPolls++
 	at := time.Since(l.start)
 	var out []StatusEvent
 	for _, ev := range console.Diff(prev, next) {
@@ -762,6 +787,21 @@ func (l *StatusLog) Observe(cs *pb_meta.ClusterStatusResponse) []StatusEvent {
 	}
 	l.events = append(l.events, out...)
 	return out
+}
+
+// PollFailed counts a poll that got no answer: the leader may be down or
+// changing.
+func (l *StatusLog) PollFailed() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.failedPolls++
+}
+
+// Polls returns the number of polls observed and of polls that failed.
+func (l *StatusLog) Polls() (ok, failed int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.okPolls, l.failedPolls
 }
 
 // Events returns the log's events, oldest first.
@@ -789,14 +829,171 @@ func (ev StatusEvent) String() string {
 	return fmt.Sprintf("status [%8.3fs] %s %s", ev.At.Seconds(), ev.Type, strings.Join(parts, " "))
 }
 
-// CheckNoFalseDeaths checks that no storage node outside faulted (node
-// IDs the injector ever killed or isolated) was ever marked dead in log
-// (Guarantee 5). The runner's log covers the fault phase and the quiet
-// tail, from the first poll until the workers stop; it is not polled
-// during the checks that follow (see Run).
-func CheckNoFalseDeaths(_ context.Context, log []StatusEvent, faulted map[string]bool) error {
+// LivenessSampleInterval is how often the runner samples storage node
+// statuses from the metadata FSMs (see DeathSampler). A false death is
+// undone only once the node's next heartbeat (every 200 ms under
+// FastStorage) is processed and its revival committed. Samples every
+// 50 ms see any dead mark that lasts 50 ms or more; ClusterStatus polls,
+// every StatusPollInterval, miss more than half of the marks that last
+// one heartbeat interval.
+const LivenessSampleInterval = 50 * time.Millisecond
+
+// MinLivenessCoverage is the least share of the judged window the FSM
+// samples must cover for CheckNoFalseDeaths to pass. Time more than two
+// sample intervals after the previous successful sample is blind. Samples
+// read every running metadata node's FSM and never wait on a restart, so
+// they fail only while no metadata node runs unisolated, which the fault
+// budget rules out; blind time comes from the scheduler starving the
+// sampler on a busy machine. On the 2-CPU dev VM, every run of make chaos
+// SEEDS=1-3 had 100% coverage; 90% leaves room for a slower machine while
+// failing a sampler that stopped or ran for only part of the window.
+const MinLivenessCoverage = 0.90
+
+// Death is a storage node seen dead in a metadata FSM.
+type Death struct {
+	NodeID string
+	// At is when a sample first saw it, since the run started.
+	At time.Duration
+	// MarkedAt is the dead mark's time, the node entry's UpdatedAt.
+	MarkedAt time.Time
+}
+
+// SampleStats summarise a DeathSampler's samples.
+type SampleStats struct {
+	// OK counts samples that read at least one running metadata node's
+	// FSM, Failed those that read none.
+	OK, Failed int
+	// Window is the judged window; Blind the part of it the successful
+	// samples did not cover; LongestGap the longest time between two
+	// successful samples (or a window end and the nearest one).
+	Window, Blind, LongestGap time.Duration
+}
+
+// Coverage is the share of the window the samples covered, 0 for an empty
+// window.
+func (st SampleStats) Coverage() float64 {
+	if st.Window <= 0 {
+		return 0
+	}
+	return 1 - float64(st.Blind)/float64(st.Window)
+}
+
+// DeathSampler records the storage nodes seen dead in samples of the
+// metadata FSMs over the judged window of Guarantee 5, and how well the
+// samples covered it. Only dead marks made within the window are judged:
+// a restarted metadata node replays its log, older deaths included. It is
+// safe for concurrent use.
+type DeathSampler struct {
+	runStart time.Time // Death.At counts from it
+	begin    time.Time // the window's start
+	allow    time.Duration
+
+	mu     sync.Mutex
+	stats  SampleStats
+	lastOK time.Time
+	seen   map[string]time.Time // node ID -> the MarkedAt of its recorded death
+	deaths []Death
+}
+
+// NewDeathSampler returns a sampler whose window begins at begin, taking a
+// sample every interval; Death.At counts from runStart.
+func NewDeathSampler(runStart, begin time.Time, interval time.Duration) *DeathSampler {
+	return &DeathSampler{runStart: runStart, begin: begin, allow: 2 * interval, lastOK: begin, seen: map[string]time.Time{}}
+}
+
+// Sample records a sample taken at now: nodes are the storage node entries
+// read from the FSMs, and ok tells whether any running metadata node's FSM
+// was read. It returns the deaths seen for the first time.
+func (s *DeathSampler) Sample(now time.Time, nodes []fsm.NodeEntry, ok bool) []Death {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !ok {
+		s.stats.Failed++
+		return nil
+	}
+	s.stats.OK++
+	s.cover(now)
+	var fresh []Death
+	for _, n := range nodes {
+		if n.Status != fsm.NodeStatusDead || n.UpdatedAt.Before(s.begin) {
+			continue
+		}
+		if prev, dup := s.seen[n.NodeID]; dup && prev.Equal(n.UpdatedAt) {
+			continue
+		}
+		s.seen[n.NodeID] = n.UpdatedAt
+		d := Death{NodeID: n.NodeID, At: now.Sub(s.runStart), MarkedAt: n.UpdatedAt}
+		s.deaths = append(s.deaths, d)
+		fresh = append(fresh, d)
+	}
+	return fresh
+}
+
+// Finish closes the window at now.
+func (s *DeathSampler) Finish(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cover(now)
+	s.stats.Window = now.Sub(s.begin)
+}
+
+// cover accounts for the time since the last successful sample. Callers
+// hold s.mu.
+func (s *DeathSampler) cover(now time.Time) {
+	gap := now.Sub(s.lastOK)
+	s.stats.LongestGap = max(s.stats.LongestGap, gap)
+	if gap > s.allow {
+		s.stats.Blind += gap - s.allow
+	}
+	s.lastOK = now
+}
+
+// Stats returns the sample statistics; Window is set by Finish.
+func (s *DeathSampler) Stats() SampleStats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stats
+}
+
+// Deaths returns the deaths seen, in the order first seen.
+func (s *DeathSampler) Deaths() []Death {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.deaths)
+}
+
+// CheckNoFalseDeaths checks Guarantee 5: no storage node outside faulted
+// (node IDs the injector ever killed or isolated) was marked dead within
+// the judged window, the fault phase and the quiet tail (see Run). It
+// judges two observers:
+//
+//   - sampled, the metadata FSMs sampled every LivenessSampleInterval: it
+//     must have succeeded at least once and covered at least
+//     MinLivenessCoverage of the window;
+//   - log, the ClusterStatus polls, every StatusPollInterval: at least one
+//     must have succeeded.
+//
+// A death undone within one sample interval can still go unseen.
+func CheckNoFalseDeaths(_ context.Context, log *StatusLog, sampled *DeathSampler, faulted map[string]bool) error {
 	var errs []error
-	for _, ev := range log {
+	st := sampled.Stats()
+	switch {
+	case st.OK == 0:
+		errs = append(errs, fmt.Errorf("no FSM sample succeeded (%d failed): node liveness was not observed", st.Failed))
+	case st.Coverage() < MinLivenessCoverage:
+		errs = append(errs, fmt.Errorf("FSM samples cover %.1f%% of the %.1fs window, below %.0f%% (%d ok, %d failed, longest gap %v)",
+			100*st.Coverage(), st.Window.Seconds(), 100*MinLivenessCoverage, st.OK, st.Failed, st.LongestGap))
+	}
+	if ok, failed := log.Polls(); ok == 0 {
+		errs = append(errs, fmt.Errorf("no ClusterStatus poll succeeded (%d failed)", failed))
+	}
+	for _, d := range sampled.Deaths() {
+		if !faulted[d.NodeID] {
+			errs = append(errs, fmt.Errorf("storage node %s, never killed or isolated, was marked dead at %.3fs (seen in an FSM sample at %.3fs)",
+				d.NodeID, d.MarkedAt.Sub(sampled.runStart).Seconds(), d.At.Seconds()))
+		}
+	}
+	for _, ev := range log.Events() {
 		if ev.Type != console.EventNodeStatusChanged || ev.Data["to"] != "dead" {
 			continue
 		}

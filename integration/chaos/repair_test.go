@@ -4,6 +4,7 @@ package chaos
 
 import (
 	"context"
+	"fmt"
 	"math/rand/v2"
 	"testing"
 	"time"
@@ -97,14 +98,21 @@ func TestRepair_SourceRestartLosesDispatchedJob(t *testing.T) {
 		}
 		v, err := f.ReplicaView(chunkID)
 		return err == nil && v.Durable >= ReplicationFactor
-	}, 20*time.Second, 200*time.Millisecond, "the chunk is not back at RF; repair jobs: %+v", activeJobs(c, chunkID))
+	}, 20*time.Second, 200*time.Millisecond, "the chunk is not back at RF; repair jobs: %v", activeJobs{c, chunkID})
 }
 
-// activeJobs returns the leader's active repair jobs of chunkID, for a
-// failure message.
-func activeJobs(c *Cluster, chunkID string) []fsm.RepairJob {
-	if f := c.LeaderFSM(); f != nil {
-		return f.ActiveRepairJobs(chunkID)
+// activeJobs renders the leader's active repair jobs of a chunk for a
+// failure message, reading them only when the message is formatted, that
+// is when the check failed, not when the check starts.
+type activeJobs struct {
+	c       *Cluster
+	chunkID string
+}
+
+func (a activeJobs) String() string {
+	var jobs []fsm.RepairJob
+	if f := a.c.LeaderFSM(); f != nil {
+		jobs = f.ActiveRepairJobs(a.chunkID)
 	}
-	return nil
+	return fmt.Sprintf("%+v", jobs)
 }

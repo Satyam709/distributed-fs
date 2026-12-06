@@ -375,15 +375,15 @@ func TestFlipOrder(t *testing.T) {
 	flipped := map[string]bool{"p3": true, "w2": true}
 	for range 20 {
 		got := flipOrder([]string{"w1", "p1", "w2", "p3", "p2", "w3"}, preferred, flipped, rng)
-		require.Len(t, got, 5, "a preferred chunk already flipped is never tried again")
+		require.Len(t, got, 4, "a chunk already flipped, preferred or not, is never tried again")
 		assert.ElementsMatch(t, []string{"p1", "p2"}, got[:2], "unflipped preferred chunks first")
-		assert.ElementsMatch(t, []string{"w1", "w2", "w3"}, got[2:], "then the others, flipped or not")
+		assert.ElementsMatch(t, []string{"w1", "w3"}, got[2:], "then the other unflipped ones")
 	}
 	// No preferred chunk on the node: the others, in a random order.
-	got := flipOrder([]string{"w1", "w2"}, preferred, flipped, rng)
-	assert.ElementsMatch(t, []string{"w1", "w2"}, got)
-	// Only flipped preferred chunks: nothing to flip.
-	assert.Empty(t, flipOrder([]string{"p3"}, preferred, flipped, rng))
+	got := flipOrder([]string{"w1", "w3"}, preferred, flipped, rng)
+	assert.ElementsMatch(t, []string{"w1", "w3"}, got)
+	// Only flipped chunks: nothing to flip.
+	assert.Empty(t, flipOrder([]string{"p3", "w2"}, preferred, flipped, rng))
 }
 
 func TestPickFlipNode(t *testing.T) {

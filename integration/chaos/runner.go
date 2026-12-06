@@ -18,6 +18,7 @@ import (
 
 	"github.com/anishathalye/porcupine"
 	pb_meta "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
+	"github.com/satyam709/distributed-fs/metadata/fsm"
 )
 
 // Run shape.
@@ -44,6 +45,16 @@ const (
 	// A slow link adds 200-800 ms.
 	minSlowLink = 200 * time.Millisecond
 	maxSlowLink = 800 * time.Millisecond
+
+	// MinPutsOK and MinDefiniteOps are the floor a run's workload must
+	// reach for its checks to mean anything (see CheckNonVacuous): a run
+	// with no acknowledged Put, or only ambiguous operations, passes every
+	// check vacuously. The SEEDS=1-20 acceptance minima were 86
+	// acknowledged Puts and 1950 definite operations (isolate-leader); the
+	// floor is far below them so it flags a broken workload or cluster,
+	// not a slow seed.
+	MinPutsOK      = 20
+	MinDefiniteOps = 200
 
 	// readyTimeout bounds the wait for a fresh cluster to have a leader
 	// and every storage node alive.
@@ -136,6 +147,9 @@ type Result struct {
 	// Flips counts the bytes flipped, FlipsLive those whose chunk was still
 	// live at the end, the ones ReadFlippedReplicas read (Review Focus 4).
 	Flips, FlipsLive int
+	// Liveness is the share of the judged window of Guarantee 5 that the
+	// FSM samples covered (see CheckNoFalseDeaths).
+	Liveness float64
 	// Check is the linearizability verdict.
 	Check porcupine.CheckResult
 	// Failures are the failed checks, one line each; empty if it passed.
@@ -154,9 +168,9 @@ func (r Result) Line() string {
 	if !r.Passed() {
 		verdict = "FAIL"
 	}
-	return fmt.Sprintf("%-16s seed=%-3d %s ops=%d ambiguous=%d puts_ok=%d faults=%d check=%s downloads=%d+%d flips_live=%d/%d %.1fs",
+	return fmt.Sprintf("%-16s seed=%-3d %s ops=%d ambiguous=%d puts_ok=%d faults=%d check=%s downloads=%d+%d flips_live=%d/%d liveness=%.1f%% %.1fs",
 		r.Scenario, r.Seed, verdict, r.Ops, r.Ambiguous, r.PutsOK, r.Faults, r.Check,
-		r.Downloads.Required, r.Downloads.Optional, r.FlipsLive, r.Flips, r.Duration.Seconds())
+		r.Downloads.Required, r.Downloads.Optional, r.FlipsLive, r.Flips, 100*r.Liveness, r.Duration.Seconds())
 }
 
 // Summary collects the results of several runs. With a path, each result
@@ -258,7 +272,8 @@ func appendFile(path, text string) error {
 //  5. run the QuietTail;
 //  6. stop the workers (each finishes its current op) and the node
 //     liveness log Guarantee 5 is judged on;
-//  7. check the history for linearizability (CheckTimeout);
+//  7. check the history for linearizability (CheckTimeout), and that the
+//     workload reached the floor of CheckNonVacuous;
 //  8. check the invariants.
 //
 // A failed run saves its history and fault log under OutRoot, and the
@@ -300,6 +315,9 @@ func RunInto(t *testing.T, scenario string, seed uint64, sum *Summary) Result {
 	status := NewStatusLog(r.start)
 	stopPoller := r.pollStatus(iv.admin, status)
 	defer stopPoller()
+	sampled := NewDeathSampler(r.start, time.Now(), LivenessSampleInterval)
+	stopSampler := r.sampleLiveness(c, sampled)
+	defer stopSampler()
 
 	// 2. The workers.
 	stopWorkers := r.startWorkers(t, c)
@@ -323,10 +341,17 @@ func RunInto(t *testing.T, scenario string, seed uint64, sum *Summary) Result {
 	r.log.note("stop workers")
 	stopWorkers()
 	stopPoller()
+	stopSampler()
 	r.log.note("workers stopped")
+	r.logLiveness(status, sampled)
+	r.res.Liveness = sampled.Stats().Coverage()
 
-	// 7. Linearizability.
+	// 7. Linearizability, of a history that has something to judge.
 	info := r.linearize()
+	r.count()
+	r.runChecks(ctx, []namedCheck{
+		{"CheckNonVacuous", func(context.Context) error { return CheckNonVacuous(r.res) }},
+	})
 
 	// 8. Invariants.
 	final, err := ExpectedState(r.hist)
@@ -365,6 +390,7 @@ func RunInto(t *testing.T, scenario string, seed uint64, sum *Summary) Result {
 		}},
 		{"CheckReplication", func(ctx context.Context) error { return iv.CheckReplication(ctx, deadline) }},
 		{"CheckNoOrphans", func(ctx context.Context) error { return iv.CheckNoOrphans(ctx, deadline) }},
+		{"CheckDeletesReclaimed", func(ctx context.Context) error { return iv.CheckDeletesReclaimed(ctx, deadline) }},
 		{"CheckFlipsRepaired", func(ctx context.Context) error { return iv.CheckFlipsRepaired(ctx, r.flips, deadline) }},
 	})
 	faulted := map[string]bool{}
@@ -372,9 +398,24 @@ func RunInto(t *testing.T, scenario string, seed uint64, sum *Summary) Result {
 		faulted[c.StorageNodeID(i)] = true
 	}
 	r.runChecks(ctx, []namedCheck{
-		{"CheckNoFalseDeaths", func(ctx context.Context) error { return CheckNoFalseDeaths(ctx, status.Events(), faulted) }},
+		{"CheckNoFalseDeaths", func(ctx context.Context) error { return CheckNoFalseDeaths(ctx, status, sampled, faulted) }},
 	})
 	return r.finish(t, info)
+}
+
+// CheckNonVacuous checks that a run's workload reached the floor
+// (MinPutsOK acknowledged Puts, MinDefiniteOps operations with a definite
+// outcome) below which its checks judge too little to mean anything.
+func CheckNonVacuous(res Result) error {
+	var errs []error
+	if res.PutsOK < MinPutsOK {
+		errs = append(errs, fmt.Errorf("%d acknowledged Puts, want at least %d", res.PutsOK, MinPutsOK))
+	}
+	if definite := res.Ops - res.Ambiguous; definite < MinDefiniteOps {
+		errs = append(errs, fmt.Errorf("%d definite operations (%d of %d ambiguous), want at least %d",
+			definite, res.Ambiguous, res.Ops, MinDefiniteOps))
+	}
+	return errors.Join(errs...)
 }
 
 // needLiveFlip reports whether a run of kinds that flipped flips bytes must
@@ -490,11 +531,9 @@ func (r *run) linearize() porcupine.LinearizationInfo {
 	return info
 }
 
-// finish completes the result and, if a check failed, saves the history
-// and fault log and fails the test with a message that names the seed,
-// the make command reproducing the run and the saved files.
-func (r *run) finish(tb fataler, info porcupine.LinearizationInfo) Result {
-	tb.Helper()
+// count sets the result's operation counts from the history.
+func (r *run) count() {
+	r.res.Ops, r.res.Ambiguous, r.res.PutsOK = 0, 0, 0
 	for _, op := range r.hist.Operations() {
 		r.res.Ops++
 		out := op.Output.(Output)
@@ -505,6 +544,14 @@ func (r *run) finish(tb fataler, info porcupine.LinearizationInfo) Result {
 			r.res.PutsOK++
 		}
 	}
+}
+
+// finish completes the result and, if a check failed, saves the history
+// and fault log and fails the test with a message that names the seed,
+// the make command reproducing the run and the saved files.
+func (r *run) finish(tb fataler, info porcupine.LinearizationInfo) Result {
+	tb.Helper()
+	r.count()
 	r.res.Duration = time.Since(r.start)
 	if r.res.Passed() {
 		tb.Logf("chaos: %s", r.res.Line())
@@ -597,8 +644,8 @@ func (r *run) startWorkers(t *testing.T, c *Cluster) (stop func()) {
 
 // pollStatus polls ClusterStatus every StatusPollInterval into status,
 // logging its events, until the returned function is called (which may
-// be called more than once). Failed polls are skipped: the leader may be
-// down or changing.
+// be called more than once). A failed poll is logged and counted (see
+// StatusLog.PollFailed): the leader may be down or changing.
 func (r *run) pollStatus(admin pb_meta.AdminServiceClient, status *StatusLog) (stop func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -614,6 +661,9 @@ func (r *run) pollStatus(admin pb_meta.AdminServiceClient, status *StatusLog) (s
 				for _, ev := range status.Observe(resp) {
 					r.log.Logf("%s", ev)
 				}
+			} else if ctx.Err() == nil {
+				status.PollFailed()
+				r.log.Logf("status poll failed: %v", err)
 			}
 			select {
 			case <-ctx.Done():
@@ -629,6 +679,53 @@ func (r *run) pollStatus(admin pb_meta.AdminServiceClient, status *StatusLog) (s
 			<-done
 		})
 	}
+}
+
+// sampleLiveness samples the storage node statuses in the running
+// metadata nodes' FSMs every LivenessSampleInterval into s, logging each
+// death it sees, until the returned function is called (which may be
+// called more than once); that closes s's window.
+func (r *run) sampleLiveness(c *Cluster, s *DeathSampler) (stop func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(LivenessSampleInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				s.Finish(time.Now())
+				return
+			case <-ticker.C:
+			}
+			fsms := c.RunningMetaFSMs()
+			var nodes []fsm.NodeEntry
+			for _, f := range fsms {
+				nodes = append(nodes, f.GetAllNodes()...)
+			}
+			for _, d := range s.Sample(time.Now(), nodes, len(fsms) > 0) {
+				r.log.Logf("status [%8.3fs] FSM sample: storage node %s dead (marked at %.3fs)",
+					d.At.Seconds(), d.NodeID, d.MarkedAt.Sub(r.start).Seconds())
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cancel()
+			<-done
+		})
+	}
+}
+
+// logLiveness logs how well the two node liveness observers covered the
+// judged window.
+func (r *run) logLiveness(status *StatusLog, sampled *DeathSampler) {
+	ok, failed := status.Polls()
+	st := sampled.Stats()
+	r.log.note("liveness: %d ClusterStatus polls ok, %d failed; %d FSM samples ok, %d failed, covering %.1f%% of %.1fs (longest gap %v)",
+		ok, failed, st.OK, st.Failed, 100*st.Coverage(), st.Window.Seconds(), st.LongestGap.Round(time.Millisecond))
 }
 
 // heal is a pending heal of a fault action.

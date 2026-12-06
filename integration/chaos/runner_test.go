@@ -16,6 +16,7 @@ import (
 
 	"github.com/satyam709/distributed-fs/console"
 	pb_meta "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
+	"github.com/satyam709/distributed-fs/metadata/fsm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -73,10 +74,11 @@ func TestScenarios(t *testing.T) {
 func TestSummary_AppendsEachResult(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "out", "summary.txt")
 	s := NewSummary(path)
-	s.Add(Result{Scenario: "kill-meta", Seed: 1})
+	s.Add(Result{Scenario: "kill-meta", Seed: 1, Liveness: 0.995})
 	raw, err := os.ReadFile(path)
 	require.NoError(t, err)
 	assert.Regexp(t, `^kill-meta +seed=1 +PASS `, string(raw), "appended as soon as it is added")
+	assert.Contains(t, string(raw), " liveness=99.5% ", "the FSM samples' coverage of the judged window")
 
 	s.Add(Result{Scenario: "mixed", Seed: 2, Failures: []string{"stub: broke"}, OutDir: "/x"})
 	raw, err = os.ReadFile(path)
@@ -320,8 +322,20 @@ func statusResp(at int64, statuses map[string]string) *pb_meta.ClusterStatusResp
 	return resp
 }
 
+// fullySampled returns a sampler whose samples, every interval from
+// begin, cover its whole window and saw no death.
+func fullySampled(begin time.Time, window time.Duration) *DeathSampler {
+	s := NewDeathSampler(begin, begin, LivenessSampleInterval)
+	for at := LivenessSampleInterval; at <= window; at += LivenessSampleInterval {
+		s.Sample(begin.Add(at), nil, true)
+	}
+	s.Finish(begin.Add(window))
+	return s
+}
+
 func TestCheckNoFalseDeaths(t *testing.T) {
-	log := NewStatusLog(time.Now())
+	begin := time.Now()
+	log := NewStatusLog(begin)
 	log.Observe(statusResp(1, map[string]string{"storage-0": "alive", "storage-1": "alive", "storage-2": "dead"}))
 	log.Observe(statusResp(2, map[string]string{"storage-0": "dead", "storage-1": "suspect", "storage-2": "dead"}))
 	log.Observe(statusResp(3, map[string]string{"storage-0": "alive", "storage-1": "alive", "storage-2": "alive"}))
@@ -334,13 +348,109 @@ func TestCheckNoFalseDeaths(t *testing.T) {
 		}
 	}
 	assert.Equal(t, 6, changed, "storage-2 dead in the first poll counts as a change")
+	ok, failed := log.Polls()
+	assert.Equal(t, 3, ok)
+	assert.Zero(t, failed)
 
-	err := CheckNoFalseDeaths(context.Background(), events, map[string]bool{"storage-0": true})
+	sampled := fullySampled(begin, 10*time.Second)
+	err := CheckNoFalseDeaths(context.Background(), log, sampled, map[string]bool{"storage-0": true})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "storage-2")
 	assert.NotContains(t, err.Error(), "storage-0")
-	assert.NoError(t, CheckNoFalseDeaths(context.Background(), events, map[string]bool{"storage-0": true, "storage-2": true}))
+	assert.NoError(t, CheckNoFalseDeaths(context.Background(), log, sampled, map[string]bool{"storage-0": true, "storage-2": true}))
 	assert.True(t, strings.Contains(log.String(), "storage-1"), "the log renders the events")
+}
+
+// TestCheckNoFalseDeaths_SampledDeath: a death the ClusterStatus polls
+// missed (undone before the next poll) is caught by the FSM samples. Dead
+// marks from before the judged window (a restarted node replaying its log)
+// are not judged.
+func TestCheckNoFalseDeaths_SampledDeath(t *testing.T) {
+	begin := time.Now()
+	log := NewStatusLog(begin)
+	log.Observe(statusResp(1, map[string]string{"storage-0": "alive", "storage-1": "alive", "storage-2": "alive"}))
+
+	s := NewDeathSampler(begin, begin, LivenessSampleInterval)
+	dead := func(id string, markedAt time.Time) fsm.NodeEntry {
+		return fsm.NodeEntry{NodeID: id, Status: fsm.NodeStatusDead, UpdatedAt: markedAt}
+	}
+	alive := fsm.NodeEntry{NodeID: "storage-0", Status: fsm.NodeStatusAlive, UpdatedAt: begin.Add(time.Second)}
+	for at := LivenessSampleInterval; at <= 2*time.Second; at += LivenessSampleInterval {
+		nodes := []fsm.NodeEntry{alive, dead("storage-2", begin.Add(-time.Minute))} // replayed, before the window
+		if at == time.Second {
+			nodes = append(nodes, dead("storage-1", begin.Add(at-10*time.Millisecond)))
+		}
+		got := s.Sample(begin.Add(at), nodes, true)
+		if at == time.Second {
+			require.Len(t, got, 1, "the new death is returned once")
+			assert.Equal(t, "storage-1", got[0].NodeID)
+		} else {
+			assert.Empty(t, got)
+		}
+	}
+	// The same dead mark seen again (another FSM, a later sample) is one death.
+	assert.Empty(t, s.Sample(begin.Add(2*time.Second), []fsm.NodeEntry{dead("storage-1", begin.Add(time.Second-10*time.Millisecond))}, true))
+	s.Finish(begin.Add(2 * time.Second))
+	require.Len(t, s.Deaths(), 1)
+	assert.Equal(t, time.Second, s.Deaths()[0].At)
+
+	err := CheckNoFalseDeaths(context.Background(), log, s, map[string]bool{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "storage-1")
+	assert.NotContains(t, err.Error(), "storage-2", "a dead mark from before the window")
+	assert.NoError(t, CheckNoFalseDeaths(context.Background(), log, s, map[string]bool{"storage-1": true}))
+}
+
+// TestDeathSampler_Coverage: samples cover the window except where two
+// successful ones are more than two intervals apart, and the window's ends
+// count too.
+func TestDeathSampler_Coverage(t *testing.T) {
+	begin := time.Now()
+	s := NewDeathSampler(begin, begin, LivenessSampleInterval)
+	s.Sample(begin.Add(50*time.Millisecond), nil, true)
+	s.Sample(begin.Add(100*time.Millisecond), nil, false)
+	s.Sample(begin.Add(150*time.Millisecond), nil, false)
+	s.Sample(begin.Add(1050*time.Millisecond), nil, true) // 1 s after the last good one: 900 ms blind
+	s.Sample(begin.Add(1100*time.Millisecond), nil, true)
+	s.Finish(begin.Add(2 * time.Second)) // 900 ms after the last good one: 800 ms blind
+
+	st := s.Stats()
+	assert.Equal(t, 3, st.OK)
+	assert.Equal(t, 2, st.Failed)
+	assert.Equal(t, 2*time.Second, st.Window)
+	assert.Equal(t, 1700*time.Millisecond, st.Blind)
+	assert.Equal(t, time.Second, st.LongestGap)
+	assert.InDelta(t, 0.15, st.Coverage(), 1e-9)
+}
+
+// TestCheckNoFalseDeaths_NeedsObservations: a run whose observers saw
+// nothing, or too little of the judged window, cannot pass.
+func TestCheckNoFalseDeaths_NeedsObservations(t *testing.T) {
+	begin := time.Now()
+	polled := NewStatusLog(begin)
+	polled.Observe(statusResp(1, map[string]string{"storage-0": "alive"}))
+
+	none := NewDeathSampler(begin, begin, LivenessSampleInterval)
+	none.Sample(begin.Add(time.Second), nil, false)
+	none.Finish(begin.Add(10 * time.Second))
+	err := CheckNoFalseDeaths(context.Background(), polled, none, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no FSM sample succeeded")
+
+	sparse := NewDeathSampler(begin, begin, LivenessSampleInterval)
+	sparse.Sample(begin.Add(time.Second), nil, true)
+	sparse.Finish(begin.Add(10 * time.Second))
+	err = CheckNoFalseDeaths(context.Background(), polled, sparse, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cover")
+
+	unpolled := NewStatusLog(begin)
+	unpolled.PollFailed()
+	err = CheckNoFalseDeaths(context.Background(), unpolled, fullySampled(begin, 10*time.Second), nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no ClusterStatus poll succeeded")
+
+	assert.NoError(t, CheckNoFalseDeaths(context.Background(), polled, fullySampled(begin, 10*time.Second), nil))
 }
 
 // TestInvariants_FlippedReplicaRepair checks the Review Focus 4 invariant:
@@ -415,9 +525,10 @@ func TestPinnedFile(t *testing.T) {
 // TestInvariants_QuarantinedButNotRepaired: a replica quarantined on its
 // node whose eviction and repair never happened (here quarantined straight
 // in the store, so nothing is reported) leaves the flipped node without the
-// chunk while FSM chunk health still counts it as serving: CheckReplication
-// passes, and so would "the flipped node no longer holds it". The replica
-// set is not sound, and CheckFlipsRepaired must fail (Review Focus 4).
+// chunk while FSM chunk health may still count it as serving, so
+// CheckReplication can pass, and so would "the flipped node no longer
+// holds it". The replica set is not sound, and CheckFlipsRepaired must
+// fail (Review Focus 4).
 func TestInvariants_QuarantinedButNotRepaired(t *testing.T) {
 	if testing.Short() {
 		t.Skip("starts a cluster")
@@ -452,11 +563,62 @@ func TestInvariants_QuarantinedButNotRepaired(t *testing.T) {
 	require.NoError(t, iv.CheckReplication(ctx, time.Now().Add(ConvergeTimeout)))
 	flips := []Flip{{Node: node, ChunkID: chunkID}}
 
-	// Quarantined, never reported: no eviction, no repair. One look each,
-	// before a block report could reveal the missing replica.
+	// Quarantined, never reported: no repair. One look, before a repair
+	// could run. The node's next heartbeat reports the chunk removed, so
+	// the FSM may still list the replica on the node ("does not hold it")
+	// or have evicted it already (the chunk is short of RF): either way
+	// the set is unsound.
 	require.NoError(t, c.Store(node).Quarantine(chunkID))
-	require.NoError(t, iv.CheckReplication(ctx, time.Now()), "FSM chunk health still counts the replica")
 	err = iv.CheckFlipsRepaired(ctx, flips, time.Now())
 	require.Error(t, err, "a quarantined replica that was never re-replicated passed")
-	assert.Contains(t, err.Error(), "does not hold it")
+	assert.Regexp(t, `does not hold it|serving replicas, want`, err.Error())
+}
+
+// TestCheckNonVacuous: a run whose workload got nothing acknowledged, or
+// whose every operation was ambiguous, judges nothing and must fail.
+func TestCheckNonVacuous(t *testing.T) {
+	ok := Result{Ops: 3000, Ambiguous: 30, PutsOK: 150}
+	assert.NoError(t, CheckNonVacuous(ok))
+
+	noPuts := ok
+	noPuts.PutsOK = 0
+	err := CheckNonVacuous(noPuts)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "acknowledged Puts")
+
+	allAmbiguous := ok
+	allAmbiguous.Ambiguous = allAmbiguous.Ops
+	err = CheckNonVacuous(allAmbiguous)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "definite")
+
+	assert.NoError(t, CheckNonVacuous(Result{Ops: MinDefiniteOps, PutsOK: MinPutsOK}), "the floor itself passes")
+}
+
+// TestInvariants_DeletesReclaimed: a deleted file's chunks stay deleting
+// until every replica's node deleted them and reported it, so
+// CheckDeletesReclaimed fails right after the Delete and passes once the
+// cluster reclaimed them (Guarantee 7).
+func TestInvariants_DeletesReclaimed(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a cluster")
+	}
+	const seed = 13
+	ctx := context.Background()
+	c := StartCluster(t, seed)
+	iv := NewInvariants(t, c, seed)
+	require.NoError(t, waitReady(ctx, iv.admin))
+	cl, err := NewSDKClient(ctx, c.NewClient(t), c.MetaAddrs())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cl.Close() })
+
+	fileID, err := cl.Put(ctx, Name(seed, 0, 0), make([]byte, 3*ChunkSize/2))
+	require.NoError(t, err)
+	require.NoError(t, iv.CheckDeletesReclaimed(ctx, time.Now()), "nothing deleted yet")
+	require.NoError(t, cl.Delete(ctx, fileID))
+
+	err = iv.CheckDeletesReclaimed(ctx, time.Now())
+	require.Error(t, err, "chunks no node has deleted yet")
+	assert.Contains(t, err.Error(), "deleting")
+	require.NoError(t, iv.CheckDeletesReclaimed(ctx, time.Now().Add(ConvergeTimeout)))
 }
