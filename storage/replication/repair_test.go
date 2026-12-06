@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,7 +24,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
-	"sync"
 )
 
 const mgr_chunkId = "deadbeef0123456789ab"
@@ -360,4 +360,54 @@ func TestRepair_ReportNotRetriedForUnknownJob(t *testing.T) {
 	require.Eventually(t, func() bool { return meta.callCount() >= 1 }, 15*time.Second, 10*time.Millisecond)
 	time.Sleep(time.Second) // longer than the first backoff
 	assert.Equal(t, 1, meta.callCount())
+}
+
+// staleDispatchMeta records repair reports, except that it answers every
+// report of dispatch stale with Unavailable, as a metadata leader that is
+// down would.
+type staleDispatchMeta struct {
+	*recordingMeta
+	stale uint64
+	mu    sync.Mutex
+	tries int // reports of the stale dispatch
+}
+
+func (m *staleDispatchMeta) ReportRepairResult(ctx context.Context, in *pb_meta.ReportRepairResultRequest, opts ...grpc.CallOption) (*pb_meta.ReportRepairResultResponse, error) {
+	if in.DispatchToken == m.stale {
+		m.mu.Lock()
+		m.tries++
+		m.mu.Unlock()
+		return nil, status.Error(codes.Unavailable, "metadata leader unavailable")
+	}
+	return m.recordingMeta.ReportRepairResult(ctx, in, opts...)
+}
+
+func (m *staleDispatchMeta) staleTries() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.tries
+}
+
+// TestRepair_RedispatchDuringPendingReportRuns: the in-flight slot of a
+// chunk and target covers the copy, not the report retries after it (up
+// to a minute). A newer dispatch of the same chunk to the same target,
+// sent while an older one's report is still being retried, is executed
+// and reported, not dropped as a duplicate.
+func TestRepair_RedispatchDuringPendingReportRuns(t *testing.T) {
+	meta := &staleDispatchMeta{recordingMeta: newRecordingMeta(), stale: 4}
+	mgr, ds := makeManagerWith(t, meta)
+	writeChunk(t, ds, mgr_chunkId, testPayload(64*1024))
+	target := startTarget(t, "node-t")
+
+	first := target.job(mgr_chunkId) // dispatch 4
+	require.True(t, mgr.EnqueueRepair(first))
+	require.Eventually(t, func() bool { return meta.staleTries() >= 1 }, 15*time.Second, 10*time.Millisecond,
+		"the first dispatch is copied and its report is being retried")
+
+	again := first
+	again.DispatchToken = 5
+	require.True(t, mgr.EnqueueRepair(again))
+	rep := waitRepair(t, meta.recordingMeta)
+	assert.Equal(t, uint64(5), rep.DispatchToken)
+	assert.True(t, rep.JobSucceed, rep.Error)
 }

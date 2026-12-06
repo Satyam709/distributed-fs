@@ -97,12 +97,13 @@ func NewHeartbeatSender(cfg HeartbeatConfig, client metaclient.StorageMetadataCl
 }
 
 // RegisterPending tells the sender that this node's registration at
-// startup failed: every beat first tries to register again, until one
-// succeeds. Metadata knows a restarted node by its ID, so its heartbeats
-// succeed regardless and never prompt a registration (only a NotFound
-// does); without this, a node that restarts on a new address while
-// metadata is unreachable keeps its old address in metadata, and repairs
-// and reads are sent there. Call it before Start.
+// startup failed: every beat, once its heartbeat is sent, tries to
+// register again, until one succeeds (see beat). Metadata knows a
+// restarted node by its ID, so its heartbeats succeed regardless and never
+// prompt a registration (only a NotFound does); without this, a node that
+// restarts on a new address while metadata is unreachable keeps its old
+// address in metadata, and repairs and reads are sent there. Call it
+// before Start.
 func (hs *HeartbeatSender) RegisterPending() {
 	hs.registerPending = hs.registerer != nil
 }

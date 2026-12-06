@@ -68,7 +68,8 @@ type ReplicationManager struct {
 	inflightMu sync.Mutex
 
 	// reportWindow and reportBackoff time the retries of a repair result
-	// report (repairReportWindow, repairReportBackoff; tests shorten them).
+	// report; NewReplicationManager sets them to repairReportWindow and
+	// repairReportBackoff.
 	reportWindow, reportBackoff time.Duration
 
 	ctx    context.Context
@@ -231,15 +232,14 @@ func (m *ReplicationManager) worker(id int) {
 	}
 }
 
-// repair copies job's chunk to its target, with retry, reports the outcome
-// to metadata and releases the job's in-flight slot.
+// repair copies job's chunk to its target, with retry, releases the job's
+// in-flight slot and reports the outcome to metadata.
+//
+// The slot is released before the report, whose retries may last
+// reportWindow (a minute): metadata may meanwhile time the job out and
+// dispatch the same chunk to the same target again, and that dispatch must
+// run, not be dropped as a duplicate of a copy that is already over.
 func (m *ReplicationManager) repair(job RepairJob) {
-	defer func() {
-		m.inflightMu.Lock()
-		delete(m.inflight, job.ChunkID+":"+job.Target)
-		m.inflightMu.Unlock()
-	}()
-
 	m.logger.Info("repair worker picked job",
 		slog.String("jobId", job.JobID),
 		slog.String("chunkId", job.ChunkID),
@@ -259,6 +259,9 @@ func (m *ReplicationManager) repair(job RepairJob) {
 	if corruptErr != nil {
 		err = corruptErr
 	}
+	m.inflightMu.Lock()
+	delete(m.inflight, job.ChunkID+":"+job.Target)
+	m.inflightMu.Unlock()
 
 	report := &pb_meta.ReportRepairResultRequest{
 		JobId:         job.JobID,
