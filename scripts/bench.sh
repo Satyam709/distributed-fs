@@ -164,11 +164,19 @@ done
     usage >&2
     exit 1
 }
-SAFE_REF="${REF//\//-}"
+# SAFE_REF and the label name files and directories under .bench that are
+# deleted (rm -rf), so each must be one plain path component.
+plain_component() {
+    [[ "$1" =~ ^[A-Za-z0-9._-]+$ && "$1" != *..* && "$1" != . ]]
+}
+# Every other character of the ref (/, ~, ^, @, {, ...) becomes '-'.
+SAFE_REF="$(printf '%s' "$REF" | tr -c 'A-Za-z0-9._-' '-')"
+if ! plain_component "$SAFE_REF"; then
+    echo "Error: ref $REF gives no safe directory name ($SAFE_REF); it must not contain '..'" >&2
+    exit 1
+fi
 LABEL="${LABEL:-$SAFE_REF}"
-# The label names files and directories that are deleted under .bench, so
-# it must stay one plain path component.
-if ! [[ "$LABEL" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$LABEL" == *..* ]]; then
+if ! plain_component "$LABEL"; then
     echo "Error: --label must be letters, digits, '.', '_' or '-', without '..': $LABEL" >&2
     exit 1
 fi
