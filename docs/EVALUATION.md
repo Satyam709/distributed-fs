@@ -194,56 +194,59 @@ Related follow-ups, also for Plan 5:
 
 **Command:** `make chaos SEEDS=1-20`, which runs the 7 scenarios with seeds 1 to 20, 140 runs in all (see [GUARANTEES.md, "The chaos harness"](GUARANTEES.md#the-chaos-harness)).
 
-**Commit:** `5ab1ab9`. Its code is identical to `fcae7be`, because the commits after `fcae7be` change only docs. The run was on the same 2-vCPU VM as the benchmark, before the benchmark ran.
+**Commit:** `4eafe57`, which includes all the final review fixes (see "The final review fixes" below).
 
-**Result:** 140/140 runs passed, and `make chaos` exited 0.
+**Result:** 140/140 runs passed, and `make chaos` exited 0. Every run's FSM samples covered 100% of the judged window (`liveness=100.0%`).
 
 | Scenario | Passed | Ops per run | Ambiguous ops | Acknowledged Puts | Files verified at the end |
 |---|---:|---:|---:|---:|---:|
-| `kill-storage` | 20/20 | 3100–3395 | 0 | 316–352 | 20–31 |
-| `isolate-storage` | 20/20 | 3106–3503 | 0 | 321–355 | 21–28 |
-| `isolate-leader` | 20/20 | 1986–12406 | 27–36 | 86–157 | 0–8 |
-| `kill-meta` | 20/20 | 2511–12397 | 0–34 | 124–328 | 2–23 |
-| `slow-link` | 20/20 | 2412–3079 | 0 | 236–316 | 19–29 |
-| `flip-byte` | 20/20 | 3109–3647 | 0 | 319–353 | 19–28 |
-| `mixed` | 20/20 | 2146–3581 | 0–22 | 170–361 | 13–26 |
+| `kill-storage` | 20/20 | 3208–3502 | 0 | 326–363 | 21–29 |
+| `isolate-storage` | 20/20 | 3261–3618 | 0 | 325–367 | 21–29 |
+| `isolate-leader` | 20/20 | 1466–14987 | 28–37 | 93–156 | 0–9 |
+| `kill-meta` | 20/20 | 2361–3438 | 0–26 | 185–335 | 10–23 |
+| `slow-link` | 20/20 | 2489–3038 | 0 | 246–322 | 19–29 |
+| `flip-byte` | 20/20 | 3066–3515 | 0 | 324–353 | 21–30 |
+| `mixed` | 20/20 | 2518–3350 | 0–30 | 159–355 | 5–27 |
 | **Total** | **140/140** | | | | |
 
 - Ranges are min–max over the 20 seeds.
 - "Files verified at the end" is the number of names `CheckDownloads` required to hold a file, each downloaded and matched against its Put's SHA-256. It excludes the pinned file, which is checked separately. No run had optional names (the `+0` in the summary lines).
-- In `flip-byte`, 7 to 9 bytes were flipped per run. Every flipped chunk was still live at the end, except one in each of 2 seeds, whose chunk had been deleted (`flips_live=8/9`). Every live flip passed `CheckFlipsRepaired`.
+- In `flip-byte`, 7 to 9 bytes were flipped per run. Every flipped chunk was still live at the end, except one in each of 3 seeds, whose chunk had been deleted (`flips_live=8/9`). Every live flip passed `CheckFlipsRepaired`.
 
-### After the final review fixes
+### The final review fixes
 
-The final review fixes, after `7134b7e`, changed the harness and the code under test. Node RPCs wait for a new leader's FSM to catch up. A storage node releases a repair's in-flight slot before it reports. The harness adds three checks: `CheckDeletesReclaimed`, `CheckNonVacuous`, and FSM sampling for `CheckNoFalseDeaths`. The 140-run acceptance above predates these fixes. With them, `make chaos SEEDS=1-3` passed 21/21, and every run's FSM samples covered 100% of the judged window (`liveness=100.0%`). The lowest counts in those runs were 83 acknowledged Puts (`isolate-leader`) and 2460 definite operations (`slow-link`), far above the floor of 20 and 200.
+The final review fixes, after `7134b7e`, changed the harness and the code under test. Node RPCs wait for a new leader's FSM to catch up. A storage node releases a repair's in-flight slot before it reports. The harness adds three checks: `CheckDeletesReclaimed`, `CheckNonVacuous`, and FSM sampling for `CheckNoFalseDeaths`. All three passed in every one of the 140 runs above.
+
+`CheckNonVacuous` sets a floor of 20 acknowledged Puts and 200 definite operations per run. The lowest acknowledged-Put count was 93 (`isolate-leader` seed 6). The summary line prints total and ambiguous operations, not definite ones; the lowest total was 1466 operations, 37 of them ambiguous, in the same run. Both are far above the floor.
+
+### Earlier acceptance runs
+
+- **`5ab1ab9`, before the final review fixes: 140/140.** Its code is identical to `fcae7be`. It ran without the three checks above.
+- **`9b8be89`: 139/140.** The one failure, `mixed` seed 5, was a production bug, not a harness fault. A storage node's report of a repair result was lost during a leader election, so metadata never recorded the repair. `fcae7be` fixed it: the storage node now retries the report until metadata records it.
 
 ### Per-seed counts for the leader-changing scenarios
 
-These are the counts that [GUARANTEES.md](GUARANTEES.md) points to for Guarantee 1 (thin end-of-run coverage under `isolate-leader`) and Guarantee 8 (ambiguous operations). "Ambig." is the number of ambiguous operations, and "Files" is the number of files `CheckDownloads` verified at the end.
+These are the counts that [GUARANTEES.md](GUARANTEES.md) points to for Guarantee 1 (thin end-of-run coverage under `isolate-leader`) and Guarantee 8 (ambiguous operations), from the `4eafe57` run. "Ambig." is the number of ambiguous operations, and "Files" is the number of files `CheckDownloads` verified at the end.
 
 | Seed | `isolate-leader` ambig. | `isolate-leader` files | `kill-meta` ambig. | `kill-meta` files | `mixed` ambig. | `mixed` files |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 | 32 | 3 | 30 | 4 | 0 | 19 |
-| 2 | 35 | 1 | 22 | 10 | 0 | 22 |
-| 3 | 33 | 2 | 14 | 20 | 16 | 13 |
-| 4 | 30 | 6 | 19 | 17 | 5 | 22 |
-| 5 | 27 | 8 | 34 | 2 | 6 | 19 |
-| 6 | 32 | 4 | 13 | 15 | 7 | 22 |
-| 7 | 33 | 2 | 11 | 17 | 0 | 26 |
-| 8 | 33 | 2 | 8 | 20 | 0 | 22 |
-| 9 | 36 | 0 | 5 | 22 | 0 | 22 |
-| 10 | 32 | 5 | 5 | 21 | 13 | 15 |
-| 11 | 31 | 5 | 12 | 17 | 11 | 15 |
-| 12 | 34 | 1 | 18 | 11 | 8 | 20 |
-| 13 | 35 | 5 | 12 | 16 | 17 | 15 |
-| 14 | 32 | 2 | 8 | 21 | 0 | 23 |
-| 15 | 35 | 1 | 11 | 21 | 8 | 20 |
-| 16 | 32 | 3 | 17 | 17 | 8 | 19 |
-| 17 | 28 | 3 | 15 | 16 | 14 | 18 |
-| 18 | 36 | 3 | 0 | 23 | 8 | 23 |
-| 19 | 28 | 5 | 8 | 22 | 0 | 25 |
-| 20 | 36 | 3 | 9 | 22 | 22 | 13 |
-
-### An earlier acceptance run
-
-An earlier acceptance run, on `9b8be89`, passed 139 of 140. Its one failure, `mixed` seed 5, was a production bug, not a harness fault. A storage node's report of a repair result was lost during a leader election, so metadata never recorded the repair. `fcae7be` fixed it: the storage node now retries the report until metadata records it. The run above includes that fix.
+| 1 | 28 | 8 | 21 | 10 | 11 | 20 |
+| 2 | 34 | 2 | 22 | 11 | 0 | 22 |
+| 3 | 33 | 4 | 10 | 19 | 6 | 19 |
+| 4 | 36 | 0 | 15 | 15 | 8 | 27 |
+| 5 | 28 | 7 | 17 | 12 | 0 | 21 |
+| 6 | 37 | 7 | 14 | 17 | 9 | 26 |
+| 7 | 31 | 6 | 9 | 20 | 0 | 21 |
+| 8 | 34 | 2 | 4 | 22 | 0 | 23 |
+| 9 | 34 | 1 | 6 | 21 | 0 | 26 |
+| 10 | 33 | 2 | 4 | 22 | 17 | 18 |
+| 11 | 34 | 4 | 12 | 19 | 5 | 22 |
+| 12 | 28 | 7 | 15 | 14 | 10 | 19 |
+| 13 | 31 | 4 | 17 | 17 | 16 | 16 |
+| 14 | 34 | 5 | 7 | 20 | 4 | 22 |
+| 15 | 32 | 5 | 6 | 18 | 10 | 21 |
+| 16 | 31 | 4 | 26 | 12 | 14 | 15 |
+| 17 | 29 | 7 | 21 | 11 | 11 | 19 |
+| 18 | 29 | 9 | 0 | 23 | 10 | 19 |
+| 19 | 29 | 5 | 6 | 22 | 5 | 22 |
+| 20 | 30 | 2 | 14 | 17 | 30 | 5 |
