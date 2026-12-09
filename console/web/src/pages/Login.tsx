@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { useNavigate } from "react-router";
 import { login } from "../api";
+import { Brand } from "../Brand";
 
 export default function Login() {
   const navigate = useNavigate();
@@ -17,7 +18,7 @@ export default function Login() {
         navigate("/", { replace: true });
         return;
       }
-      setError("Wrong password.");
+      setError("That password is incorrect. Try again.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Login failed.");
     } finally {
@@ -28,10 +29,12 @@ export default function Login() {
   return (
     <main className="login">
       <form className="panel" onSubmit={submit}>
-        <h1>DFS Console</h1>
-        <label htmlFor="password" className="muted">
-          Admin password
-        </label>
+        <div className="brand">
+          <Brand />
+        </div>
+        <h1>Sign in</h1>
+        <p>Manage the cluster's nodes, files and repairs.</p>
+        <label htmlFor="password">Admin password</label>
         <input
           id="password"
           type="password"

@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import { BrowserRouter, Navigate, NavLink, Outlet, Route, Routes, useNavigate } from "react-router";
 import { checkSession, logout, setUnauthorizedHandler } from "./api";
 import FileDetail from "./pages/FileDetail";
@@ -8,7 +8,10 @@ import MapPage from "./pages/Map";
 import Nodes from "./pages/Nodes";
 import Overview from "./pages/Overview";
 import Repairs from "./pages/Repairs";
-import { ClusterContext, useCluster } from "./store";
+import { Brand } from "./Brand";
+import { clusterHealth } from "./health";
+import { statusColour } from "./status";
+import { ClusterContext, useCluster, useClusterState } from "./store";
 
 export default function App() {
   return (
@@ -54,41 +57,25 @@ function RequireSession() {
       });
   }, []);
   if (error) {
-    return <div className="login error">{error}</div>;
+    return (
+      <div className="login error" role="alert">
+        {error}
+      </div>
+    );
   }
   return ok ? <Shell /> : null;
 }
 
-const NAV: { to: string; label: string; icon: ReactNode }[] = [
-  {
-    to: "/map",
-    label: "Map",
-    icon: <path d="M9 4 3 6v14l6-2 6 2 6-2V4l-6 2-6-2Zm0 0v14m6-12v14" />,
-  },
-  {
-    to: "/overview",
-    label: "Overview",
-    icon: <path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z" />,
-  },
-  {
-    to: "/files",
-    label: "Files",
-    icon: <path d="M6 3h8l4 4v14H6zM14 3v4h4" />,
-  },
-  {
-    to: "/nodes",
-    label: "Nodes",
-    icon: <path d="M4 5h16v5H4zM4 14h16v5H4zM7 7.5h.01M7 16.5h.01" />,
-  },
-  {
-    to: "/repairs",
-    label: "Repairs",
-    icon: <path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v4h-4" />,
-  },
+const NAV: { to: string; label: string }[] = [
+  { to: "/overview", label: "Overview" },
+  { to: "/map", label: "Map" },
+  { to: "/files", label: "Files" },
+  { to: "/nodes", label: "Nodes" },
+  { to: "/repairs", label: "Repairs" },
 ];
 
-/** The signed-in app: nav, backend banner and the current page, with the
- * live cluster state shared through ClusterContext. */
+/** The signed-in app: top bar, backend banner and the current page, with
+ * the live cluster state shared through ClusterContext. */
 function Shell() {
   const navigate = useNavigate();
   const cluster = useCluster();
@@ -102,40 +89,50 @@ function Shell() {
 
   return (
     <ClusterContext.Provider value={cluster}>
-      <div className="shell">
-        <nav className="nav" aria-label="Main">
-          <div className="nav-brand">DFS Console</div>
-          {NAV.map((item) => (
-            <NavLink key={item.to} to={item.to} className="nav-link">
-              <svg
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.8"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                {item.icon}
-              </svg>
-              <span>{item.label}</span>
-            </NavLink>
-          ))}
-          <div className="nav-spacer" />
-          <button type="button" className="nav-logout" onClick={signOut}>
-            Log out
+      <header className="topbar">
+        <div className="topbar-inner">
+          <NavLink to="/overview" className="brand" aria-label="DFS console home">
+            <Brand />
+          </NavLink>
+          <nav className="tabs" aria-label="Main">
+            {NAV.map((item) => (
+              <NavLink key={item.to} to={item.to} className="tab">
+                {item.label}
+              </NavLink>
+            ))}
+          </nav>
+          <div className="topbar-spacer" />
+          <ClusterBadge />
+          <button type="button" className="signout" onClick={signOut}>
+            Sign out
           </button>
-        </nav>
-        <main className="main">
-          {!cluster.backendAvailable && (
-            <div className="banner" role="status">
+        </div>
+      </header>
+      <main className="main">
+        {!cluster.backendAvailable && (
+          <div className="banner" role="status">
+            <span className="dot" style={{ background: statusColour("suspect") }} aria-hidden="true" />
+            <span>
               The metadata service is unreachable. Showing the last known state; updates resume
               automatically when it is back.
-            </div>
-          )}
-          <Outlet />
-        </main>
-      </div>
+            </span>
+          </div>
+        )}
+        <Outlet />
+      </main>
     </ClusterContext.Provider>
+  );
+}
+
+/** The cluster's health in one glance, shown in the top bar on every page. */
+function ClusterBadge() {
+  const { cluster, backendAvailable } = useClusterState();
+  if (!cluster) return null;
+  const health = clusterHealth(cluster, backendAvailable);
+  return (
+    <div className="cluster-badge" role="status">
+      <span className="dot ring" style={{ background: health.colour, color: health.colour }} aria-hidden="true" />
+      {health.label}
+    </div>
   );
 }

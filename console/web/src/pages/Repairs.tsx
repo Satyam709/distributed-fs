@@ -54,7 +54,12 @@ export default function Repairs() {
 
   return (
     <>
-      <h1 className="page-title">Repairs</h1>
+      <div className="page-head">
+        <h1 className="page-title">Repairs</h1>
+        <p className="page-sub">
+          When a node stops responding, its chunks are copied from a surviving replica to a healthy node.
+        </p>
+      </div>
       <div className="toolbar">
         <label className="muted" htmlFor="repair-status">
           Status
@@ -78,9 +83,11 @@ export default function Repairs() {
           {error}
         </div>
       )}
-      <section className="panel">
+      <section className="panel flush">
         {jobs.length === 0 ? (
-          <div className="muted">{status ? `No ${status} repair jobs.` : "No repair jobs."}</div>
+          <div className="empty">
+            {status ? `No ${status} repair jobs.` : "No repair jobs right now. They appear here when a node stops responding."}
+          </div>
         ) : (
           <div className="table-wrap">
             <table className="table">
@@ -88,7 +95,7 @@ export default function Repairs() {
                 <tr>
                   <th>Job</th>
                   <th>Chunk</th>
-                  <th>Source → target</th>
+                  <th>From → to</th>
                   <th>Status</th>
                   <th className="right">Attempts</th>
                   <th>Created</th>
@@ -99,10 +106,10 @@ export default function Repairs() {
               <tbody>
                 {jobs.map((j) => (
                   <tr key={j.job_id}>
-                    <td className="num" title={j.job_id}>
+                    <td className="mono" title={j.job_id}>
                       {short(j.job_id)}
                     </td>
-                    <td className="num" title={j.chunk_id}>
+                    <td className="mono" title={j.chunk_id}>
                       {short(j.chunk_id)}
                     </td>
                     <td>
@@ -112,8 +119,8 @@ export default function Repairs() {
                       <StatusPill status={j.status} colour={repairColour(j.status)} />
                     </td>
                     <td className="right num">{toNumber(j.attempts)}</td>
-                    <td className="num">{ago(toNumber(j.created_at_unix_ms), now)}</td>
-                    <td className="num">{ago(toNumber(j.updated_at_unix_ms), now)}</td>
+                    <td className="num muted">{ago(toNumber(j.created_at_unix_ms), now)}</td>
+                    <td className="num muted">{ago(toNumber(j.updated_at_unix_ms), now)}</td>
                     <td className="wrap error-text">{j.error}</td>
                   </tr>
                 ))}

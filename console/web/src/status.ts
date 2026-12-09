@@ -2,14 +2,14 @@
 // --status-* variables) and by code that draws, such as the map.
 
 export const STATUS_COLOURS = {
-  alive: "#22c55e",
-  suspect: "#f59e0b",
-  dead: "#ef4444",
-  draining: "#38bdf8",
-  metadata: "#a78bfa",
+  alive: "#1e9e6a",
+  suspect: "#d98e04",
+  dead: "#d64545",
+  draining: "#0f93b0",
+  metadata: "#6e56cf",
 } as const;
 
-const UNKNOWN_COLOUR = "#94a3b8";
+const UNKNOWN_COLOUR = "#8a94a0";
 
 /** The colour of a node status; grey for an unknown one. */
 export function statusColour(status: string): string {

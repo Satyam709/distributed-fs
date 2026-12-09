@@ -16,16 +16,13 @@ export default function Nodes() {
   if (!cluster) {
     return (
       <>
-        <h1 className="page-title">Nodes</h1>
-        <div className="panel muted">Waiting for the first cluster status…</div>
+        <h1 className="page-title">Storage nodes</h1>
+        <div className="panel muted">Connecting to the cluster…</div>
       </>
     );
   }
 
   const nodes = [...cluster.storage_nodes].sort((a, b) => a.node_id.localeCompare(b.node_id));
-  // Nodes report only free space, so each bar is relative to the node
-  // with the most free space.
-  const maxFree = nodes.reduce((max, n) => Math.max(max, toNumber(n.free_space)), 0);
 
   const onDrain = (n: StorageNodeStatus) => {
     if (
@@ -48,15 +45,20 @@ export default function Nodes() {
 
   return (
     <>
-      <h1 className="page-title">Nodes</h1>
+      <div className="page-head">
+        <h1 className="page-title">Storage nodes</h1>
+        <p className="page-sub">
+          Draining a node moves its chunks to other nodes, then removes it from the cluster.
+        </p>
+      </div>
       {error && (
         <div className="panel notice error" role="alert">
           {error}
         </div>
       )}
-      <section className="panel">
+      <section className="panel flush">
         {nodes.length === 0 ? (
-          <div className="muted">No storage nodes are registered.</div>
+          <div className="empty">No storage nodes have joined the cluster yet.</div>
         ) : (
           <div className="table-wrap">
             <table className="table">
@@ -65,8 +67,8 @@ export default function Nodes() {
                   <th>Node</th>
                   <th>Status</th>
                   <th>Address</th>
-                  <th>Zone / region</th>
-                  <th>Free space</th>
+                  <th>Location</th>
+                  <th className="right">Free space</th>
                   <th className="right">Chunks</th>
                   <th>Last heartbeat</th>
                   <th aria-label="Actions" />
@@ -77,26 +79,21 @@ export default function Nodes() {
                   const free = toNumber(n.free_space);
                   return (
                     <tr key={n.node_id}>
-                      <td className="wrap">{n.node_id}</td>
+                      <td className="wrap replica-node">{n.node_id}</td>
                       <td>
                         <StatusPill status={n.status} colour={statusColour(n.status)} />
                       </td>
-                      <td className="num">{n.address}</td>
+                      <td className="mono">{n.address}</td>
                       <td>{zoneRegion(n)}</td>
-                      <td>
+                      <td className="right">
                         {free === 0 ? (
-                          <span className="muted">capacity unknown</span>
+                          <span className="muted">Not reported</span>
                         ) : (
-                          <div className="disk">
-                            <div className="disk-bar" aria-hidden="true">
-                              <div style={{ width: `${(free / maxFree) * 100}%` }} />
-                            </div>
-                            <span className="num">{bytes(free)} free</span>
-                          </div>
+                          <span className="num">{bytes(free)}</span>
                         )}
                       </td>
                       <td className="right num">{toNumber(n.chunk_count).toLocaleString()}</td>
-                      <td className="num">{ago(toNumber(n.last_heartbeat_unix_ms), now)}</td>
+                      <td className="num muted">{ago(toNumber(n.last_heartbeat_unix_ms), now)}</td>
                       <td className="right">
                         <div className="actions">
                           <button

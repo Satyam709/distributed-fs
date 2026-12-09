@@ -67,13 +67,16 @@ export default function MapPage() {
 
   return (
     <>
-      <h1 className="page-title">Map</h1>
+      <div className="page-head">
+        <h1 className="page-title">Map</h1>
+        <p className="page-sub">Pick a file to trace where each of its chunks is stored.</p>
+      </div>
       <div className="map-page">
         <section className="panel map-canvas">
           {cluster ? (
             <WorldMap cluster={cluster} pins={placement.placed} chain={chain} repairs={repairLines} />
           ) : (
-            <div className="muted">Waiting for the first cluster status…</div>
+            <div className="muted">Connecting to the cluster…</div>
           )}
           <ul className="map-legend" aria-label="Legend">
             {LEGEND.map((l) => (
@@ -123,7 +126,7 @@ export default function MapPage() {
                             ‹
                           </button>
                           <span className="num">
-                            chunk {chunkPos + 1} of {chunks.length}
+                            Chunk {chunkPos + 1} of {chunks.length}
                           </span>
                           <button
                             type="button"
@@ -137,7 +140,7 @@ export default function MapPage() {
                         {chunk && (
                           <>
                             <div className="muted num">
-                              {bytes(toNumber(chunk.size))} · {chunk.status}
+                              {bytes(toNumber(chunk.size))}, {chunk.status}
                             </div>
                             <ol className="chain-list">
                               {chunk.replicas.map((r) => (
@@ -221,7 +224,7 @@ function FilePicker({ selected, onSelect }: { selected: string; onSelect: (id: s
       {error ? (
         <div className="error">{error}</div>
       ) : files.length === 0 ? (
-        <div className="muted">No files found.</div>
+        <div className="muted">No files match.</div>
       ) : (
         <ul className="file-results">
           {files.map((f) => (

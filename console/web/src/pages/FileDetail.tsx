@@ -40,9 +40,21 @@ export default function FileDetail() {
   return (
     <>
       <p className="crumbs">
-        <Link to="/files">Files</Link> /
+        <Link to="/files">Files</Link>
       </p>
-      <h1 className="page-title wrap">{file?.file_name || id}</h1>
+      <div className="page-head">
+        <h1 className="page-title wrap">{file?.file_name || id}</h1>
+        {layout && (
+          <div className="actions">
+            <Link className="button" to={`/map?file=${encodeURIComponent(id)}`}>
+              Show on map
+            </Link>
+            <a className="button primary" href={downloadUrl(id)} download={file?.file_name || undefined}>
+              Download
+            </a>
+          </div>
+        )}
+      </div>
 
       {error && (
         <div className="panel notice error" role="alert">
@@ -53,23 +65,21 @@ export default function FileDetail() {
 
       {layout && (
         <>
-          <div className="toolbar">
-            <span className="muted num">
-              {bytes(toNumber(file?.file_size))} · {chunks.length} chunk{chunks.length === 1 ? "" : "s"}
-              {file?.status ? ` · ${file.status}` : ""}
-            </span>
-            <span className="toolbar-spacer" />
-            <Link className="button" to={`/map?file=${encodeURIComponent(id)}`}>
-              Show on map
-            </Link>
-            <a className="button" href={downloadUrl(id)} download={file?.file_name || undefined}>
-              Download
-            </a>
-          </div>
+          <ul className="meta num">
+            <li>
+              <strong>{bytes(toNumber(file?.file_size))}</strong>
+            </li>
+            <li>
+              <strong>{chunks.length}</strong> chunk{chunks.length === 1 ? "" : "s"} of{" "}
+              {bytes(toNumber(file?.chunk_size))}
+            </li>
+            {file?.status && <li>{file.status}</li>}
+            <li className="mono wrap">{id}</li>
+          </ul>
 
-          <section className="panel">
+          <section className="panel flush">
             {chunks.length === 0 ? (
-              <div className="muted">This file has no chunks.</div>
+              <div className="empty">This file has no chunks.</div>
             ) : (
               <div className="table-wrap">
                 <table className="table grid">
@@ -79,18 +89,18 @@ export default function FileDetail() {
                       <th className="right">Size</th>
                       <th>Status</th>
                       {Array.from({ length: hops }, (_, i) => (
-                        <th key={i}>hop {i + 1}</th>
+                        <th key={i}>{i === 0 ? "Primary" : `Replica ${i + 1}`}</th>
                       ))}
                     </tr>
                   </thead>
                   <tbody>
                     {chunks.map((c) => (
                       <tr key={c.chunk_id}>
-                        <td className="num" title={c.chunk_id}>
-                          #{c.index}
+                        <td className="num replica-node" title={c.chunk_id}>
+                          {c.index + 1}
                         </td>
                         <td className="right num">{bytes(toNumber(c.size))}</td>
-                        <td>{c.status}</td>
+                        <td className="muted">{c.status}</td>
                         {Array.from({ length: hops }, (_, i) => {
                           const r = c.replicas[i];
                           if (!r) {
@@ -104,11 +114,19 @@ export default function FileDetail() {
                             <td
                               key={i}
                               className="replica"
-                              style={{ borderLeftColor: statusColour(r.node_status) }}
                               title={`${r.node_id} (${r.node_status || "unknown"}) ${r.address}`}
                             >
-                              <div className="replica-node">{r.node_id}</div>
-                              <div className="muted">{r.location?.zone || "no zone"}</div>
+                              <div className="replica-cell">
+                                <span
+                                  className="dot"
+                                  style={{ background: statusColour(r.node_status) }}
+                                  aria-label={r.node_status || "unknown"}
+                                />
+                                <div>
+                                  <div className="replica-node">{r.node_id}</div>
+                                  <div className="replica-zone">{r.location?.zone || "No zone"}</div>
+                                </div>
+                              </div>
                             </td>
                           );
                         })}

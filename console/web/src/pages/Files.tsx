@@ -99,7 +99,9 @@ export default function Files() {
 
   return (
     <>
-      <h1 className="page-title">Files</h1>
+      <div className="page-head">
+        <h1 className="page-title">Files</h1>
+      </div>
       <div className="toolbar">
         <input
           type="search"
@@ -135,7 +137,7 @@ export default function Files() {
         </div>
       )}
       {upload.state === "done" && (
-        <div className="panel notice upload" role="status">
+        <div className="panel notice upload done" role="status">
           {upload.message}
         </div>
       )}
@@ -151,7 +153,7 @@ export default function Files() {
         </div>
       )}
 
-      <section className="panel">
+      <section className="panel flush">
         <div className="table-wrap">
           <table className="table">
             <thead>
@@ -172,16 +174,16 @@ export default function Files() {
                   </td>
                   <td className="right num">{bytes(toNumber(f.file_size))}</td>
                   <td className="right num">{f.chunk_ids.length}</td>
-                  <td>{f.status}</td>
-                  <td className="num">{createdAt(f.created_at)}</td>
+                  <td className="muted">{f.status}</td>
+                  <td className="num muted">{createdAt(f.created_at)}</td>
                   <td className="right">
                     <div className="actions">
-                      <a className="button" href={downloadUrl(f.file_id)} download={f.file_name}>
+                      <a className="button quiet" href={downloadUrl(f.file_id)} download={f.file_name}>
                         Download
                       </a>
                       <button
                         type="button"
-                        className="button danger"
+                        className="button quiet danger"
                         disabled={busyId === f.file_id}
                         onClick={() => onDelete(f)}
                       >
@@ -195,7 +197,9 @@ export default function Files() {
           </table>
         </div>
         {!loading && files.length === 0 && !error && (
-          <div className="muted empty">{prefix ? `No files start with "${prefix}".` : "No files yet."}</div>
+          <div className="empty">
+            {prefix ? `No files start with "${prefix}".` : "No files yet. Upload one to see how it is chunked and replicated."}
+          </div>
         )}
         <div className="pager">
           <button
