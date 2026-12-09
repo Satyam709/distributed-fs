@@ -40,3 +40,11 @@ integration/chaos/out/
 
 # benchmark worktrees, data and results (scripts/bench.sh)
 .bench/
+
+# personal notes and coursework, kept local only
+interview_guide_v2.md
+project_interview_study.md
+ppt/
+report/
+.commandcode/
+graphify-out/
