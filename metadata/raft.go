@@ -2,7 +2,6 @@ package metadata
 
 import (
 	"fmt"
-	"net"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -35,12 +34,9 @@ func NewRaftNode(r RaftConfig) (*raft.Raft, error) {
 
 	advertiseAddr := r.Config.RaftAdvertiseAddr()
 
-	addr, err := net.ResolveTCPAddr("tcp", advertiseAddr)
-	if err != nil {
-		return nil, fmt.Errorf("resolve raft addr: %w", err)
-	}
-
-	stream, err := newTCPStreamLayer(r.Config.RaftAddr, addr)
+	// The advertised address is used as configured, never as the IP it
+	// resolves to: see advertisedAddr.
+	stream, err := newTCPStreamLayer(r.Config.RaftAddr, advertiseAddr)
 	if err != nil {
 		return nil, fmt.Errorf("create transport: %w", err)
 	}

@@ -18,7 +18,7 @@ import (
 // A dial through the stream layer reaches its Accept, and bytes flow both
 // ways. Addr reports the advertise address when one is given.
 func TestTCPStreamLayer_DialAccept(t *testing.T) {
-	layer, err := newTCPStreamLayer("127.0.0.1:0", nil)
+	layer, err := newTCPStreamLayer("127.0.0.1:0", "")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = layer.Close() })
 
@@ -57,15 +57,29 @@ func TestTCPStreamLayer_DialAccept(t *testing.T) {
 	require.Error(t, err)
 
 	// An advertise address is what Addr reports.
-	adv := &net.TCPAddr{IP: net.ParseIP("10.1.2.3"), Port: 7000}
-	advLayer, err := newTCPStreamLayer("127.0.0.1:0", adv)
+	advLayer, err := newTCPStreamLayer("127.0.0.1:0", "10.1.2.3:7000")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = advLayer.Close() })
-	assert.Equal(t, adv.String(), advLayer.Addr().String())
+	assert.Equal(t, "10.1.2.3:7000", advLayer.Addr().String())
+	assert.Equal(t, "tcp", advLayer.Addr().Network())
+
+	// A hostname advertise address is reported as given, not as the IP it
+	// resolves to: raft.Leader() and the FSM registry must agree on it.
+	hostLayer, err := newTCPStreamLayer("127.0.0.1:0", "localhost:7000")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = hostLayer.Close() })
+	assert.Equal(t, "localhost:7000", hostLayer.Addr().String())
 
 	// An unspecified bind address with no advertise address is not
-	// advertisable, as with raft.NewTCPTransport.
-	_, err = newTCPStreamLayer("0.0.0.0:0", nil)
+	// advertisable, as with raft.NewTCPTransport; nor is an unspecified
+	// advertise address, nor one that does not resolve.
+	_, err = newTCPStreamLayer("0.0.0.0:0", "")
+	require.ErrorIs(t, err, errRaftNotAdvertisable)
+	_, err = newTCPStreamLayer("127.0.0.1:0", "0.0.0.0:7000")
+	require.ErrorIs(t, err, errRaftNotAdvertisable)
+	_, err = newTCPStreamLayer("127.0.0.1:0", "no-such-host.invalid:7000")
+	require.Error(t, err)
+	_, err = newTCPStreamLayer("127.0.0.1:0", "missing-port")
 	require.Error(t, err)
 }
 
