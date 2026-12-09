@@ -3,9 +3,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"text/tabwriter"
 	"time"
 
@@ -44,12 +46,13 @@ func uploadCmd(cfg *dfsclientconfig.Config) *cobra.Command {
 		Run: func(cmd *cobra.Command, args []string) {
 			filePath, _ := cmd.Flags().GetString("file")
 			fileName, _ := cmd.Flags().GetString("name")
+			resume, _ := cmd.Flags().GetBool("resume")
 
 			if filePath == "" {
 				log.Fatal("--file is required")
 			}
 			if fileName == "" {
-				fileName = filePath
+				fileName = filepath.Base(filePath)
 			}
 
 			c, err := dfsclient.New(dfsclient.WithConfig(cfg))
@@ -66,12 +69,20 @@ func uploadCmd(cfg *dfsclientconfig.Config) *cobra.Command {
 				}
 			}
 
-			fmt.Printf("Uploading %s as %q ...\n", filePath, fileName)
+			upload, verb := c.Upload, "Uploading"
+			if resume {
+				upload, verb = c.ResumeUpload, "Resuming upload of"
+			}
+			fmt.Printf("%s %s as %q ...\n", verb, filePath, fileName)
 			start := time.Now()
 
-			result, err := c.Upload(context.Background(), filePath, fileName, progress)
+			result, err := upload(context.Background(), filePath, fileName, progress)
 			elapsed := time.Since(start)
 
+			if errors.Is(err, dfsclient.ErrNoManifest) {
+				fmt.Printf("no interrupted upload of %s as %s\n", filePath, fileName)
+				os.Exit(1)
+			}
 			if err != nil {
 				fmt.Printf("\n✗ Upload failed: %v\n", err)
 				if result != nil {
@@ -88,7 +99,8 @@ func uploadCmd(cfg *dfsclientconfig.Config) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringP("file", "f", "", "Path to the file to upload")
-	cmd.Flags().StringP("name", "n", "", "Name to store the file as (defaults to file path)")
+	cmd.Flags().StringP("name", "n", "", "Name to store the file as (defaults to the file's base name)")
+	cmd.Flags().Bool("resume", false, "Finish an interrupted upload of the file under the same name")
 	return cmd
 }
 
@@ -105,10 +117,6 @@ func downloadCmd(cfg *dfsclientconfig.Config) *cobra.Command {
 			if fileName == "" {
 				log.Fatal("--name is required")
 			}
-			if outputPath == "" {
-				outputPath = fileName
-			}
-
 			c, err := dfsclient.New(dfsclient.WithConfig(cfg))
 			if err != nil {
 				log.Fatalf("Failed to create client: %v", err)
@@ -123,7 +131,7 @@ func downloadCmd(cfg *dfsclientconfig.Config) *cobra.Command {
 				}
 			}
 
-			fmt.Printf("Downloading %q to %s ...\n", fileName, outputPath)
+			fmt.Printf("Downloading %q ...\n", fileName)
 			start := time.Now()
 
 			result, err := c.Download(context.Background(), fileName, outputPath, progress)
@@ -140,7 +148,7 @@ func downloadCmd(cfg *dfsclientconfig.Config) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringP("name", "n", "", "Name of the file to download")
-	cmd.Flags().StringP("out", "o", "", "Output file path (defaults to file name)")
+	cmd.Flags().StringP("out", "o", "", "Output file or directory (defaults to the output dir, named after the file's base name)")
 	return cmd
 }
 

@@ -57,14 +57,7 @@ func TestCommitFileWithChecksumSucceeds(t *testing.T) {
 
 	// ── 2. Upload chunk ──
 	pl := createResp.Placements[0]
-	primaryClient := testutil.DialStorage(t, pl.Primary.Address)
-	var replicaAddrs []string
-	for _, r := range pl.Replicas {
-		replicaAddrs = append(replicaAddrs, r.Address)
-	}
-	testutil.PutChunkData(t, ctx, primaryClient, chunkID, fileID, payload, replicaAddrs)
-
-	time.Sleep(1 * time.Second) // let CommitChunk propagate
+	testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(pl), fileID, chunkID, payload)
 
 	// ── 3. CommitFile WITH a real checksum ──
 	_, err = tc.MetaC.CommitFile(ctx, &pb_meta.CommitFileRequest{
@@ -102,14 +95,7 @@ func TestCommitFileStoresChecksum(t *testing.T) {
 
 	// ── 2. Upload chunk ──
 	pl := createResp.Placements[0]
-	primaryClient := testutil.DialStorage(t, pl.Primary.Address)
-	var replicaAddrs []string
-	for _, r := range pl.Replicas {
-		replicaAddrs = append(replicaAddrs, r.Address)
-	}
-	testutil.PutChunkData(t, ctx, primaryClient, chunkID, fileID, payload, replicaAddrs)
-
-	time.Sleep(1 * time.Second)
+	testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(pl), fileID, chunkID, payload)
 
 	// ── 3. CommitFile with checksum ──
 	_, err = tc.MetaC.CommitFile(ctx, &pb_meta.CommitFileRequest{
@@ -142,13 +128,15 @@ func TestCommitFileBeforeAllChunksComplete(t *testing.T) {
 	defer cancel()
 
 	fileID := "checksum-early-commit"
+	const chunkSize = 4 * 1024 * 1024
+	const fileSize = chunkSize + 1024 // two chunks
 
 	// CreateFile with 2 chunks but don't upload anything
 	_, err := tc.MetaC.CreateFile(ctx, &pb_meta.CreateFileRequest{
 		FileId:    fileID,
 		FileName:  "early-commit.dat",
-		FileSize:  1024,
-		ChunkSize: 4 * 1024 * 1024,
+		FileSize:  fileSize,
+		ChunkSize: chunkSize,
 		ChunkIds:  []string{"early-chunk-0", "early-chunk-1"},
 	})
 	require.NoError(t, err)
@@ -156,7 +144,7 @@ func TestCommitFileBeforeAllChunksComplete(t *testing.T) {
 	// CommitFile should fail — chunks are still in "allocated" status
 	_, err = tc.MetaC.CommitFile(ctx, &pb_meta.CommitFileRequest{
 		FileId:   fileID,
-		FileSize: 1024,
+		FileSize: fileSize,
 		Checksum: nil,
 	})
 	require.Error(t, err, "CommitFile should fail when chunks are not yet complete")

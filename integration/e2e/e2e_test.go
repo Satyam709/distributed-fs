@@ -18,7 +18,7 @@
 //
 //	make integration-test
 //	# or:
-//	go test -tags integration -count=1 -timeout 120s -v ./integration/ -run TestClientE2E
+//	go test -tags integration -race -count=1 -timeout 600s -v ./integration/e2e/ -run TestClientE2E
 //
 // # Cluster Topology
 //
@@ -31,7 +31,7 @@
 //   - Upload single-chunk file (< chunk size)
 //   - Upload multi-chunk file (> chunk size)
 //   - Upload exact-chunk-boundary file
-//   - Upload empty file (should fail)
+//   - Upload empty file (one empty chunk) and download it
 //   - Upload via io.Reader (UploadReader)
 //   - Download and verify byte-for-byte content
 //   - Checksum integrity verification (client computes SHA-256, storage validates, download re-checks)
@@ -47,6 +47,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/satyam709/distributed-fs/client/dfsclient"
@@ -70,7 +71,6 @@ func newE2EClient(t *testing.T, metaAddrs []string, tmpDir string) *dfsclient.Cl
 		dfsclient.WithManifestDir(filepath.Join(tmpDir, "manifests")),
 		dfsclient.WithOutputDir(filepath.Join(tmpDir, "downloads")),
 		dfsclient.WithRetryAttempts(3),
-		dfsclient.WithFrameSize(32*1024),
 	)
 	if err != nil {
 		t.Fatalf("dfsclient.New: %v", err)
@@ -207,9 +207,9 @@ func TestClientE2E_ExactChunkBoundaryFile(t *testing.T) {
 	verifyDownload(t, outputPath, originalData)
 }
 
-// TestClientE2E_EmptyFileRejected verifies that uploading an empty file
-// returns an error (as per the upload service's contract).
-func TestClientE2E_EmptyFileRejected(t *testing.T) {
+// TestClientE2E_EmptyFileUploads verifies that an empty file uploads as one
+// empty chunk and downloads as a 0-byte file.
+func TestClientE2E_EmptyFileUploads(t *testing.T) {
 	t.Parallel()
 
 	fc := testutil.StartFullCluster(t, 3, 3)
@@ -218,14 +218,22 @@ func TestClientE2E_EmptyFileRejected(t *testing.T) {
 	tmpDir := t.TempDir()
 	client := newE2EClient(t, fc.MetaAddrs(), tmpDir)
 
-	filePath, _ := createTestFile(t, tmpDir, 0)
+	filePath, originalData := createTestFile(t, tmpDir, 0)
 	remoteName := "empty.bin"
 
-	_, err := client.Upload(context.Background(), filePath, remoteName, nil)
-	if err == nil {
-		t.Fatal("expected error for empty file, got nil")
+	result, err := client.Upload(context.Background(), filePath, remoteName, nil)
+	if err != nil {
+		t.Fatalf("Upload of an empty file: %v", err)
 	}
-	t.Logf("Correctly rejected empty file: %v", err)
+	if result.ChunksTotal != 1 || result.TotalSize != 0 {
+		t.Errorf("upload result: got %d chunks of %d bytes, want 1 chunk of 0 bytes", result.ChunksTotal, result.TotalSize)
+	}
+
+	outputPath := filepath.Join(tmpDir, "downloaded-empty.bin")
+	if _, err := client.Download(context.Background(), remoteName, outputPath, nil); err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	verifyDownload(t, outputPath, originalData)
 }
 
 // TestClientE2E_UploadReader uploads data from an io.Reader (bytes.Buffer)
@@ -482,36 +490,38 @@ func TestClientE2E_ProgressCallback(t *testing.T) {
 	filePath, _ := createTestFile(t, tmpDir, 200*1024)
 	remoteName := "progress-test.bin"
 
-	var uploadCalls int
+	// ProgressFunc must be safe for concurrent use: chunks upload and
+	// download in parallel, so the counters are atomic.
+	var uploadCalls atomic.Int64
 	uploadResult, err := client.Upload(context.Background(), filePath, remoteName, func(info dfsclient.ProgressInfo) {
-		uploadCalls++
+		uploadCalls.Add(1)
 		t.Logf("Upload progress: chunk %d/%d (%d/%d bytes)",
 			info.ChunkIndex, info.ChunksTotal, info.BytesDone, info.BytesTotal)
 	})
 	if err != nil {
 		t.Fatalf("Upload: %v", err)
 	}
-	if uploadCalls == 0 {
+	if uploadCalls.Load() == 0 {
 		t.Error("upload progress callback was never called")
 	}
-	if uploadCalls != uploadResult.ChunksTotal {
-		t.Errorf("upload progress calls: got %d, want %d", uploadCalls, uploadResult.ChunksTotal)
+	if got := uploadCalls.Load(); got != int64(uploadResult.ChunksTotal) {
+		t.Errorf("upload progress calls: got %d, want %d", got, uploadResult.ChunksTotal)
 	}
 
-	var downloadCalls int
+	var downloadCalls atomic.Int64
 	outputPath := filepath.Join(tmpDir, "progress-downloaded.bin")
 	_, err = client.Download(context.Background(), remoteName, outputPath, func(info dfsclient.ProgressInfo) {
-		downloadCalls++
+		downloadCalls.Add(1)
 		t.Logf("Download progress: chunk %d/%d", info.ChunkIndex, info.ChunksTotal)
 	})
 	if err != nil {
 		t.Fatalf("Download: %v", err)
 	}
-	if downloadCalls == 0 {
+	if downloadCalls.Load() == 0 {
 		t.Error("download progress callback was never called")
 	}
-	if downloadCalls != uploadResult.ChunksTotal {
-		t.Errorf("download progress calls: got %d, want %d", downloadCalls, uploadResult.ChunksTotal)
+	if got := downloadCalls.Load(); got != int64(uploadResult.ChunksTotal) {
+		t.Errorf("download progress calls: got %d, want %d", got, uploadResult.ChunksTotal)
 	}
 }
 

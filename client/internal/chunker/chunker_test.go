@@ -145,8 +145,13 @@ func TestGenerateDescriptors_EmptyFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(descs) != 0 {
-		t.Fatalf("expected 0 chunks for empty file, got %d", len(descs))
+	// An empty file is one zero-length chunk, matching the metadata rule
+	// that a file of size 0 has exactly one chunk.
+	if len(descs) != 1 {
+		t.Fatalf("expected 1 chunk for empty file, got %d", len(descs))
+	}
+	if descs[0].Offset != 0 || descs[0].Size != 0 {
+		t.Errorf("empty-file chunk: got offset %d size %d, want 0 and 0", descs[0].Offset, descs[0].Size)
 	}
 }
 

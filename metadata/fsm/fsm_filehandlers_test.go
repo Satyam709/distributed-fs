@@ -1,6 +1,8 @@
 package fsm
 
 import (
+	"bytes"
+	"io"
 	"testing"
 	"time"
 
@@ -28,6 +30,7 @@ func TestHandleCmdCreateFile(t *testing.T) {
 				FileName:  "photos.tar",
 				ChunkIDs:  []string{"ck-1", "ck-2"},
 				FileSize:  2048,
+				ChunkSize: 1024,
 				Checksum:  []byte{0xAB, 0xCD},
 				CreatedAt: now,
 			},
@@ -55,10 +58,11 @@ func TestHandleCmdCreateFile(t *testing.T) {
 				seedFile(t, m, "file-1", "old.txt", []string{"old-ck-1"})
 			},
 			req: CommandCreateFile{
-				FileID:   "file-1",
-				FileName: "new.txt",
-				ChunkIDs: []string{"ck-new"},
-				FileSize: 100,
+				FileID:    "file-1",
+				FileName:  "new.txt",
+				ChunkIDs:  []string{"ck-new"},
+				FileSize:  100,
+				ChunkSize: 100,
 			},
 			wantErr: true,
 			assertPost: func(t *testing.T, m *MetadataFSM) {
@@ -74,10 +78,11 @@ func TestHandleCmdCreateFile(t *testing.T) {
 				m.chunkRegistry["ck-dup"] = &ChunkRecord{ChunkID: "ck-dup"}
 			},
 			req: CommandCreateFile{
-				FileID:   "file-2",
-				FileName: "test.bin",
-				ChunkIDs: []string{"ck-dup"},
-				FileSize: 50,
+				FileID:    "file-2",
+				FileName:  "test.bin",
+				ChunkIDs:  []string{"ck-dup"},
+				FileSize:  50,
+				ChunkSize: 50,
 			},
 			wantErr: true,
 			assertPost: func(t *testing.T, m *MetadataFSM) {
@@ -86,20 +91,21 @@ func TestHandleCmdCreateFile(t *testing.T) {
 			},
 		},
 		{
-			name:  "create file with zero chunks",
+			name:  "create empty file with its single chunk",
 			setup: func(m *MetadataFSM) {},
 			req: CommandCreateFile{
 				FileID:    "file-empty",
 				FileName:  "empty.txt",
-				ChunkIDs:  []string{},
+				ChunkIDs:  []string{"ck-empty"},
 				FileSize:  0,
+				ChunkSize: 1024,
 				CreatedAt: now,
 			},
 			wantErr: false,
 			assertPost: func(t *testing.T, m *MetadataFSM) {
 				f, err := m.GetFile("file-empty")
 				require.NoError(t, err)
-				assert.Len(t, f.ChunkIDs, 0)
+				assert.Len(t, f.ChunkIDs, 1)
 			},
 		},
 	}
@@ -244,12 +250,26 @@ func TestHandleCmdDeleteFile(t *testing.T) {
 			name: "soft-delete existing file",
 			setup: func(m *MetadataFSM) {
 				seedFile(t, m, "file-1", "doomed.txt", []string{"ck-1"})
+				m.chunkRegistry["ck-1"].Replicas = []string{"n1"}
 			},
 			req:     CommandDeleteFile{FileID: "file-1"},
 			wantErr: false,
 			assertPost: func(t *testing.T, m *MetadataFSM) {
-				f, _ := m.GetFile("file-1")
+				f, err := m.GetFile("file-1")
+				require.NoError(t, err)
 				assert.Equal(t, FileStatusDeleted, f.Status)
+			},
+		},
+		{
+			name: "file without replicas is purged",
+			setup: func(m *MetadataFSM) {
+				seedFile(t, m, "file-1", "doomed.txt", []string{"ck-1"})
+			},
+			req:     CommandDeleteFile{FileID: "file-1"},
+			wantErr: false,
+			assertPost: func(t *testing.T, m *MetadataFSM) {
+				_, err := m.GetFile("file-1")
+				assert.ErrorIs(t, err, ErrFileNotFound)
 			},
 		},
 	}
@@ -268,4 +288,191 @@ func TestHandleCmdDeleteFile(t *testing.T) {
 			tc.assertPost(t, m)
 		})
 	}
+}
+
+// Unique names, validation, paging
+
+func createReq(id, name string, chunkIDs ...string) CommandCreateFile {
+	return CommandCreateFile{
+		FileID: id, FileName: name, ChunkIDs: chunkIDs,
+		FileSize: uint64(len(chunkIDs)) * 4, ChunkSize: 4, CreatedAt: time.Now(),
+	}
+}
+
+func TestCreateFile_RejectsDuplicateName(t *testing.T) {
+	m := newTestFSM(t)
+	require.NoError(t, m.handleCmdCreateFile(createReq("f1", "same.txt", "c1")))
+
+	err := m.handleCmdCreateFile(createReq("f2", "same.txt", "c2"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "name already exists")
+	assert.ErrorIs(t, err, ErrNameExists)
+
+	_, err = m.GetFile("f2")
+	assert.ErrorIs(t, err, ErrFileNotFound)
+	_, err = m.GetChunk("c2")
+	assert.ErrorIs(t, err, ErrChunkNotFound)
+}
+
+func TestCreateFile_NameReusableAfterDelete(t *testing.T) {
+	m := newTestFSM(t)
+	require.NoError(t, m.handleCmdCreateFile(createReq("f1", "same.txt", "c1")))
+	require.NoError(t, m.handleCmdDeleteFile(CommandDeleteFile{FileID: "f1"}))
+
+	_, err := m.GetFileByName("same.txt")
+	assert.ErrorIs(t, err, ErrFileNotFound)
+
+	require.NoError(t, m.handleCmdCreateFile(createReq("f2", "same.txt", "c2")))
+	got, err := m.GetFileByName("same.txt")
+	require.NoError(t, err)
+	assert.Equal(t, "f2", got.FileID)
+
+	// Deleting the old file again must not free the new owner's name.
+	require.ErrorIs(t, m.handleCmdDeleteFile(CommandDeleteFile{FileID: "f1"}), ErrFileNotFound)
+	got, err = m.GetFileByName("same.txt")
+	require.NoError(t, err)
+	assert.Equal(t, "f2", got.FileID)
+}
+
+func TestCreateFile_RejectsDuplicateChunkIDsInRequest(t *testing.T) {
+	m := newTestFSM(t)
+	err := m.handleCmdCreateFile(createReq("f1", "x", "x", "x"))
+	require.ErrorIs(t, err, ErrDuplicateChunkID)
+	_, err = m.GetFile("f1")
+	assert.ErrorIs(t, err, ErrFileNotFound)
+}
+
+func TestCreateFile_RejectsChunkCountMismatch(t *testing.T) {
+	m := newTestFSM(t)
+	req := createReq("f1", "n", "c1", "c2")
+	req.FileSize = 10
+	req.ChunkSize = 4 // needs ceil(10/4) = 3 chunks
+	require.ErrorIs(t, m.handleCmdCreateFile(req), ErrChunkCountMismatch)
+
+	req.ChunkIDs = []string{"c1", "c2", "c3"}
+	require.NoError(t, m.handleCmdCreateFile(req))
+
+	// boundary: exact multiple
+	req = createReq("f2", "n2", "d1", "d2")
+	req.FileSize = 8
+	require.NoError(t, m.handleCmdCreateFile(req))
+
+	// empty file needs exactly one chunk
+	req = createReq("f3", "empty")
+	req.FileSize = 0
+	req.ChunkIDs = nil
+	require.ErrorIs(t, m.handleCmdCreateFile(req), ErrChunkCountMismatch)
+	req.ChunkIDs = []string{"e1", "e2"}
+	require.ErrorIs(t, m.handleCmdCreateFile(req), ErrChunkCountMismatch)
+	req.ChunkIDs = []string{"e1"}
+	require.NoError(t, m.handleCmdCreateFile(req))
+
+	// chunk size must be positive
+	req = createReq("f4", "nocs", "z1")
+	req.ChunkSize = 0
+	require.ErrorIs(t, m.handleCmdCreateFile(req), ErrInvalidChunkSize)
+}
+
+func TestCommitFile_DeletedNotFound(t *testing.T) {
+	m := newTestFSM(t)
+	seedFile(t, m, "f1", "a", []string{"c1"})
+	m.chunkRegistry["c1"].Status = ChunkStatusComplete
+	m.chunkRegistry["c1"].Replicas = []string{"n1"} // keeps the deleted record around
+	require.NoError(t, m.handleCmdDeleteFile(CommandDeleteFile{FileID: "f1"}))
+
+	err := m.handleCmdCommitFile(CommandCommitFile{FileID: "f1", FileSize: 100})
+	require.ErrorIs(t, err, ErrFileNotFound)
+	f, _ := m.GetFile("f1")
+	assert.Equal(t, FileStatusDeleted, f.Status)
+}
+
+func TestCommitFile_IdempotentWhenComplete(t *testing.T) {
+	m := newTestFSM(t)
+	seedFile(t, m, "f1", "a", []string{"c1"})
+	m.chunkRegistry["c1"].Status = ChunkStatusComplete
+	t1 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	req := CommandCommitFile{FileID: "f1", FileSize: 100, Checksum: []byte{9}, UpdatedAt: t1}
+	require.NoError(t, m.handleCmdCommitFile(req))
+
+	// Retries with the same contents succeed without touching the record.
+	retry := req
+	retry.UpdatedAt = t1.Add(time.Hour)
+	require.NoError(t, m.handleCmdCommitFile(retry))
+	retry.Checksum = nil // a retry that omits the checksum still matches
+	require.NoError(t, m.handleCmdCommitFile(retry))
+	f, _ := m.GetFile("f1")
+	assert.Equal(t, []byte{9}, f.CheckSum)
+	assert.True(t, t1.Equal(f.UpdatedAt))
+
+	// A commit with different contents conflicts.
+	conflict := req
+	conflict.Checksum = []byte{8}
+	require.ErrorIs(t, m.handleCmdCommitFile(conflict), ErrCommitConflict)
+	conflict = req
+	conflict.FileSize = 101
+	require.ErrorIs(t, m.handleCmdCommitFile(conflict), ErrCommitConflict)
+}
+
+func TestFileTimestamps_SetOnCommitAndDelete(t *testing.T) {
+	m := newTestFSM(t)
+	seedFile(t, m, "f1", "a", []string{"c1"})
+	m.chunkRegistry["c1"].Status = ChunkStatusComplete
+	m.chunkRegistry["c1"].Replicas = []string{"n1"} // keeps the deleted record around
+	t1 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Hour)
+
+	require.NoError(t, m.handleCmdCommitFile(CommandCommitFile{FileID: "f1", FileSize: 100, UpdatedAt: t1}))
+	f, _ := m.GetFile("f1")
+	assert.True(t, t1.Equal(f.UpdatedAt))
+
+	require.NoError(t, m.handleCmdDeleteFile(CommandDeleteFile{FileID: "f1", UpdatedAt: t2}))
+	f, _ = m.GetFile("f1")
+	assert.True(t, t2.Equal(f.UpdatedAt))
+}
+
+func TestListFilesPage(t *testing.T) {
+	m := newTestFSM(t)
+	for _, n := range []string{"b1", "a2", "a1"} {
+		seedFile(t, m, "id-"+n, n, []string{"ck-" + n})
+		m.fileIndex["id-"+n].Status = FileStatusComplete
+	}
+
+	page, next := m.ListFilesPage("a", "", 1, FileStatusComplete)
+	require.Len(t, page, 1)
+	assert.Equal(t, "a1", page[0].Filename)
+	assert.Equal(t, "a1", next)
+
+	page, next = m.ListFilesPage("a", next, 1, FileStatusComplete)
+	require.Len(t, page, 1)
+	assert.Equal(t, "a2", page[0].Filename)
+	assert.Equal(t, "", next)
+
+	page, next = m.ListFilesPage("", "", 0, FileStatusComplete)
+	assert.Len(t, page, 3)
+	assert.Equal(t, "", next)
+
+	// status filter
+	m.fileIndex["id-a1"].Status = FileStatusCreating
+	page, _ = m.ListFilesPage("a", "", 10, FileStatusComplete)
+	require.Len(t, page, 1)
+	assert.Equal(t, "a2", page[0].Filename)
+}
+
+func TestNameIndex_RebuiltOnRestore(t *testing.T) {
+	m := newTestFSM(t)
+	require.NoError(t, m.handleCmdCreateFile(createReq("f1", "keep", "c1")))
+	require.NoError(t, m.handleCmdCreateFile(createReq("f2", "gone", "c2")))
+	require.NoError(t, m.handleCmdDeleteFile(CommandDeleteFile{FileID: "f2"}))
+
+	data := snapshotAndPersist(t, m)
+
+	m2 := newTestFSM(t)
+	require.NoError(t, m2.Restore(io.NopCloser(bytes.NewReader(data))))
+	got, err := m2.GetFileByName("keep")
+	require.NoError(t, err)
+	assert.Equal(t, "f1", got.FileID)
+	_, err = m2.GetFileByName("gone")
+	assert.ErrorIs(t, err, ErrFileNotFound)
+	require.Error(t, m2.handleCmdCreateFile(createReq("f3", "keep", "c3")))
+	require.NoError(t, m2.handleCmdCreateFile(createReq("f4", "gone", "c4")))
 }

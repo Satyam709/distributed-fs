@@ -6,7 +6,17 @@ option go_package = "github.com/satyam709/gen/pb_meta";
 
 service MetadataService {
   rpc CreateFile(CreateFileRequest) returns (CreateFileResponse);
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
   rpc GetFile(GetFileRequest) returns (GetFileResponse);
+  // StatFile looks a file up by name; it shares GetFileResponse with GetFile.
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  // buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+  rpc StatFile(StatFileRequest) returns (GetFileResponse);
+  // DeleteFile deletes a file by ID. It is idempotent, so it is safe to
+  // retry: deleting a file that is already deleted succeeds. A deleted
+  // file's record is purged once its replicas are gone, after which its ID
+  // cannot be told apart from one that never existed, so deleting an unknown
+  // ID succeeds too.
   rpc DeleteFile(DeleteFileRequest) returns (DeleteFileResponse);
   rpc ListFiles(ListFilesRequest) returns (ListFilesResponse);
   rpc CommitFile(CommitFileRequest) returns (CommitFileResponse);
@@ -14,12 +24,23 @@ service MetadataService {
   rpc CommitChunk(CommitChunkRequest) returns (CommitChunkResponse);
   rpc GetChunkLocations(GetChunkLocationsRequest) returns (GetChunkLocationsResponse);
   rpc ReportCorruption(ReportCorruptionRequest) returns (ReportCorruptionResponse);
+  // ReplacePipelineNode picks live nodes for a chunk of a file that is still
+  // being uploaded, skipping exclude_node_ids, so a client can rebuild a
+  // write pipeline after a node fails. It changes no state.
+  rpc ReplacePipelineNode(ReplacePipelineNodeRequest) returns (ReplacePipelineNodeResponse);
 
   rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
   rpc DeregisterNode(DeregisterNodeRequest) returns (DeregisterNodeResponse);
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
 
   rpc ReportRepairResult(ReportRepairResultRequest) returns (ReportRepairResultResponse);
+
+  // RegisterMetadataNode records a metadata node's raft and gRPC addresses
+  // and its location. A follower calls it on the leader for itself, at
+  // startup and after each leader change; the leader registers itself
+  // directly. Only members of the raft configuration may register. It is
+  // idempotent.
+  rpc RegisterMetadataNode(RegisterMetadataNodeRequest) returns (RegisterMetadataNodeResponse);
 }
 
 message CreateFileRequest {
@@ -34,11 +55,16 @@ message CreateFileRequest {
 message CreateFileResponse {
   string file_id = 1;
   repeated ChunkPlacement placements = 2; // one per chunk
+  // A chunk commit needs at least min_write_replicas confirmed nodes. A
+  // placement may hold fewer than replication_factor nodes, but never fewer
+  // than min_write_replicas.
+  int32 min_write_replicas = 3;
+  int32 replication_factor = 4;
 }
 
 //ChunkPlacement in CreateFileResponse — returns both primary and replica
-// nodes so the client knows exactly where to write each chunk without a second RPC call
-
+// nodes so the client knows exactly where to write each chunk without a second RPC call.
+// The write pipeline order is primary followed by replicas.
 message ChunkPlacement {
   string chunk_id = 1;
   NodeInfo primary = 2; // write here first
@@ -52,6 +78,10 @@ message GetFileRequest {
 message GetFileResponse {
   FileInfo file = 1;
   repeated ChunkInfo chunks = 2; // ordered, index = chunk_index
+}
+
+message StatFileRequest {
+  string file_name = 1;
 }
 
 message DeleteFileRequest {
@@ -73,11 +103,14 @@ message CommitFileResponse {
 }
 
 message ListFilesRequest {
-  // string prefix = 1; // optional filter by file name prefix
+  string prefix = 1; // optional filter by file name prefix
+  int32 page_size = 2; // 0 = server default; clamped to the server maximum
+  string page_token = 3; // next_page_token from the previous response; empty for the first page
 }
 
 message ListFilesResponse {
   repeated FileInfo files = 1;
+  string next_page_token = 2; // empty when there are no further pages
 }
 
 message CommitChunkRequest {
@@ -85,6 +118,7 @@ message CommitChunkRequest {
   string file_id = 2;
   repeated string confirmed_nodes = 3; // nodes that successfully stored the chunk
   bytes checksum = 4; // checksum of the chunk for integrity verification
+  int64 size = 5; // number of bytes written to the chunk
 }
 
 message CommitChunkResponse {
@@ -108,16 +142,46 @@ message ReportCorruptionResponse {
   bool success = 1;
 }
 
+message ReplacePipelineNodeRequest {
+  string chunk_id = 1;
+  string file_id = 2; // must own chunk_id
+  repeated string exclude_node_ids = 3; // nodes the new pipeline must not use
+  int32 count = 4; // nodes wanted, capped at the replication factor; <= 0 means the replication factor
+}
+
+message ReplacePipelineNodeResponse {
+  repeated NodeInfo nodes = 1; // may hold fewer than count nodes
+  int32 min_write_replicas = 2;
+  int32 replication_factor = 3;
+}
+
 message RegisterNodeRequest {
   string node_id = 1;
   string address = 2; // e.g., "ip:port"
   int64 free_space = 3;
-  repeated string chunk_ids = 4; // chunks currently stored on this node or // chunks node claims to have on startup
+  // Every chunk stored on this node: treated as a full block report.
+  repeated string chunk_ids = 4;
+  // When the chunk_ids list was generated, in Unix milliseconds. Chunks
+  // committed after it are never evicted for being absent. Zero means the
+  // time the request was received.
+  int64 report_time_unix_ms = 5;
+  // Where the node runs. Every field is optional.
+  Location location = 6;
 }
 
 message RegisterNodeResponse {
   string node_id = 1; // assigned node ID (could be same as request or generated)
 }
+
+message RegisterMetadataNodeRequest {
+  string node_id = 1; // the node's raft server ID
+  string raft_addr = 2; // its advertised raft address
+  string grpc_addr = 3; // its advertised gRPC address
+  // Where the node runs. Every field is optional.
+  Location location = 4;
+}
+
+message RegisterMetadataNodeResponse {}
 
 message DeregisterNodeRequest {
   string node_id = 1;
@@ -131,11 +195,31 @@ message HeartbeatRequest {
   string node_id = 1;
   int64 free_space = 2;
   int32 chunk_count = 3;
+  // Incremental block report: chunks stored and removed since the last
+  // successful heartbeat.
+  repeated string added_chunk_ids = 4;
+  repeated string removed_chunk_ids = 5;
+  // Full block report: when set, all_chunk_ids lists every chunk stored on
+  // this node, as of report_time_unix_ms.
+  bool full_report = 6;
+  repeated string all_chunk_ids = 7;
+  // When the full report was generated, in Unix milliseconds. Chunks
+  // committed after it are never evicted for being absent. Zero means the
+  // time the request was received.
+  int64 report_time_unix_ms = 8;
 }
 
 // response may carry repair instructions piggybacked
 message HeartbeatResponse {
   repeated RepairInstruction repair_jobs = 1; // empty if nothing to do
+  // Chunks of deleted files the node should delete from its disk. A batch is
+  // capped; the rest follow on later heartbeats. Repeats are harmless.
+  repeated string delete_chunk_ids = 2;
+  // Set when the node should send a full block report on its next heartbeat:
+  // none was received from it under the current leader, it was revived from
+  // dead, or its reports overflowed. Repeated on every response until a full
+  // report arrives.
+  bool request_full_report = 3;
 }
 
 //HeartbeatResponse carries RepairInstruction — repair jobs are piggybacked on heartbeats,
@@ -147,7 +231,12 @@ message RepairInstruction {
   string source_addr = 4;
   string target_node_id = 5; // destination node that should receive the replica
   string target_addr = 6;
-  bool delete_source = 7; // true when instruction is to delete local source replica
+  // Never set: a repair only ever copies. Kept for wire compatibility.
+  bool delete_source = 7 [deprecated = true];
+  // Identifies this dispatch of the job. The node echoes it, with
+  // target_node_id, in its ReportRepairResultRequest so that a late report
+  // from an earlier attempt is not credited to a later one.
+  uint64 dispatch_token = 8;
 }
 
 message ReportRepairResultRequest {
@@ -155,6 +244,11 @@ message ReportRepairResultRequest {
   bool job_succeed = 3;
   string error = 2; // error in case job_succeed = false
   string node_id = 4;
+  // The target_node_id and dispatch_token of the RepairInstruction being
+  // reported. A report that does not match the job's current target and
+  // dispatch is stale and ignored.
+  string target_node_id = 5;
+  uint64 dispatch_token = 6;
 }
 
 message ReportRepairResultResponse {
@@ -178,7 +272,7 @@ message ChunkInfo {
   int32 chunk_index = 3;
   int64 size = 4;
   bytes checksum = 5;
-  repeated string replicas = 6; // node IDs that have this chunk
+  repeated string replicas = 6; // addresses of live replicas
   string status = 7; // e.g., allocated, complete, lost
 }
 
@@ -186,4 +280,20 @@ message NodeInfo {
   string node_id = 1;
   string address = 2;
   int64 free_space = 3;
+  Location location = 4;
+}
+
+// A point on the globe in decimal degrees: lat in [-90, 90], lon in
+// [-180, 180].
+message GeoPoint {
+  double lat = 1;
+  double lon = 2;
+}
+
+// Where a node runs. Every field is optional: a node without geo is shown
+// as unplaced.
+message Location {
+  string zone = 1;
+  string region = 2;
+  GeoPoint geo = 3;
 }

@@ -39,9 +39,11 @@ type LeaderAwareClient struct {
 
 // New creates a LeaderAwareClient that attempts to connect to the first
 // reachable address from seedAddrs. The retry policy controls how many
-// times connectivity failures are retried and the backoff profile.
-func New(ctx context.Context, seedAddrs []string, rp retry.Policy) (*LeaderAwareClient, error) {
+// times connectivity failures are retried and the backoff profile. opts are
+// added to every connection it dials, after its insecure credentials.
+func New(ctx context.Context, seedAddrs []string, rp retry.Policy, opts ...grpc.DialOption) (*LeaderAwareClient, error) {
 	cache := NewLeaderCache(seedAddrs)
+	cache.dialOpts = opts
 
 	for _, addr := range seedAddrs {
 		if err := cache.Update(ctx, addr); err == nil {

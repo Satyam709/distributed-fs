@@ -6,234 +6,81 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"time"
 
 	pb_meta "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	pb_storage "github.com/satyam709/distributed-fs/gen/proto/storage/v1"
 	dfserrors "github.com/satyam709/distributed-fs/internal/errors"
 	"github.com/satyam709/distributed-fs/internal/logging"
 	"github.com/satyam709/distributed-fs/storage/chunk"
+	"github.com/satyam709/distributed-fs/storage/corruption"
+	"github.com/satyam709/distributed-fs/storage/pipeline"
 	"github.com/satyam709/distributed-fs/storage/store"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
-// Replicator is the interface that ReplicationManager satisfies.
-// StorageServer calls it after a successful chunk finalise.
-type Replicator interface {
-	ReplicatorToNodes(ctx context.Context, chunkId string, targets []string, async bool) ([]string, error)
-}
-
-// MetadataCommitter is the interface for communicating with the metadata node.
-// Used to commit chunk information after successful storage and replication.
-type MetadataCommitter interface {
-	CommitChunk(ctx context.Context, in *pb_meta.CommitChunkRequest, opts ...grpc.CallOption) (*pb_meta.CommitChunkResponse, error)
+// MetadataClient is the subset of the metadata service the storage handler
+// calls: reporting corrupt replicas found while serving reads. Chunk commits
+// are the writer's job (see WriteChunk), never the storage node's.
+type MetadataClient interface {
+	ReportCorruption(ctx context.Context, in *pb_meta.ReportCorruptionRequest, opts ...grpc.CallOption) (*pb_meta.ReportCorruptionResponse, error)
 }
 
 // StorageServerHandler implements the StorageServiceServer gRPC interface.
 type StorageServerHandler struct {
 	pb_storage.UnimplementedStorageServiceServer
-	Store      store.Store
-	Replicator Replicator
-	MetaClient MetadataCommitter
+	Store store.Store
+	// Stage serves WriteChunk, the pipelined chain-replication write path.
+	Stage      *pipeline.Stage
+	MetaClient MetadataClient
 	NodeID     string
+	corruption *corruption.Handler // takes corrupt replicas found by reads out of service
 	logger     *logging.CLogger
 }
 
 // NewStorageServerHandler creates a StorageServer with a component-scoped logger.
-// Returns an error if s is nil.
-func NewStorageServerHandler(s store.Store, logger *logging.CLogger, metaClient MetadataCommitter, nodeID string, r ...Replicator) (*StorageServerHandler, error) {
+// Returns an error if s or stage is nil.
+func NewStorageServerHandler(s store.Store, logger *logging.CLogger, metaClient MetadataClient, nodeID string, stage *pipeline.Stage) (*StorageServerHandler, error) {
 	if s == nil {
 		return nil, errors.New("StorageServer: Store must not be nil")
+	}
+	if stage == nil {
+		return nil, errors.New("StorageServer: Stage must not be nil")
 	}
 	l := logging.NewCLogger()
 	if logger != nil {
 		l = logger
 	}
 	l = l.With(slog.String("component", "StorageServer"))
-	var repl Replicator
-	if len(r) > 0 {
-		repl = r[0]
-	}
-	return &StorageServerHandler{Store: s, Replicator: repl, MetaClient: metaClient, NodeID: nodeID, logger: l}, nil
+	return &StorageServerHandler{
+		Store:      s,
+		Stage:      stage,
+		MetaClient: metaClient,
+		NodeID:     nodeID,
+		corruption: corruption.NewHandler(s, metaClient, nodeID, l),
+		logger:     l,
+	}, nil
 }
 
-// PutChunk receives a client-streaming RPC that delivers chunk data in
-// sequential frames and atomically commits the chunk once all frames have
-// been received and the final checksum is verified.
-//
-// Protocol:
-//   - Each request frame carries chunk_id, a data payload, a cumulative
-//     SHA-256 checksum, and an is_last flag.
-//   - The checksum on each frame covers all bytes received so far (cumulative),
-//     so the final frame's checksum is the SHA-256 of the entire chunk.
-//   - All frames in a single stream must share the same chunk_id.
-//   - The server creates a ChunkWriter on the first frame, writes each frame
-//     to a temporary file, then on EOF atomically renames it to the final
-//     chunk path after verifying the cumulative checksum.
-//
-// Error codes:
-//   - InvalidArgument — empty stream, stream closed before is_last, or
-//     chunk_id mismatch across frames.
-//   - Internal        — writer initialisation, frame write, or finalize failure.
-func (s *StorageServerHandler) PutChunk(stream grpc.ClientStreamingServer[pb_storage.PutChunkRequest, pb_storage.PutChunkResponse]) error {
-	var writer *chunk.ChunkWriter
-	var registeredChunkId string
-	var replicateTo []string // addresses extracted from the first frame
-
-	s.logger.Info("PutChunk: stream opened")
-	var lastFrame *pb_storage.PutChunkRequest
-
-	for {
-		frame, err := stream.Recv()
-		// EOF: client closed the send side.
-		if err == io.EOF {
-			// No frames were received at all — malformed call.
-			if writer == nil {
-				s.logger.Error("PutChunk: EOF before any frame received", dfserrors.ErrInvalidChunkId)
-				return status.Error(codes.InvalidArgument, "no data received")
-			}
-
-			// Stream closed before the client set is_last — treat as broken.
-			if lastFrame == nil || !lastFrame.IsLast {
-				s.logger.Error("PutChunk: stream closed without is_last flag", dfserrors.ErrInvalidChunkId)
-				writer.Abort()
-				return status.Error(codes.InvalidArgument, "stream closed before final frame")
-			}
-
-			// Finalize: verify cumulative checksum and atomically commit.
-			// lastFrame.Checksum is the SHA-256 of the entire chunk content
-			// accumulated across all frames.  ChunkWriter compares it against
-			// its own running hash and renames the .tmp file to .chunk on match.
-			s.logger.Info("PutChunk: finalising chunk", slog.String("chunkId", lastFrame.ChunkId))
-
-			if finalizeErr := writer.Finalize(lastFrame.Checksum); finalizeErr != nil {
-				s.logger.Error("PutChunk: finalize failed", finalizeErr,
-					slog.String("chunkId", lastFrame.ChunkId))
-				return status.Error(codes.Internal, "failed to finalize chunk")
-			}
-
-			s.logger.Info("PutChunk: chunk stored", slog.String("chunkId", lastFrame.ChunkId))
-
-			confirmedNodes := []string{s.NodeID}
-
-			if s.Replicator != nil && len(replicateTo) > 0 {
-				s.logger.Info("PutChunk: triggering replication",
-					slog.String("chunkId", lastFrame.ChunkId),
-					slog.Int("targets", len(replicateTo)),
-				)
-				successfulReplicas, replErr := s.Replicator.ReplicatorToNodes(
-					stream.Context(), lastFrame.ChunkId, replicateTo, false,
-				)
-				if replErr != nil {
-					s.logger.Info("PutChunk: replication failed (partial)",
-						slog.String("chunkId", lastFrame.ChunkId),
-						slog.String("error", replErr.Error()),
-					)
-				}
-				confirmedNodes = append(confirmedNodes, successfulReplicas...)
-			}
-
-			if s.MetaClient != nil {
-				ctx, cancel := context.WithTimeout(stream.Context(), 10*time.Second)
-				defer cancel()
-				_, err := s.MetaClient.CommitChunk(ctx, &pb_meta.CommitChunkRequest{
-					ChunkId:        lastFrame.ChunkId,
-					ConfirmedNodes: confirmedNodes,
-					Checksum:       []byte(lastFrame.Checksum),
-				})
-				if err != nil {
-					s.logger.Error("PutChunk: failed to commit chunk to metadata", err,
-						slog.String("chunkId", lastFrame.ChunkId))
-					return status.Errorf(codes.Internal, "metadata commit failed: %v", err)
-				}
-				s.logger.Info("PutChunk: chunk committed to metadata",
-					slog.String("chunkId", lastFrame.ChunkId),
-					slog.Int("confirmedNodes", len(confirmedNodes)))
-			}
-
-			// Echo the chunk_id and the client-supplied checksum back so the
-			// caller can confirm the correct chunk was committed.
-			return stream.SendAndClose(&pb_storage.PutChunkResponse{
-				Response: &pb_storage.Response{
-					Code: 200,
-					Msg:  "Chunk Stored",
-				},
-				ChunkId:  lastFrame.ChunkId,
-				Checksum: lastFrame.Checksum,
-			})
-		}
-
-		// Transport error.
-		if err != nil {
-			s.logger.Error("PutChunk: stream recv error", err)
-			if writer != nil {
-				writer.Abort() // delete the partial .tmp file
-			}
-			return status.Error(codes.Internal, "stream error")
-		}
-
-		// First frame: open a ChunkWriter for this chunk.
-		// ChunkWriter creates the .tmp file and begins accumulating the
-		// running SHA-256 hash that will be compared against the final checksum.
-		if writer == nil {
-			s.logger.Debug("PutChunk: first frame, opening writer",
-				slog.String("chunkId", frame.ChunkId))
-
-			writer, err = chunk.NewChunkWriter(frame.ChunkId, s.Store)
-			if err != nil {
-				s.logger.Error("PutChunk: failed to open writer", err,
-					slog.String("chunkId", frame.ChunkId))
-				return status.Error(codes.Internal, "failed to initialise chunk writer")
-			}
-			registeredChunkId = frame.ChunkId
-
-			// Capture replica targets from the first frame's replicate_to field.
-			for _, ni := range frame.ReplicateTo {
-				if ni != nil && ni.GetAddress() != "" {
-					replicateTo = append(replicateTo, ni.GetAddress())
-				}
-			}
-			slog.Info("got targets ", "len", len(replicateTo))
-		}
-
-		// Reject frames that switch chunk_id mid-stream.
-		// All frames in a stream must target the same chunk.  A mismatch
-		// indicates a client bug or a multiplexed stream that we do not support.
-		if registeredChunkId != frame.ChunkId {
-			s.logger.Error("PutChunk: chunk_id changed mid-stream", dfserrors.ErrInvalidChunkId,
-				slog.String("registered", registeredChunkId),
-				slog.String("received", frame.ChunkId),
-			)
-			writer.Abort()
-			return status.Error(codes.InvalidArgument, "chunk-id mismatch across frames")
-		}
-
-		// Write frame payload.
-		s.logger.Debug("PutChunk: writing frame",
-			slog.String("chunkId", frame.ChunkId),
-			slog.Int("frameBytes", len(frame.Data)),
-		)
-
-		if writeErr := writer.Write(frame.Data); writeErr != nil {
-			s.logger.Error("PutChunk: frame write failed", writeErr,
-				slog.String("chunkId", frame.ChunkId))
-			writer.Abort()
-			return status.Error(codes.Internal, "failed to write chunk frame")
-		}
-
-		lastFrame = frame
-	}
+// WriteChunk writes one chunk through a chain of nodes; see pipeline.Stage.
+func (s *StorageServerHandler) WriteChunk(stream grpc.BidiStreamingServer[pb_storage.WritePacket, pb_storage.WriteAck]) error {
+	return s.Stage.Serve(stream)
 }
 
-// GetChunk reads the requested chunk from the store and streams it to the client
-// in 32 KiB frames. Each frame carries its own SHA-256 checksum so the client
-// can detect corruption during transit.
+// GetChunk reads the requested chunk from the store and streams it to the
+// client in frames aligned to the chunk's CRC blocks. Every block is verified
+// against its CRC32C before it is sent, and each frame carries its own
+// SHA-256 checksum so the client can detect corruption during transit.
+//
+// A block that fails verification ends the stream with DataLoss; the replica
+// is quarantined and reported to the metadata service, which re-replicates
+// the chunk from a healthy copy.
 //
 // Error codes:
 //   - InvalidArgument — empty chunk_id
 //   - NotFound        — chunk does not exist in the store
+//   - DataLoss        — the stored chunk is corrupt
 //   - Internal        — I/O error while reading / streaming
 func (s *StorageServerHandler) GetChunk(req *pb_storage.GetChunkRequest, stream grpc.ServerStreamingServer[pb_storage.GetChunkResponse]) error {
 	chunkId := req.GetChunkId()
@@ -250,10 +97,14 @@ func (s *StorageServerHandler) GetChunk(req *pb_storage.GetChunkRequest, stream 
 		return status.Error(codes.NotFound, "chunk not found")
 	}
 
-	reader, err := chunk.NewChunkReader(chunkId, s.Store, 0 /* default 32 KiB */)
+	var corrupt chunk.ErrCorruptBlock
+	reader, err := chunk.NewChunkReader(chunkId, s.Store, 0 /* default frame size */)
 	if err != nil {
 		if errors.Is(err, chunk.ErrChunkNotFound) {
 			return status.Error(codes.NotFound, "chunk not found")
+		}
+		if errors.As(err, &corrupt) {
+			return s.handleCorruptChunk(stream.Context(), chunkId, corrupt)
 		}
 		s.logger.Error("GetChunk: failed to create reader", err,
 			slog.String("chunkId", chunkId))
@@ -268,6 +119,9 @@ func (s *StorageServerHandler) GetChunk(req *pb_storage.GetChunkRequest, stream 
 		if nextErr == io.EOF {
 			// All frames delivered; stream is complete.
 			break
+		}
+		if errors.As(nextErr, &corrupt) {
+			return s.handleCorruptChunk(stream.Context(), chunkId, corrupt)
 		}
 		if nextErr != nil {
 			s.logger.Error("GetChunk: reader.Next failed", nextErr,
@@ -297,11 +151,20 @@ func (s *StorageServerHandler) GetChunk(req *pb_storage.GetChunkRequest, stream 
 	return nil
 }
 
+// handleCorruptChunk takes a replica that failed read verification out of
+// service (see corruption.Handler.Handle) and returns the DataLoss status
+// for the read.
+func (s *StorageServerHandler) handleCorruptChunk(ctx context.Context, chunkId string, cause chunk.ErrCorruptBlock) error {
+	s.corruption.Handle(ctx, chunkId, cause)
+	return status.Errorf(codes.DataLoss, "chunk %s is corrupt: %v", chunkId, cause)
+}
+
 // DeleteChunk removes a chunk from the store. The operation is idempotent:
 // deleting a non-existent chunk is treated as success (Success=true).
 //
 // Error codes:
 //   - InvalidArgument — empty chunk_id
+//   - Aborted         — the chunk is being committed; retry later
 //   - Internal        — unexpected I/O error during deletion
 func (s *StorageServerHandler) DeleteChunk(req *pb_storage.DeleteChunkRequest, stream grpc.ServerStreamingServer[pb_storage.DeleteChunkResponse]) error {
 	chunkId := req.GetChunkId()
@@ -313,6 +176,9 @@ func (s *StorageServerHandler) DeleteChunk(req *pb_storage.DeleteChunkRequest, s
 	}
 
 	err := s.Store.Delete(chunkId)
+	if errors.Is(err, dfserrors.ErrCommitInProgress) {
+		return status.Errorf(codes.Aborted, "delete chunk: %v", err)
+	}
 	if err != nil && !errors.Is(err, dfserrors.ErrChunkNotFound) {
 		s.logger.Error("DeleteChunk: delete failed", err,
 			slog.String("chunkId", chunkId))

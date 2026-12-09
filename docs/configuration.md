@@ -1,49 +1,22 @@
-# Configuration Guide
+# Configuration
 
-## How Components Link Together
+Metadata and storage nodes start from defaults, then read an optional JSON file named by `METADATA_CONFIG` or `STORAGE_CONFIG`, then apply environment variables, which win. The client and the console read environment variables only.
 
-```
-                                 ┌──────────────────────┐
-                                 │   Metadata Cluster    │
-                                 │   (Raft consensus)    │
-                                 │                       │
-                                 │  meta-1 :4001 :5001   │
-                                 │  meta-2 :4002 :5002   │
-                                 │  meta-3 :4003 :5003   │
-                                 └──┬──────┬──────┬──────┘
-                                    │      │      │
-                          register  │      │      │  heartbeat
-                          heartbeats│      │      │  commit_chunk
-                                    │      │      │
-               ┌────────────────────┼──────┼──────┼────────────────┐
-               │                    ▼      ▼      ▼                │
-               │           ┌─────────────────────────┐             │
-               │           │    Storage Nodes        │             │
-               │           │                         │             │
-         ┌─────┴──────┐    │  storage-1 :4000        │ ── P2P ──   │
-         │   Client    │   │  storage-2 :4000        │ Replicate   │
-         │             │   │  storage-3 :4000        │   Chunk     │
-         │  dfs-cli    │──►│                         │             │
-         │             │   └─────────────────────────┘             │
-         └────────────┘                                            │
-```
-
-The system uses three components connected via gRPC:
-
-1. **Metadata Cluster** — storage nodes register, heartbeat, and commit chunks. Clients create/list/get files and get chunk placements.
-2. **Storage Nodes** — clients upload and download chunks. Storage nodes replicate chunks to each other (P2P).
-3. **Client** — talks to metadata for file operations and to storage nodes for chunk operations.
+This page covers the settings that connect the components and the ones you are most likely to change. The full per-component tables are in [metadata.md](metadata.md), [storage.md](storage.md), [client.md](client.md) and [console.md](console.md). For how the components talk to each other, see [architecture.md](architecture.md).
 
 ---
 
-## Configuration Methods
+## Node Location (Metadata and Storage)
 
-All components support two configuration methods (priority order):
+Metadata and storage nodes both read where they run from the same settings. Each node sends its location when it registers, and a re-register replaces it. The web console uses it to place nodes on its map.
 
-1. **JSON config file** — set via `*_CONFIG` env var pointing to a file path
-2. **Environment variables** — direct `*_PRESET` vars override specific fields
+| Setting | JSON key | Default | Purpose |
+|---|---|---|---|
+| `DFS_ZONE` | `zone` | empty | Free-form zone name, such as `blr-a` |
+| `DFS_REGION` | `region` | empty | Free-form region name, such as `in-south` |
+| `DFS_GEO` | `geo` | empty | Position as `"<lat>,<lon>"` in decimal degrees, such as `12.97,77.59` |
 
-Environment variables take precedence over JSON file values. Defaults are applied first.
+Every field is optional. In `DFS_GEO`, whitespace around either number is allowed. The latitude must be in [-90, 90] and the longitude in [-180, 180]. Any other value fails config validation at startup. An empty value means no geo: the node is listed as unplaced beside the map.
 
 ---
 
@@ -56,6 +29,34 @@ Environment variables take precedence over JSON file values. Defaults are applie
 | `METADATA_PEER_ADDRS` | Lists other metadata nodes to form Raft cluster |
 | `METADATA_BOOTSTRAP` | `true` for the first node in a new cluster |
 | `METADATA_RAFT_ADVERTISE` | Advertised Raft address (required for Docker/multi-host) |
+| `METADATA_GRPC_ADVERTISE` | Advertised gRPC address that followers hand out when redirecting clients and storage nodes to the leader (required for Docker/multi-host) |
+
+### Replication and Write Quorum
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `METADATA_REPLICATION_FACTOR` | `3` | Target replica count per chunk (RF); at most 8, the maximum write chain length |
+| `METADATA_MIN_WRITE_REPLICAS` | `2` | Write quorum W: the fewest nodes that must confirm a chunk before the client may commit it; below RF the chunk is then repaired up to RF. Must satisfy `1 ≤ W ≤ RF`, so a single-replica setup (RF 1) must also set W to 1. JSON key `min_write_replicas` |
+
+### Failure Detection, Repair and Garbage Collection
+
+Liveness is tracked by the leader alone, from heartbeats. A newly elected leader gives every node a fresh grace period, so a leader failover never makes healthy storage nodes look silent.
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `METADATA_SUSPECT_TIMEOUT` | `10s` | Silence before a node is marked suspect. A suspect node still serves reads and counts toward the replication factor |
+| `METADATA_DEAD_TIMEOUT` | `30s` | Silence before a node is marked dead: its replicas are evicted and re-replicated. A draining node that goes silent becomes dead after this too. A dead node that heartbeats again is revived and its full block report restores its replicas |
+| `METADATA_WATCHER_INTERVAL` | `5s` | How often the leader checks for silent nodes. Must satisfy watcher interval < suspect timeout < dead timeout |
+| `METADATA_REPAIR_TICK_INTERVAL` | `5s` | Repair scheduler tick period |
+| `METADATA_REPAIR_JOB_TIMEOUT` | `2m` | How long a dispatched repair job may go without a result before it is retried |
+| `METADATA_MAX_REPAIR_ATTEMPTS` | `8` | Failures after which a repair job is abandoned |
+| `METADATA_REPAIR_RESCAN_INTERVAL` | `60s` | Period of the full scan for under-replicated chunks |
+| `METADATA_DONE_JOB_RETENTION` | `1h` | How long finished and abandoned repair jobs are kept |
+| `METADATA_UPLOAD_LEASE_TTL` | `1h` | How long an uncommitted file may stay idle (no chunk committed) before it is deleted as abandoned |
+| `METADATA_GC_INTERVAL` | `30s` | Period of the abandoned-upload collector |
+| `METADATA_DELETE_BATCH_LIMIT` | `1000` | Most chunk deletions one heartbeat response carries |
+
+Each of these must be positive. The JSON keys are the snake_case names (`suspect_timeout`, `repair_tick_interval`, `upload_lease_ttl`, ...). The former `METADATA_RECONCILE_DELAY` setting is gone: storage nodes are reconciled from the block reports their heartbeats carry.
 
 ### Typical Docker Deployment
 
@@ -65,6 +66,7 @@ environment:
   - METADATA_GRPC_ADDR=:4001
   - METADATA_RAFT_ADDR=0.0.0.0:5001
   - METADATA_RAFT_ADVERTISE=metadata-1:5001
+  - METADATA_GRPC_ADVERTISE=metadata-1:4001
   - METADATA_RAFT_DIR=/metadata-node/data/raft
   - METADATA_BOOTSTRAP=true
   - METADATA_PEER_ADDRS=metadata-2:metadata-2:5002,metadata-3:metadata-3:5003
@@ -83,6 +85,30 @@ Full config reference: [docs/metadata.md](metadata.md)
 |---|---|
 | `STORAGE_METADATA_ADDRS` | Points to one or more metadata nodes |
 | `STORAGE_ADVERTISE_ADDR` | Address metadata uses to reach this node (required for Docker/multi-host) |
+
+### Capacity, Block Reports and Shutdown
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `STORAGE_CAPACITY_BYTES` | `0` | Most bytes of chunk data the node stores; `0` means only the free space of the filesystem holding `STORAGE_DATA_DIR` limits it |
+| `STORAGE_HEARTBEAT_INTERVAL` | `3s` | Heartbeat period. Keep it well below `METADATA_SUSPECT_TIMEOUT`. Each heartbeat RPC may take one interval, but at least 2s and at most 10s |
+| `STORAGE_FULL_BLOCK_REPORT_INTERVAL` | `10m` | How often a heartbeat carries a full block report unprompted. Other heartbeats carry only the chunks added and removed since the last one, and metadata asks for a full report when it needs one |
+| `STORAGE_SHUTDOWN_TIMEOUT` | `15s` | Time in-flight RPCs get to finish on shutdown before they are cancelled |
+
+The JSON keys are `capacity_bytes`, `heartbeat_interval`, `full_block_report_interval` and `shutdown_timeout`. Durations must be positive.
+
+### Write Pipeline
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `STORAGE_PIPELINE_WINDOW` | `16` | Most `WriteChunk` packets (64 KiB each) a pipeline stage holds received but not yet acked upstream |
+| `STORAGE_PIPELINE_ACK_TIMEOUT` | `30s` | Base ack timeout: a stage waits `base + (d-1)*base/2` for each downstream ack, `d` being its number of downstream nodes, before reporting the next node unreachable, and, mid-chunk while it owes upstream no ack, `base` for the next packet from upstream before aborting |
+
+Effective ack timeouts grow up the chain: a waiter on a sub-chain of `n` nodes waits `base + (n-1)*base/2`. The deepest waiter, next to a hung node, therefore fires first (with a margin of base/2 per hop) and blames that node rather than a healthy one above it. Keep the client's `PIPELINE_ACK_TIMEOUT` equal to or larger than `STORAGE_PIPELINE_ACK_TIMEOUT` (both default to 30s).
+
+The JSON keys are `pipeline_window` and `pipeline_ack_timeout`; both must be positive. See [storage.md](storage.md#write-path-the-writechunk-pipeline) for the protocol.
+
+Shutting a storage node down does not deregister it, so a restart does not trigger re-replication: metadata marks a node that stays away dead after `METADATA_DEAD_TIMEOUT` and repairs then.
 
 ### Typical Docker Deployment
 
@@ -110,6 +136,18 @@ Full config reference: [docs/storage.md](storage.md)
 |---|---|
 | `METADATA_ADDRS` | Comma-separated list of metadata node gRPC addresses |
 
+### Upload Pipeline, Retries and Local Paths
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `PIPELINE_WINDOW` | `16` | Most `WriteChunk` packets in flight per chunk upload (> 0) |
+| `PIPELINE_ACK_TIMEOUT` | `30s` | Base ack timeout (> 0): the oldest unacked packet may wait `base + (n-1)*base/2` for its ack on a chain of `n` nodes |
+| `RETRY_ATTEMPTS` | `5` | Write attempts per chunk; failed nodes are replaced between attempts |
+| `MANIFEST_DIR` | `<UserCacheDir>/dfs/manifests` (else `.dfs/manifests`) | Resumable-upload manifests (`dfs-cli upload --resume`) |
+| `OUTPUT_DIR` | `.` | Default download directory; must exist |
+
+`FRAME_SIZE` is gone: uploads now travel in fixed 64 KiB `WriteChunk` packets.
+
 ### Typical Usage
 
 ```bash
@@ -123,13 +161,32 @@ Full config reference: [docs/client.md](client.md)
 
 ---
 
+## Web Console Configuration
+
+The console (`dfs-console`) links to the cluster through the metadata nodes only; it finds the leader itself.
+
+| Env var | Default | Purpose |
+|---|---|---|
+| `CONSOLE_HTTP_ADDR` | `:8080` | HTTP listen address |
+| `CONSOLE_METADATA_ADDRS` | required | Comma-separated metadata gRPC addresses |
+| `CONSOLE_ADMIN_PASSWORD_HASH` | required | bcrypt hash of the admin password, from `dfs-console hash-password` |
+| `CONSOLE_SESSION_TTL` | `12h` | Session lifetime |
+| `CONSOLE_POLL_INTERVAL` | `2s` | Cluster status poll interval for live events |
+| `CONSOLE_MAX_UPLOAD_BYTES` | `1073741824` (1 GiB) | Largest browser upload |
+| `CONSOLE_COOKIE_SECURE` | `false` | Set `true` behind TLS |
+
+Full reference: [docs/console.md](console.md)
+
+---
+
 ## Port Reference
 
 | Component | Port | Protocol | Description |
 |---|---|---|---|
 | Metadata | 4001 (default) | gRPC | Client and storage node API |
 | Metadata | 5001 (default) | TCP | Raft internal communication |
-| Storage | 4000 (default) | gRPC | Client chunk operations + P2P replication |
+| Storage | 4000 (default) | gRPC | Client chunk reads/writes, `WriteChunk` forwarding between storage nodes, repair copies |
+| Console | 8080 (default) | HTTP | Web console UI and JSON API |
 
 In multi-node Docker deployments, the `run-cluster.sh` script auto-assigns ports:
 
@@ -155,6 +212,13 @@ The `scripts/run-cluster.sh` script dynamically generates a `docker-compose.yml`
 
 # 3 metadata + 5 storage + client container
 ./scripts/run-cluster.sh -m 3 -s 5 -c up -d --build
+
+# Add the web console on port 8080 (password: $CONSOLE_PASSWORD, default admin)
+./scripts/run-cluster.sh -C up -d --build
+
+# Native cluster without Docker (1 metadata + 3 storage + console)
+./scripts/local-cluster.sh up
+./scripts/local-cluster.sh down --wipe
 
 # View generated compose file
 cat scripts/docker-compose.yml

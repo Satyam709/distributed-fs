@@ -57,6 +57,7 @@ func seedFile(t *testing.T, m *MetadataFSM, fileID, name string, chunkIDs []stri
 		Status:    FileStatusCreating,
 		CreatedAt: time.Now(),
 	}
+	m.nameIndex[name] = fileID
 	for i, cid := range chunkIDs {
 		m.chunkRegistry[cid] = &ChunkRecord{
 			ChunkID:    cid,

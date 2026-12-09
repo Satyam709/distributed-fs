@@ -2,7 +2,6 @@ package metadata
 
 import (
 	"fmt"
-	"net"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -13,7 +12,16 @@ type RaftConfig struct {
 	FSM         raft.FSM
 	LogStore    raft.LogStore
 	StableStore raft.StableStore
+	// WrapStreamLayer, when set, wraps the transport's TCP stream layer
+	// (see WithRaftStreamLayer). Nil uses the TCP stream layer as is.
+	WrapStreamLayer StreamLayerWrapper
 }
+
+// Raft transport settings.
+const (
+	raftTransportMaxPool = 3
+	raftTransportTimeout = 10 * time.Second
+)
 
 func NewRaftNode(r RaftConfig) (*raft.Raft, error) {
 
@@ -24,26 +32,24 @@ func NewRaftNode(r RaftConfig) (*raft.Raft, error) {
 	raftConfig.SnapshotInterval = r.Config.SnapshotInterval
 	raftConfig.SnapshotThreshold = r.Config.SnapshotThreshold
 
-	advertiseAddr := r.Config.RaftAdvertise
-	if advertiseAddr == "" {
-		advertiseAddr = r.Config.RaftAddr
-	}
+	advertiseAddr := r.Config.RaftAdvertiseAddr()
 
-	addr, err := net.ResolveTCPAddr("tcp", advertiseAddr)
-	if err != nil {
-		return nil, fmt.Errorf("resolve raft addr: %w", err)
-	}
-
-	transport, err := raft.NewTCPTransport(
-		r.Config.RaftAddr,
-		addr,
-		3,              // maxPool
-		10*time.Second, // timeout
-		nil,            // logger (nil = discard)
-	)
+	// The advertised address is used as configured, never as the IP it
+	// resolves to: see advertisedAddr.
+	stream, err := newTCPStreamLayer(r.Config.RaftAddr, advertiseAddr)
 	if err != nil {
 		return nil, fmt.Errorf("create transport: %w", err)
 	}
+	if r.WrapStreamLayer != nil {
+		stream = r.WrapStreamLayer(stream)
+	}
+	transport := raft.NewNetworkTransportWithConfig(&raft.NetworkTransportConfig{
+		Stream:  stream,
+		MaxPool: raftTransportMaxPool,
+		Timeout: raftTransportTimeout,
+		// A nil Logger is raft's default "raft-net" logger to stderr, as
+		// raft.NewTCPTransport with a nil log output gives.
+	})
 
 	snapshotStore, err := raft.NewFileSnapshotStore(
 		r.Config.RaftDir,
@@ -51,7 +57,16 @@ func NewRaftNode(r RaftConfig) (*raft.Raft, error) {
 		nil,
 	)
 	if err != nil {
+		_ = transport.Close()
 		return nil, fmt.Errorf("create snapshot store: %w", err)
+	}
+
+	// Decide on bootstrapping before NewRaft touches the stores: a node that
+	// already has raft state must never be bootstrapped again.
+	hasState, err := raft.HasExistingState(r.LogStore, r.StableStore, snapshotStore)
+	if err != nil {
+		_ = transport.Close()
+		return nil, fmt.Errorf("check existing raft state: %w", err)
 	}
 
 	raftNode, err := raft.NewRaft(
@@ -63,21 +78,17 @@ func NewRaftNode(r RaftConfig) (*raft.Raft, error) {
 		transport,
 	)
 	if err != nil {
+		_ = transport.Close()
 		return nil, fmt.Errorf("create raft: %w", err)
 	}
 
-	// Bootstrap is the operator's responsibility —
-	// set NodeConfig.Bootstrap = true only on first ever startup
-
-	if r.Config.Bootstrap {
-		bootstrapAddr := advertiseAddr
-		if bootstrapAddr == "" {
-			bootstrapAddr = r.Config.RaftAddr
-		}
+	// Bootstrap only on first-ever startup. With existing state the flag is
+	// ignored, so restarting a bootstrap node is safe and idempotent.
+	if r.Config.Bootstrap && !hasState {
 		servers := []raft.Server{
 			{
 				ID:      raft.ServerID(r.Config.NodeID),
-				Address: raft.ServerAddress(bootstrapAddr),
+				Address: raft.ServerAddress(advertiseAddr),
 			},
 		}
 

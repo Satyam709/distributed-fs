@@ -3,18 +3,18 @@ package dfsclientconfig
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/satyam709/distributed-fs/internal/pipeline"
 	"github.com/satyam709/distributed-fs/internal/retry"
 )
 
 const (
 	MinChunkSize = 64 * 1024
 	MaxChunkSize = 64 * 1024 * 1024
-	MinFrameSize = 4 * 1024
-	MaxFrameSize = 4 * 1024 * 1024
 )
 
 type Config struct {
@@ -25,10 +25,15 @@ type Config struct {
 	ManifestDir          string
 	OutputDir            string
 	RetryAttempts        int
-	FrameSize            int
 	RetryBaseBackoff     time.Duration
 	RetryMaxBackoff      time.Duration
 	RPCTimeout           time.Duration
+	// PipelineWindow is the most WriteChunk packets in flight per chunk.
+	PipelineWindow int
+	// PipelineAckTimeout is the base ack timeout: the oldest unacked
+	// WriteChunk packet may wait pipeline.ChainAckTimeout(base, len(chain))
+	// for its ack before the write is given up.
+	PipelineAckTimeout time.Duration
 }
 
 func DefaultConfig() *Config {
@@ -37,14 +42,25 @@ func DefaultConfig() *Config {
 		ChunkSize:            4 * 1024 * 1024,
 		MaxParallelUploads:   4,
 		MaxParallelDownloads: 4,
-		ManifestDir:          "./manifests_logs",
-		OutputDir:            "./downloads_logs",
+		ManifestDir:          defaultManifestDir(),
+		OutputDir:            ".",
 		RetryAttempts:        5,
-		FrameSize:            32 * 1024,
 		RetryBaseBackoff:     100 * time.Millisecond,
 		RetryMaxBackoff:      5 * time.Second,
 		RPCTimeout:           10 * time.Second,
+		PipelineWindow:       pipeline.DefaultWindow,
+		PipelineAckTimeout:   pipeline.DefaultAckTimeout,
 	}
+}
+
+// defaultManifestDir is dfs/manifests under the user's cache dir, or
+// .dfs/manifests when there is no cache dir.
+func defaultManifestDir() string {
+	cacheDir, err := os.UserCacheDir()
+	if err != nil {
+		return filepath.Join(".dfs", "manifests")
+	}
+	return filepath.Join(cacheDir, "dfs", "manifests")
 }
 
 func (c *Config) RetryPolicy() retry.Policy {
@@ -61,10 +77,6 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("dfsclientconfig: chunk_size %d out of range [%d, %d]",
 			c.ChunkSize, MinChunkSize, MaxChunkSize)
 	}
-	if c.FrameSize < MinFrameSize || c.FrameSize > MaxFrameSize {
-		return fmt.Errorf("dfsclientconfig: frame_size %d out of range [%d, %d]",
-			c.FrameSize, MinFrameSize, MaxFrameSize)
-	}
 	if c.RetryAttempts < 1 {
 		return fmt.Errorf("dfsclientconfig: RetryAttempts must be >= 1, got %d", c.RetryAttempts)
 	}
@@ -77,6 +89,12 @@ func (c *Config) Validate() error {
 	}
 	if c.RPCTimeout <= 0 {
 		return fmt.Errorf("dfsclientconfig: RPCTimeout must be > 0, got %v", c.RPCTimeout)
+	}
+	if c.PipelineWindow <= 0 {
+		return fmt.Errorf("dfsclientconfig: PipelineWindow must be > 0, got %d", c.PipelineWindow)
+	}
+	if c.PipelineAckTimeout <= 0 {
+		return fmt.Errorf("dfsclientconfig: PipelineAckTimeout must be > 0, got %v", c.PipelineAckTimeout)
 	}
 	return nil
 }
@@ -113,11 +131,6 @@ func LoadFromEnv() *Config {
 			cfg.RetryAttempts = i
 		}
 	}
-	if val := os.Getenv("FRAME_SIZE"); val != "" {
-		if i, err := strconv.Atoi(val); err == nil {
-			cfg.FrameSize = i
-		}
-	}
 	if val := os.Getenv("RETRY_BASE_BACKOFF"); val != "" {
 		if d, err := time.ParseDuration(val); err == nil {
 			cfg.RetryBaseBackoff = d
@@ -131,6 +144,16 @@ func LoadFromEnv() *Config {
 	if val := os.Getenv("RPC_TIMEOUT"); val != "" {
 		if d, err := time.ParseDuration(val); err == nil {
 			cfg.RPCTimeout = d
+		}
+	}
+	if val := os.Getenv("PIPELINE_WINDOW"); val != "" {
+		if i, err := strconv.Atoi(val); err == nil {
+			cfg.PipelineWindow = i
+		}
+	}
+	if val := os.Getenv("PIPELINE_ACK_TIMEOUT"); val != "" {
+		if d, err := time.ParseDuration(val); err == nil {
+			cfg.PipelineAckTimeout = d
 		}
 	}
 

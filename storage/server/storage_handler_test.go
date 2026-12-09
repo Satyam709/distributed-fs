@@ -4,9 +4,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"net"
+	"os"
 	"testing"
+	"time"
 
+	pb_meta "github.com/satyam709/distributed-fs/gen/proto/metadata/v1"
 	pb_storage "github.com/satyam709/distributed-fs/gen/proto/storage/v1"
+	wire "github.com/satyam709/distributed-fs/internal/pipeline"
+	"github.com/satyam709/distributed-fs/storage/pipeline"
+	"github.com/satyam709/distributed-fs/storage/replication"
 	"github.com/satyam709/distributed-fs/storage/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -27,6 +33,13 @@ const bufSize = 1 << 20 // 1 MiB
 // in a temp directory. Returns a connected client and the underlying store.
 func newTestServer(t *testing.T) (pb_storage.StorageServiceClient, store.Store) {
 	t.Helper()
+	return newTestServerWith(t, nil)
+}
+
+// newTestServerWith is newTestServer with a metadata client wired into the
+// handler.
+func newTestServerWith(t *testing.T, meta MetadataClient) (pb_storage.StorageServiceClient, store.Store) {
+	t.Helper()
 
 	dir := t.TempDir()
 
@@ -39,16 +52,18 @@ func newTestServer(t *testing.T) (pb_storage.StorageServiceClient, store.Store) 
 
 	ds, err := store.NewDiskStore(
 		store.WithRootDir(dir),
-		store.WithTempDir(dir),
 		store.WithSplitLevel(2),
-		store.WithTotalSpace(64*1024*1024),
+		store.WithCapacityLimit(64*1024*1024),
 		store.WithChecksumStore(cs),
 	)
 	require.NoError(t, err)
 
 	lis := bufconn.Listen(bufSize)
 	srv := grpc.NewServer()
-	ss, err := NewStorageServerHandler(ds, nil, nil, "test-node")
+	dialer := replication.NewPeerDialer()
+	t.Cleanup(dialer.CloseAll)
+	stage := pipeline.NewStage(pipeline.StageConfig{NodeID: "test-node"}, ds, dialer, pipeline.NewRegistry(), nil)
+	ss, err := NewStorageServerHandler(ds, nil, meta, "test-node", stage)
 	require.NoError(t, err)
 	pb_storage.RegisterStorageServiceServer(srv, ss)
 
@@ -68,140 +83,140 @@ func newTestServer(t *testing.T) (pb_storage.StorageServiceClient, store.Store) 
 	return pb_storage.NewStorageServiceClient(conn), ds
 }
 
-// buildFrames splits payload into data frames of at most frameSize bytes.
-func buildFrames(chunkId string, payload []byte, frameSize int) []*pb_storage.PutChunkRequest {
-	cs := sha256.New()
-	var frames []*pb_storage.PutChunkRequest
-	for start := 0; start < len(payload); start += frameSize {
-		end := min(start+frameSize, len(payload))
-		data := payload[start:end]
-		cs.Write(data)
-		frames = append(frames, &pb_storage.PutChunkRequest{
-			ChunkId:  chunkId,
-			Data:     data,
-			IsLast:   end == len(payload),
-			Checksum: cs.Sum(nil),
-		})
-	}
-	return frames
+// testChain is the single-node chain of the test server.
+var testChain = []wire.Node{{ID: "test-node"}}
+
+// sendChunk writes payload as chunkId through the test server with
+// WriteChunk, expecting sha, and returns the write's result.
+func sendChunk(t *testing.T, client pb_storage.StorageServiceClient, chunkId string, payload, sha []byte) wire.Result {
+	t.Helper()
+	h := wire.Header{ChunkID: chunkId, Generation: 1, Size: int64(len(payload)), SHA256: sha}
+	res, err := wire.Send(context.Background(), client, testChain, h, wire.BytesSource(payload), wire.Options{})
+	require.NoError(t, err)
+	return res
 }
 
-// send streams all frames to the server and returns the response.
-func send(t *testing.T, client pb_storage.StorageServiceClient, frames []*pb_storage.PutChunkRequest) (*pb_storage.PutChunkResponse, error) {
+// writeChunk writes payload as chunkId with WriteChunk and asserts that the
+// node committed it.
+func writeChunk(t *testing.T, client pb_storage.StorageServiceClient, chunkId string, payload []byte) {
 	t.Helper()
-	stream, err := client.PutChunk(context.Background())
-	require.NoError(t, err)
-	for _, f := range frames {
-		require.NoError(t, stream.Send(f))
-	}
-	return stream.CloseAndRecv()
-}
-
-// putChunk uploads a payload in a single frame and asserts success.
-func putChunk(t *testing.T, client pb_storage.StorageServiceClient, chunkId string, payload []byte) {
-	t.Helper()
-	frames := buildFrames(chunkId, payload, len(payload))
-	resp, err := send(t, client, frames)
-	require.NoError(t, err)
-	require.Equal(t, int32(200), resp.Response.Code)
+	sum := sha256.Sum256(payload)
+	res := sendChunk(t, client, chunkId, payload, sum[:])
+	require.NoError(t, res.Err())
 }
 
 // chunkId valid for splitLevel=2 (≥4 chars).
 const serverTestChunkId = "deadbeef0123456789ab"
 
 // ---------------------------------------------------------------------------
-// PutChunk tests
+// WriteChunk tests (single-node chain through the handler)
 // ---------------------------------------------------------------------------
 
-// TestPutChunk_HappyPath sends a multi-frame payload and checks that
-// the chunk lands in the store with a 200 response.
-func TestPutChunk_HappyPath(t *testing.T) {
+// TestWriteChunk_HappyPath writes a multi-packet payload and checks that the
+// chunk lands in the store and the node confirms it.
+func TestWriteChunk_HappyPath(t *testing.T) {
 	client, ds := newTestServer(t)
 
-	payload := make([]byte, 3*1024) // 3 KiB
+	payload := make([]byte, 3*wire.PacketSize+1024) // 4 packets
 	for i := range payload {
 		payload[i] = byte(i % 251)
 	}
+	sum := sha256.Sum256(payload)
 
-	frames := buildFrames(serverTestChunkId, payload, 1024) // 3 frames of 1 KiB each
-	resp, err := send(t, client, frames)
-	require.NoError(t, err)
-
-	assert.Equal(t, int32(200), resp.Response.Code)
-	assert.Equal(t, serverTestChunkId, resp.ChunkId)
+	res := sendChunk(t, client, serverTestChunkId, payload, sum[:])
+	require.NoError(t, res.Err())
+	assert.Equal(t, testChain, res.Confirmed(sum[:]))
 
 	got, readErr := ds.Read(serverTestChunkId)
 	require.NoError(t, readErr)
 	assert.Equal(t, payload, got)
 }
 
-func TestPutChunk_ChunkIdChangedMidStream(t *testing.T) {
-	client, ds := newTestServer(t)
-
-	payload := make([]byte, 3*1024)
-	for i := range payload {
-		payload[i] = byte(i % 251)
-	}
-
-	frames := buildFrames(serverTestChunkId, payload, 1024)
-	frames[1].ChunkId = "mismatch"
-
-	resp, err := send(t, client, frames)
-	assert.Error(t, err)
-	assert.Nil(t, resp)
-	_, readErr := ds.Read(serverTestChunkId)
-	assert.Error(t, readErr)
-}
-
-// TestPutChunk_SingleFrameIsLast exercises the single-frame path.
-func TestPutChunk_SingleFrameIsLast(t *testing.T) {
+// TestWriteChunk_SinglePacket exercises the single-packet path.
+func TestWriteChunk_SinglePacket(t *testing.T) {
 	client, ds := newTestServer(t)
 
 	payload := []byte("one-shot chunk payload")
-	frames := buildFrames(serverTestChunkId, payload, len(payload))
-	resp, err := send(t, client, frames)
-	require.NoError(t, err)
-	assert.Equal(t, int32(200), resp.Response.Code)
+	writeChunk(t, client, serverTestChunkId, payload)
 
 	got, _ := ds.Read(serverTestChunkId)
 	assert.Equal(t, payload, got)
 }
 
-// TestPutChunk_EmptyStream checks that empty streams return an error.
-func TestPutChunk_EmptyStream(t *testing.T) {
+// TestWriteChunk_EmptyStream checks that a stream closed before its header
+// fails with InvalidArgument.
+func TestWriteChunk_EmptyStream(t *testing.T) {
 	client, _ := newTestServer(t)
 
-	stream, err := client.PutChunk(context.Background())
+	stream, err := client.WriteChunk(context.Background())
 	require.NoError(t, err)
+	require.NoError(t, stream.CloseSend())
 
-	_, rpcErr := stream.CloseAndRecv()
+	_, rpcErr := stream.Recv()
 	require.Error(t, rpcErr)
 	assert.Equal(t, codes.InvalidArgument, status.Code(rpcErr))
 }
 
-// TestPutChunk_ChecksumMismatch expects codes.Internal for a bad checksum.
-func TestPutChunk_ChecksumMismatch(t *testing.T) {
-	client, _ := newTestServer(t)
+// TestWriteChunk_IdenticalRetrySucceeds covers a client retrying a write
+// whose first attempt already committed: the store must accept it.
+func TestWriteChunk_IdenticalRetrySucceeds(t *testing.T) {
+	client, ds := newTestServer(t)
+	payload := []byte("uploaded twice")
 
-	frames := buildFrames(serverTestChunkId, []byte("real data"), 1024)
-	frames[len(frames)-1].Checksum = []byte("aaaaaaaaaa")
+	writeChunk(t, client, serverTestChunkId, payload)
+	writeChunk(t, client, serverTestChunkId, payload)
 
-	_, rpcErr := send(t, client, frames)
-	require.Error(t, rpcErr)
-	assert.Equal(t, codes.Internal, status.Code(rpcErr))
+	got, err := ds.Read(serverTestChunkId)
+	require.NoError(t, err)
+	assert.Equal(t, payload, got)
+	size, _ := ds.Size()
+	assert.Equal(t, uint64(len(payload)), size)
 }
 
-// TestPutChunk_ResponseContainsChecksum verifies the echoed checksum in the response.
-func TestPutChunk_ResponseContainsChecksum(t *testing.T) {
+// TestWriteChunk_ConflictingContentRejected rejects different content for
+// an existing chunk id without touching the stored chunk.
+func TestWriteChunk_ConflictingContentRejected(t *testing.T) {
+	client, ds := newTestServer(t)
+	original := []byte("original content")
+	writeChunk(t, client, serverTestChunkId, original)
+
+	other := []byte("other content")
+	sum := sha256.Sum256(other)
+	res := sendChunk(t, client, serverTestChunkId, other, sum[:])
+	require.Error(t, res.Err())
+	require.Len(t, res.Statuses, 1)
+	assert.Equal(t, pb_storage.WriteStatus_WRITE_STATUS_CONFLICT, res.Statuses[0].Code)
+
+	got, err := ds.Read(serverTestChunkId)
+	require.NoError(t, err)
+	assert.Equal(t, original, got)
+}
+
+// TestWriteChunk_ChecksumMismatch expects CHECKSUM_MISMATCH, and nothing
+// stored, when the data does not match the header's SHA-256.
+func TestWriteChunk_ChecksumMismatch(t *testing.T) {
+	client, ds := newTestServer(t)
+
+	wrong := sha256.Sum256([]byte("other data"))
+	res := sendChunk(t, client, serverTestChunkId, []byte("real data"), wrong[:])
+	require.Error(t, res.Err())
+	require.Len(t, res.Statuses, 1)
+	assert.Equal(t, pb_storage.WriteStatus_WRITE_STATUS_CHECKSUM_MISMATCH, res.Statuses[0].Code)
+	assert.False(t, ds.Exists(serverTestChunkId))
+}
+
+// TestWriteChunk_FinalAckCarriesChecksum verifies the SHA-256 the node
+// reports in its final ack.
+func TestWriteChunk_FinalAckCarriesChecksum(t *testing.T) {
 	client, _ := newTestServer(t)
 
 	payload := []byte("checksum echo test")
 	h := sha256.Sum256(payload)
 
-	frames := buildFrames(serverTestChunkId, payload, len(payload))
-	resp, err := send(t, client, frames)
-	require.NoError(t, err)
-	assert.Equal(t, h[:], resp.Checksum)
+	res := sendChunk(t, client, serverTestChunkId, payload, h[:])
+	require.NoError(t, res.Err())
+	require.Len(t, res.Statuses, 1)
+	assert.Equal(t, h[:], res.Statuses[0].SHA256)
 }
 
 // ---------------------------------------------------------------------------
@@ -217,7 +232,7 @@ func TestGetChunk_HappyPath(t *testing.T) {
 	for i := range payload {
 		payload[i] = byte(i % 251)
 	}
-	putChunk(t, client, serverTestChunkId, payload)
+	writeChunk(t, client, serverTestChunkId, payload)
 
 	stream, err := client.GetChunk(context.Background(), &pb_storage.GetChunkRequest{
 		ChunkId: serverTestChunkId,
@@ -243,7 +258,7 @@ func TestGetChunk_HappyPath(t *testing.T) {
 func TestGetChunk_ChunkIdInResponse(t *testing.T) {
 	client, _ := newTestServer(t)
 
-	putChunk(t, client, serverTestChunkId, []byte("id echo test"))
+	writeChunk(t, client, serverTestChunkId, []byte("id echo test"))
 
 	stream, err := client.GetChunk(context.Background(), &pb_storage.GetChunkRequest{
 		ChunkId: serverTestChunkId,
@@ -267,7 +282,7 @@ func TestGetChunk_ChecksumPerFrame(t *testing.T) {
 	for i := range payload {
 		payload[i] = byte(i)
 	}
-	putChunk(t, client, serverTestChunkId, payload)
+	writeChunk(t, client, serverTestChunkId, payload)
 
 	stream, err := client.GetChunk(context.Background(), &pb_storage.GetChunkRequest{
 		ChunkId: serverTestChunkId,
@@ -289,7 +304,7 @@ func TestGetChunk_ChecksumPerFrame(t *testing.T) {
 func TestGetChunk_LastFrameMarked(t *testing.T) {
 	client, _ := newTestServer(t)
 
-	putChunk(t, client, serverTestChunkId, make([]byte, 3*1024))
+	writeChunk(t, client, serverTestChunkId, make([]byte, 3*1024))
 
 	stream, err := client.GetChunk(context.Background(), &pb_storage.GetChunkRequest{
 		ChunkId: serverTestChunkId,
@@ -351,7 +366,7 @@ func TestGetChunk_MultiFrameReassembly(t *testing.T) {
 	for i := range payload {
 		payload[i] = byte(i % 199)
 	}
-	putChunk(t, client, serverTestChunkId, payload)
+	writeChunk(t, client, serverTestChunkId, payload)
 
 	stream, err := client.GetChunk(context.Background(), &pb_storage.GetChunkRequest{
 		ChunkId: serverTestChunkId,
@@ -382,7 +397,7 @@ func TestGetChunk_MultiFrameReassembly(t *testing.T) {
 func TestDeleteChunk_HappyPath(t *testing.T) {
 	client, ds := newTestServer(t)
 
-	putChunk(t, client, serverTestChunkId, []byte("delete me"))
+	writeChunk(t, client, serverTestChunkId, []byte("delete me"))
 	require.True(t, ds.Exists(serverTestChunkId))
 
 	stream, err := client.DeleteChunk(context.Background(), &pb_storage.DeleteChunkRequest{
@@ -436,7 +451,7 @@ func TestDeleteChunk_EmptyChunkId(t *testing.T) {
 func TestVerifyChunk_HappyPath(t *testing.T) {
 	client, _ := newTestServer(t)
 
-	putChunk(t, client, serverTestChunkId, []byte("verify me"))
+	writeChunk(t, client, serverTestChunkId, []byte("verify me"))
 
 	resp, err := client.VerifyChunk(context.Background(), &pb_storage.VerifyChunkRequest{
 		ChunkId: serverTestChunkId,
@@ -451,7 +466,7 @@ func TestVerifyChunk_WithCorrectChecksum(t *testing.T) {
 
 	payload := []byte("verify with correct checksum")
 	h := sha256.Sum256(payload)
-	putChunk(t, client, serverTestChunkId, payload)
+	writeChunk(t, client, serverTestChunkId, payload)
 
 	resp, err := client.VerifyChunk(context.Background(), &pb_storage.VerifyChunkRequest{
 		ChunkId:  serverTestChunkId,
@@ -466,7 +481,7 @@ func TestVerifyChunk_WithCorrectChecksum(t *testing.T) {
 func TestVerifyChunk_WithWrongChecksum(t *testing.T) {
 	client, _ := newTestServer(t)
 
-	putChunk(t, client, serverTestChunkId, []byte("verify with wrong checksum"))
+	writeChunk(t, client, serverTestChunkId, []byte("verify with wrong checksum"))
 
 	resp, err := client.VerifyChunk(context.Background(), &pb_storage.VerifyChunkRequest{
 		ChunkId:  serverTestChunkId,
@@ -504,113 +519,103 @@ func TestVerifyChunk_EmptyChunkId(t *testing.T) {
 
 // TestNewStorageServer_NilStore verifies that passing a nil store returns an error.
 func TestNewStorageServer_NilStore(t *testing.T) {
-	_, err := NewStorageServerHandler(nil, nil, nil, "test-node")
+	_, err := NewStorageServerHandler(nil, nil, nil, "test-node", nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "Store must not be nil")
 }
 
+// TestWriteChunk_DelegatesToStage verifies that WriteChunk is served by the
+// pipeline stage.
+func TestWriteChunk_DelegatesToStage(t *testing.T) {
+	client, ds := newTestServer(t)
+	data := []byte("pipelined chunk data")
+	sum := sha256.Sum256(data)
+	h := wire.Header{ChunkID: "chunk-wc", Generation: 1, Size: int64(len(data)), SHA256: sum[:]}
+
+	res, err := wire.Send(context.Background(), client, []wire.Node{{ID: "test-node"}}, h, wire.BytesSource(data), wire.Options{})
+	require.NoError(t, err)
+	require.NoError(t, res.Err())
+	got, err := ds.Verify("chunk-wc")
+	require.NoError(t, err)
+	assert.Equal(t, sum[:], got)
+}
+
+// TestNewStorageServer_NilStage verifies that the pipeline stage is required.
+func TestNewStorageServer_NilStage(t *testing.T) {
+	_, ds := newTestServer(t)
+	_, err := NewStorageServerHandler(ds, nil, nil, "test-node", nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Stage must not be nil")
+}
+
 // ---------------------------------------------------------------------------
-// Replication fanout tests
+// Metadata client fake
 // ---------------------------------------------------------------------------
 
-// fakeReplicator records the last ReplicateToNodes call for assertion.
-type fakeReplicator struct {
-	calledWith struct {
-		chunkId string
-		targets []string
+// fakeMeta records the ReportCorruption requests it receives.
+type fakeMeta struct {
+	corruptions chan corruptionReport
+}
+
+// corruptionReport is one ReportCorruption call and the state of its context
+// at call time.
+type corruptionReport struct {
+	req         *pb_meta.ReportCorruptionRequest
+	ctxErr      error
+	hasDeadline bool
+}
+
+func newFakeMeta() *fakeMeta {
+	return &fakeMeta{corruptions: make(chan corruptionReport, 8)}
+}
+
+func (f *fakeMeta) ReportCorruption(ctx context.Context, in *pb_meta.ReportCorruptionRequest, _ ...grpc.CallOption) (*pb_meta.ReportCorruptionResponse, error) {
+	_, hasDeadline := ctx.Deadline()
+	f.corruptions <- corruptionReport{req: in, ctxErr: ctx.Err(), hasDeadline: hasDeadline}
+	return &pb_meta.ReportCorruptionResponse{Success: true}, nil
+}
+
+// ---------------------------------------------------------------------------
+// Corruption handling
+// ---------------------------------------------------------------------------
+
+// TestGetChunk_CorruptBlockQuarantinesAndReports flips one byte of a stored
+// chunk: the read fails with DataLoss, the replica is quarantined, and the
+// corruption is reported to metadata.
+func TestGetChunk_CorruptBlockQuarantinesAndReports(t *testing.T) {
+	meta := newFakeMeta()
+	client, s := newTestServerWith(t, meta)
+
+	payload := make([]byte, 150*1024)
+	for i := range payload {
+		payload[i] = byte(i % 251)
 	}
-	callCount int
-}
+	writeChunk(t, client, serverTestChunkId, payload)
 
-func (f *fakeReplicator) ReplicateToNodes(_ context.Context, chunkId string, targets []string, _ bool) error {
-	f.callCount++
-	f.calledWith.chunkId = chunkId
-	f.calledWith.targets = append([]string(nil), targets...)
-	return nil
-}
-
-func (f *fakeReplicator) ReplicatorToNodes(_ context.Context, chunkId string, targets []string, _ bool) ([]string, error) {
-	f.callCount++
-	f.calledWith.chunkId = chunkId
-	f.calledWith.targets = append([]string(nil), targets...)
-	return targets, nil
-}
-
-// newTestServerWithReplicator builds an in-process server with an injected replicator.
-func newTestServerWithReplicator(t *testing.T, r Replicator) pb_storage.StorageServiceClient {
-	t.Helper()
-
-	dir := t.TempDir()
-	cs, err := store.NewChecksumIndexBoltDB[[]byte](store.ByteCodec{},
-		store.WithDbPath[[]byte](dir),
-	)
+	path, err := s.PathForChunk(serverTestChunkId)
 	require.NoError(t, err)
-	require.NoError(t, cs.Open())
-	t.Cleanup(cs.CleanUp)
-
-	ds, err := store.NewDiskStore(
-		store.WithRootDir(dir),
-		store.WithTempDir(dir),
-		store.WithSplitLevel(2),
-		store.WithTotalSpace(64*1024*1024),
-		store.WithChecksumStore(cs),
-	)
+	raw, err := os.ReadFile(path)
 	require.NoError(t, err)
+	raw[70*1024] ^= 0xFF
+	require.NoError(t, os.WriteFile(path, raw, 0o644))
 
-	lis := bufconn.Listen(bufSize)
-	srv := grpc.NewServer()
-	ss, err := NewStorageServerHandler(ds, nil, nil, "test-node", r)
+	stream, err := client.GetChunk(context.Background(), &pb_storage.GetChunkRequest{ChunkId: serverTestChunkId})
 	require.NoError(t, err)
-	pb_storage.RegisterStorageServiceServer(srv, ss)
-	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(srv.GracefulStop)
-
-	conn, err := grpc.NewClient(
-		"passthrough:///bufnet",
-		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-			return lis.DialContext(ctx)
-		}),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = conn.Close() })
-	return pb_storage.NewStorageServiceClient(conn)
-}
-
-// TestPutChunk_TriggersReplication verifies that PutChunk calls the Replicator
-// with the correct chunkId and target addresses extracted from replicate_to.
-func TestPutChunk_TriggersReplication(t *testing.T) {
-	replic := &fakeReplicator{}
-	client := newTestServerWithReplicator(t, replic)
-
-	payload := []byte("replication trigger payload")
-	frames := buildFrames(serverTestChunkId, payload, len(payload))
-
-	// Inject replicate_to addresses on the first frame.
-	frames[0].ReplicateTo = []*pb_storage.NodeInfo{
-		{Address: "10.0.0.1:4001"},
-		{Address: "10.0.0.2:4001"},
+	var recvErr error
+	for recvErr == nil {
+		_, recvErr = stream.Recv()
 	}
-	_, err := send(t, client, frames)
-	// Replication to unreachable addresses will fail, but PutChunk itself
-	// should still return 200 (partial failure is swallowed per design doc).
-	require.NoError(t, err)
+	assert.Equal(t, codes.DataLoss, status.Code(recvErr))
 
-	assert.Equal(t, 1, replic.callCount, "ReplicateToNodes must be called once")
-	assert.Equal(t, serverTestChunkId, replic.calledWith.chunkId)
-	assert.Equal(t, []string{"10.0.0.1:4001", "10.0.0.2:4001"}, replic.calledWith.targets)
-}
+	assert.False(t, s.Exists(serverTestChunkId), "the corrupt replica must be quarantined")
 
-// TestPutChunk_NoFanoutWithoutReplicator verifies that PutChunk works normally
-// when no Replicator is wired in (nil).
-func TestPutChunk_NoFanoutWithoutReplicator(t *testing.T) {
-	client, _ := newTestServer(t) // no replicator
-
-	payload := []byte("no fanout payload")
-	frames := buildFrames(serverTestChunkId, payload, len(payload))
-	frames[0].ReplicateTo = []*pb_storage.NodeInfo{{Address: "10.0.0.1:4001"}}
-
-	resp, err := send(t, client, frames)
-	require.NoError(t, err)
-	assert.Equal(t, int32(200), resp.Response.Code)
+	select {
+	case got := <-meta.corruptions:
+		assert.Equal(t, serverTestChunkId, got.req.ChunkId)
+		assert.Equal(t, "test-node", got.req.ReporterId)
+		assert.NoError(t, got.ctxErr, "the report must not inherit the finished RPC's context")
+		assert.True(t, got.hasDeadline, "the report must be bounded by a timeout")
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReportCorruption was not called within 2s")
+	}
 }

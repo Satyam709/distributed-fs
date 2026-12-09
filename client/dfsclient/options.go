@@ -58,11 +58,11 @@ func WithRetryAttempts(n int) Option {
 	}
 }
 
-// WithFrameSize sets the gRPC streaming frame size in bytes.
-// Default is 32KB.
-func WithFrameSize(size int) Option {
+// WithPipelineWindow sets the most WriteChunk packets in flight per chunk
+// upload. Default is 16.
+func WithPipelineWindow(n int) Option {
 	return func(cfg *dfsclientconfig.Config) {
-		cfg.FrameSize = size
+		cfg.PipelineWindow = n
 	}
 }
 

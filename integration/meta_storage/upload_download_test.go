@@ -3,6 +3,7 @@
 package meta_storage
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -22,8 +23,8 @@ import (
 
 // TestUploadAndDownloadSingleChunk exercises the complete write path:
 //
-//	Client → CreateFile → PutChunk (to primary) → storage auto-commits →
-//	CommitFile → GetFile → GetChunk → verify bytes match.
+//	Client → CreateFile → WriteChunk (through the placement chain) →
+//	CommitChunk → CommitFile → GetFile → GetChunk → verify bytes match.
 //
 // This is the most critical integration test — it proves the entire data
 // plane works end-to-end across real gRPC connections.
@@ -53,19 +54,9 @@ func TestUploadAndDownloadSingleChunk(t *testing.T) {
 	t.Logf("primary: %s @ %s, replicas: %d",
 		primary.NodeId, primary.Address, len(placement.Replicas))
 
-	// Build replica address list for PutChunk fan-out.
-	var replicaAddrs []string
-	for _, r := range placement.Replicas {
-		replicaAddrs = append(replicaAddrs, r.Address)
-	}
-
-	// ── 2. PutChunk to primary (with replica fan-out) ──
-	primaryClient := testutil.DialStorage(t, primary.Address)
-	checksum := testutil.PutChunkData(t, ctx, primaryClient, chunkID, fileID, payload, replicaAddrs)
-	t.Logf("PutChunk succeeded, checksum=%x", checksum)
-
-	// Give the storage node a moment to async-commit to metadata.
-	time.Sleep(1 * time.Second)
+	// ── 2. WriteChunk through the placement chain, then CommitChunk ──
+	checksum := testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(placement), fileID, chunkID, payload)
+	t.Logf("chunk written and committed, checksum=%x", checksum)
 
 	// ── 3. CommitFile with whole-file checksum ──
 	fileHash := sha256.Sum256(payload)
@@ -91,6 +82,7 @@ func TestUploadAndDownloadSingleChunk(t *testing.T) {
 		getResp.File.Status, len(getResp.Chunks), getResp.Chunks[0].Replicas)
 
 	// ── 5. GetChunk → verify data round-trip ──
+	primaryClient := testutil.DialStorage(t, primary.Address)
 	downloaded := testutil.GetChunkData(t, ctx, primaryClient, chunkID)
 	assert.Equal(t, payload, downloaded,
 		"downloaded data must match uploaded data byte-for-byte")
@@ -133,12 +125,8 @@ func TestUploadWithReplication(t *testing.T) {
 	}
 	require.NotEmpty(t, replicaAddrs, "expected at least 1 replica")
 
-	// ── 2. PutChunk with replication ──
-	primaryClient := testutil.DialStorage(t, primary.Address)
-	testutil.PutChunkData(t, ctx, primaryClient, chunkID, fileID, payload, replicaAddrs)
-
-	// Wait for replication to complete.
-	time.Sleep(2 * time.Second)
+	// ── 2. WriteChunk through the chain, then CommitChunk ──
+	testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(placement), fileID, chunkID, payload)
 
 	// ── 3. Verify chunk is readable from the replica ──
 	replicaClient := testutil.DialStorage(t, replicaAddrs[0])
@@ -157,9 +145,11 @@ func TestUploadMultiChunkFile(t *testing.T) {
 
 	fileID := "multi-chunk-file"
 	chunkIDs := []string{"mc-chunk-0", "mc-chunk-1", "mc-chunk-2"}
+	// Chunks 0 and 1 are full so the declared size implies three chunks.
+	const chunkSize = 64 * 1024
 	payloads := [][]byte{
-		[]byte("Chunk zero — first part of the file."),
-		[]byte("Chunk one — middle section of the file."),
+		bytes.Repeat([]byte("0"), chunkSize),
+		bytes.Repeat([]byte("1"), chunkSize),
 		[]byte("Chunk two — the final part of the file."),
 	}
 
@@ -173,24 +163,17 @@ func TestUploadMultiChunkFile(t *testing.T) {
 		FileId:    fileID,
 		FileName:  "multi.dat",
 		FileSize:  totalSize,
-		ChunkSize: 4 * 1024 * 1024, // 4 MB
+		ChunkSize: chunkSize,
 		ChunkIds:  chunkIDs,
 	})
 	require.NoError(t, err)
 	require.Len(t, createResp.Placements, 3, "expected 3 chunk placements")
 
-	// ── 2. Upload each chunk to its assigned primary ──
+	// ── 2. Upload each chunk through its placement chain ──
 	for i, pl := range createResp.Placements {
-		primaryClient := testutil.DialStorage(t, pl.Primary.Address)
-		var replicaAddrs []string
-		for _, r := range pl.Replicas {
-			replicaAddrs = append(replicaAddrs, r.Address)
-		}
-		testutil.PutChunkData(t, ctx, primaryClient, chunkIDs[i], fileID, payloads[i], replicaAddrs)
+		testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(pl), fileID, chunkIDs[i], payloads[i])
 		t.Logf("uploaded chunk %s → %s", chunkIDs[i], pl.Primary.Address)
 	}
-
-	time.Sleep(1 * time.Second) // let commits propagate
 
 	// ── 3. CommitFile with whole-file checksum ──
 	var allPayloads []byte
@@ -246,11 +229,7 @@ func TestFileStatusWithoutCommitFile(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	placement := createResp.Placements[0]
-	primaryClient := testutil.DialStorage(t, placement.Primary.Address)
-	testutil.PutChunkData(t, ctx, primaryClient, chunkID, fileID, payload, nil)
-
-	time.Sleep(1 * time.Second)
+	testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(createResp.Placements[0]), fileID, chunkID, payload)
 
 	getResp, err := tc.MetaC.GetFile(ctx, &pb_meta.GetFileRequest{FileId: fileID})
 
@@ -285,11 +264,7 @@ func TestFileStatusWithCommitFile(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	placement := createResp.Placements[0]
-	primaryClient := testutil.DialStorage(t, placement.Primary.Address)
-	testutil.PutChunkData(t, ctx, primaryClient, chunkID, fileID, payload, nil)
-
-	time.Sleep(1 * time.Second)
+	testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(createResp.Placements[0]), fileID, chunkID, payload)
 
 	fileHash := sha256.Sum256(payload)
 	_, err = tc.MetaC.CommitFile(ctx, &pb_meta.CommitFileRequest{
@@ -325,9 +300,11 @@ func TestFullUploadDownloadRoundTrip(t *testing.T) {
 
 	fileID := "golden-roundtrip"
 	chunkIDs := []string{"golden-ck-0", "golden-ck-1", "golden-ck-2"}
+	// Chunks 0 and 1 are full so the declared size implies three chunks.
+	const chunkSize = 64 * 1024
 	payloads := [][]byte{
-		[]byte("Golden chunk zero data."),
-		[]byte("Golden chunk one data."),
+		bytes.Repeat([]byte("0"), chunkSize),
+		bytes.Repeat([]byte("1"), chunkSize),
 		[]byte("Golden chunk two data."),
 	}
 	var totalSize int64
@@ -339,22 +316,15 @@ func TestFullUploadDownloadRoundTrip(t *testing.T) {
 		FileId:    fileID,
 		FileName:  "golden.dat",
 		FileSize:  totalSize,
-		ChunkSize: 4 * 1024 * 1024,
+		ChunkSize: chunkSize,
 		ChunkIds:  chunkIDs,
 	})
 	require.NoError(t, err)
 	require.Len(t, createResp.Placements, 3)
 
 	for i, pl := range createResp.Placements {
-		primaryClient := testutil.DialStorage(t, pl.Primary.Address)
-		var replAddrs []string
-		for _, r := range pl.Replicas {
-			replAddrs = append(replAddrs, r.Address)
-		}
-		testutil.PutChunkData(t, ctx, primaryClient, chunkIDs[i], fileID, payloads[i], replAddrs)
+		testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(pl), fileID, chunkIDs[i], payloads[i])
 	}
-
-	time.Sleep(2 * time.Second)
 
 	var allData []byte
 	for _, p := range payloads {
