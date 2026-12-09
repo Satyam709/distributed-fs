@@ -1,10 +1,6 @@
-# Metadata Node — Raft-Based Metadata Cluster
+# Metadata Node
 
-## Overview
-
-The Metadata Node is the control plane of the distributed file system. A cluster of metadata nodes uses the **Raft consensus algorithm** (hashicorp/raft) to maintain a strongly consistent, replicated state machine. The metadata cluster tracks every file, chunk placement, registered storage node, and in-flight repair job in the system.
-
-Only the Raft leader handles write operations. Followers redirect clients to the leader. All non-write reads can be served locally from the in-memory FSM.
+Metadata nodes form a Raft cluster ([hashicorp/raft](https://github.com/hashicorp/raft)) that stores every file, chunk placement, storage node and repair job. Only the leader serves client and storage-node RPCs; a follower answers with a redirect to the leader. A new leader first applies a Raft barrier, and reads and node RPCs wait for it, so no request is served from state older than what earlier leaders committed. See [architecture.md](architecture.md) for how the pieces fit together.
 
 ---
 

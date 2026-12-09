@@ -1,8 +1,8 @@
-# DFS CLI Client
+# Client and SDK
 
 ## Overview
 
-The DFS client (`dfs-cli`) is a command-line tool for interacting with the distributed file system. It handles file chunking, parallel chunk uploads through the storage nodes' `WriteChunk` pipeline (with node replacement and a write-quorum commit), parallel verified downloads, resumable uploads via local manifests, and transparent leader redirect for metadata operations. The CLI is a thin wrapper over the Go SDK in `client/dfsclient`. Built in Go using Cobra for CLI and gRPC for RPC.
+The DFS client (`dfs-cli`) is a command-line tool for interacting with the distributed file system. It handles file chunking, parallel chunk uploads through the storage nodes' `WriteChunk` pipeline (with node replacement and a write-quorum commit), parallel verified downloads, resumable uploads via local manifests, and transparent leader redirect for metadata operations. The CLI is a thin wrapper over the Go SDK in `client/dfsclient`.
 
 ---
 

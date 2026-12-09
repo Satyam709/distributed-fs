@@ -1,50 +1,8 @@
-# Configuration Guide
+# Configuration
 
-## How Components Link Together
+Metadata and storage nodes start from defaults, then read an optional JSON file named by `METADATA_CONFIG` or `STORAGE_CONFIG`, then apply environment variables, which win. The client and the console read environment variables only.
 
-```
-                                 ┌──────────────────────┐
-                                 │   Metadata Cluster    │
-                                 │   (Raft consensus)    │
-                                 │                       │
-                                 │  meta-1 :4001 :5001   │
-                                 │  meta-2 :4002 :5002   │
-                                 │  meta-3 :4003 :5003   │
-                                 └──┬──────┬──────┬──────┘
-                                    │      │      │
-                          register  │      │      │  heartbeat
-                          heartbeats│      │      │  repair results
-                                    │      │      │
-               ┌────────────────────┼──────┼──────┼────────────────┐
-               │                    ▼      ▼      ▼                │
-               │           ┌─────────────────────────┐             │
-               │           │    Storage Nodes        │             │
-               │           │                         │  WriteChunk │
-         ┌─────┴──────┐    │  storage-1 :4000        │  pipeline:  │
-         │   Client    │   │  storage-2 :4000        │  1 → 2 → 3  │
-         │             │   │  storage-3 :4000        │             │
-         │  dfs-cli    │──►│                         │             │
-         │             │   └─────────────────────────┘             │
-         └────────────┘   (client also calls metadata: CreateFile, │
-                           CommitChunk, ReplacePipelineNode, ...)  │
-```
-
-The system uses three components connected via gRPC:
-
-1. **Metadata Cluster** — storage nodes register, heartbeat and report repair results. Clients create/list/get files, get a write pipeline per chunk, replace failed pipeline nodes and commit chunks.
-2. **Storage Nodes** — clients write chunks through a chain of storage nodes (`WriteChunk`: each node stores the chunk and forwards it to the next) and download chunks from any replica. Repair copies chunks between storage nodes over the same `WriteChunk` RPC.
-3. **Client** — talks to metadata for file operations and to storage nodes for chunk operations; it commits each chunk once at least W nodes confirmed it.
-
----
-
-## Configuration Methods
-
-All components support two configuration methods (priority order):
-
-1. **JSON config file** — set via `*_CONFIG` env var pointing to a file path
-2. **Environment variables** — direct `*_PRESET` vars override specific fields
-
-Environment variables take precedence over JSON file values. Defaults are applied first.
+This page covers the settings that connect the components and the ones you are most likely to change. The full per-component tables are in [metadata.md](metadata.md), [storage.md](storage.md), [client.md](client.md) and [console.md](console.md). For how the components talk to each other, see [architecture.md](architecture.md).
 
 ---
 
