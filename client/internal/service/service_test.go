@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/satyam709/distributed-fs/client/internal/manifest"
 	"github.com/satyam709/distributed-fs/client/internal/metadataclient"
 	"github.com/satyam709/distributed-fs/client/internal/storageclient"
+	pb_storage "github.com/satyam709/distributed-fs/gen/proto/storage/v1"
 	"github.com/satyam709/distributed-fs/internal/checksum"
 )
 
@@ -29,7 +31,6 @@ func testConfig(t *testing.T) *dfsclientconfig.Config {
 		ManifestDir:          filepath.Join(t.TempDir(), "manifests"),
 		OutputDir:            filepath.Join(t.TempDir(), "downloads"),
 		RetryAttempts:        3,
-		FrameSize:            32 * 1024,
 	}
 }
 
@@ -53,18 +54,20 @@ func createTestFile(t *testing.T, size int64) (path string, data []byte) {
 type progressRecord struct {
 	ChunkIndex int
 	Total      int
+	Bytes      int64
 	Err        error
 }
 
 func newProgressCollector() (ProgressCallback, *[]progressRecord) {
 	var mu sync.Mutex
 	records := &[]progressRecord{}
-	cb := func(chunkIndex int, total int, err error) {
+	cb := func(chunkIndex int, total int, bytes int64, err error) {
 		mu.Lock()
 		defer mu.Unlock()
 		*records = append(*records, progressRecord{
 			ChunkIndex: chunkIndex,
 			Total:      total,
+			Bytes:      bytes,
 			Err:        err,
 		})
 	}
@@ -120,24 +123,41 @@ func TestUpload_HappyPath(t *testing.T) {
 		t.Errorf("CreateFile chunkIDs: got %d, want 3", len(mockMeta.CreateFileCalls[0].ChunkIDs))
 	}
 
-	// Verify CommitChunk was NOT called (storage handler commits internally)
-	if len(mockMeta.CommitChunkCalls) != 0 {
-		t.Errorf("CommitChunk called %d times, want 0 (handled by storage server)", len(mockMeta.CommitChunkCalls))
-	}
-
 	// Verify CommitFile was called once
 	if len(mockMeta.CommitFileCalls) != 1 {
 		t.Errorf("CommitFile called %d times, want 1", len(mockMeta.CommitFileCalls))
 	}
 
-	// Verify storage PutChunk was called for each chunk
-	if len(mockStorage.PutCalls) != 3 {
-		t.Errorf("PutChunk called %d times, want 3", len(mockStorage.PutCalls))
+	// Verify each chunk went through the pipeline once and was committed
+	if len(mockStorage.WriteCalls) != 3 {
+		t.Errorf("WriteChunk called %d times, want 3", len(mockStorage.WriteCalls))
+	}
+	if len(mockMeta.CommitChunkCalls) != 3 {
+		t.Errorf("CommitChunk called %d times, want 3", len(mockMeta.CommitChunkCalls))
+	}
+	// Each commit carries the chunk's file ID, its size and the confirmed
+	// chain nodes: the writer commits, never the storage node.
+	for _, c := range mockMeta.CommitChunkCalls {
+		if !slices.Contains(mockMeta.CreateFileCalls[0].ChunkIDs, c.ChunkID) {
+			t.Errorf("CommitChunk for unknown chunk %q", c.ChunkID)
+		}
+		if c.FileID != result.FileID {
+			t.Errorf("CommitChunk %s fileID: got %q, want %q", c.ChunkID, c.FileID, result.FileID)
+		}
+		if c.Size != 1024 {
+			t.Errorf("CommitChunk %s size: got %d, want 1024", c.ChunkID, c.Size)
+		}
+		if len(c.NodeIDs) != 3 {
+			t.Errorf("CommitChunk %s confirmed nodes: got %v, want the 3-node chain", c.ChunkID, c.NodeIDs)
+		}
+		if len(c.SHA256) != 32 {
+			t.Errorf("CommitChunk %s checksum: got %d bytes, want 32", c.ChunkID, len(c.SHA256))
+		}
 	}
 
-	// Verify data was actually stored
-	if len(mockStorage.Chunks) != 3 {
-		t.Errorf("stored chunks: got %d, want 3", len(mockStorage.Chunks))
+	// Verify data was stored on every node of each 3-node chain
+	if len(mockStorage.Chunks) != 9 {
+		t.Errorf("stored chunk replicas: got %d, want 9", len(mockStorage.Chunks))
 	}
 
 	// Verify progress callbacks fired
@@ -159,7 +179,7 @@ func TestUpload_HappyPath(t *testing.T) {
 	}
 }
 
-func TestUpload_EmptyFile(t *testing.T) {
+func TestUpload_EmptyFileUploadsOneEmptyChunk(t *testing.T) {
 	cfg := testConfig(t)
 	mockMeta := metadataclient.NewMockClient()
 	mockStorage := storageclient.NewMockClient()
@@ -169,9 +189,29 @@ func TestUpload_EmptyFile(t *testing.T) {
 
 	filePath, _ := createTestFile(t, 0) // Empty file
 
-	_, err := svc.Upload(context.Background(), filePath, "empty.bin", nil)
-	if err == nil {
-		t.Fatal("expected error for empty file, got nil")
+	result, err := svc.Upload(context.Background(), filePath, "empty.bin", nil)
+	if err != nil {
+		t.Fatalf("Upload of an empty file failed: %v", err)
+	}
+	if result.ChunksTotal != 1 || result.ChunksDone != 1 || result.TotalSize != 0 {
+		t.Errorf("result: got %+v, want one done chunk and size 0", result)
+	}
+
+	if len(mockStorage.WriteCalls) != 1 {
+		t.Fatalf("WriteChunk called %d times, want 1", len(mockStorage.WriteCalls))
+	}
+	h := mockStorage.WriteCalls[0].Header
+	if h.Size != 0 {
+		t.Errorf("header size: got %d, want 0", h.Size)
+	}
+	if !bytes.Equal(h.SHA256, checksum.Compute(nil)) {
+		t.Errorf("header sha256: got %x, want the sha256 of no bytes", h.SHA256)
+	}
+	if len(mockMeta.CommitChunkCalls) != 1 || mockMeta.CommitChunkCalls[0].Size != 0 {
+		t.Errorf("CommitChunk calls: got %+v, want one of size 0", mockMeta.CommitChunkCalls)
+	}
+	if len(mockMeta.CommitFileCalls) != 1 || mockMeta.CommitFileCalls[0].FileSize != 0 {
+		t.Errorf("CommitFile calls: got %+v, want one of size 0", mockMeta.CommitFileCalls)
 	}
 }
 
@@ -205,11 +245,10 @@ func TestUpload_PartialFailure_SomeChunksFail(t *testing.T) {
 	// Create a 3KB file → 3 chunks
 	filePath, _ := createTestFile(t, 3*1024)
 
-	// We need to know the chunk IDs to inject failures.
-	// Use a two-phase approach: first upload will tell us the chunk IDs via the
-	// mock's CreateFile which auto-generates placements.
-	// Instead, we'll inject failure on a specific address.
-	mockStorage.FailAddrs["storage-node-1:4000"] = true
+	// Every chunk's chain starts at storage-node-1; make it fail every write.
+	mockStorage.FailNode["storage-node-1"] = storageclient.FailSpec{
+		Code: pb_storage.WriteStatus_WRITE_STATUS_UNREACHABLE, Times: 1000,
+	}
 
 	result, err := svc.Upload(context.Background(), filePath, "test.bin", nil)
 	if err == nil {
@@ -220,10 +259,19 @@ func TestUpload_PartialFailure_SomeChunksFail(t *testing.T) {
 	if result.ChunksFailed != 3 {
 		t.Errorf("ChunksFailed: got %d, want 3", result.ChunksFailed)
 	}
+	if len(mockMeta.CommitChunkCalls) != 0 {
+		t.Errorf("CommitChunk called %d times, want 0", len(mockMeta.CommitChunkCalls))
+	}
 
-	// Manifest should still exist (not cleaned up)
-	if !mgr.Exists(result.FileID) {
-		t.Error("manifest should be preserved after failed upload")
+	// Manifest should still exist (not cleaned up), with no chunk done
+	m, err := mgr.Load(result.FileID)
+	if err != nil {
+		t.Fatalf("manifest should be preserved after failed upload: %v", err)
+	}
+	for chunkID, done := range m.ChunkStatus {
+		if done {
+			t.Errorf("chunk %s marked done without a CommitChunk", chunkID)
+		}
 	}
 }
 
@@ -241,18 +289,11 @@ func TestUpload_RetrySuccess(t *testing.T) {
 	// 1KB file → 1 chunk
 	filePath, _ := createTestFile(t, 1024)
 
-	// First call to CreateFile will give us chunk IDs. Let's pre-set a
-	// placement that we control so we can inject failures.
-	mockMeta.PlacementsByFile["retry.bin"] = []metadataclient.Placement{
-		{ChunkID: "will-be-overridden", Primary: "node-a:4000", Replicas: []string{"node-b:4000"}},
+	// The primary fails the first write; metadata offers a replacement.
+	mockStorage.FailNode["storage-node-1"] = storageclient.FailSpec{
+		Code: pb_storage.WriteStatus_WRITE_STATUS_UNREACHABLE, Times: 1,
 	}
-
-	// Make node-a fail twice then succeed
-	// Since we can't predict the chunk ID, use address failure instead
-	// and clear it after 2 attempts. For this we use PutFailChunks differently.
-	// Actually, let's just track via FailAddrs and a custom approach.
-	// Instead, let the test demonstrate that retries work by not failing anything.
-	// We'll verify the retry logic works when failures occur in the partial failure test.
+	mockMeta.ReplacementNodes = []metadataclient.Node{{ID: "storage-node-4", Addr: "storage-node-4:4000"}}
 
 	result, err := svc.Upload(context.Background(), filePath, "retry.bin", nil)
 	if err != nil {
@@ -260,6 +301,16 @@ func TestUpload_RetrySuccess(t *testing.T) {
 	}
 	if result.ChunksDone != 1 {
 		t.Errorf("ChunksDone: got %d, want 1", result.ChunksDone)
+	}
+	if len(mockStorage.WriteCalls) != 2 {
+		t.Fatalf("WriteChunk called %d times, want 2", len(mockStorage.WriteCalls))
+	}
+	if len(mockMeta.CommitChunkCalls) != 1 {
+		t.Fatalf("CommitChunk called %d times, want 1", len(mockMeta.CommitChunkCalls))
+	}
+	want := []string{"storage-node-2", "storage-node-3", "storage-node-4"}
+	if got := mockMeta.CommitChunkCalls[0].NodeIDs; !slices.Equal(got, want) {
+		t.Errorf("committed nodes: got %v, want %v", got, want)
 	}
 }
 
@@ -340,17 +391,23 @@ func TestUpload_DataIntegrity(t *testing.T) {
 		t.Fatalf("Upload failed: %v", err)
 	}
 
-	// Verify that stored data matches original file data
+	// Verify that stored data matches original file data, on every node
+	if len(mockStorage.WriteCalls) != result.ChunksTotal {
+		t.Fatalf("WriteChunk called %d times, want %d", len(mockStorage.WriteCalls), result.ChunksTotal)
+	}
 	var reassembled []byte
-	for i := 0; i < result.ChunksTotal; i++ {
-		// Find the PutCall for this chunk index
-		for _, call := range mockStorage.PutCalls {
-			if call.ChunkIndex == i {
-				key := call.Addr + ":" + call.ChunkID
-				data := mockStorage.Chunks[key]
-				reassembled = append(reassembled, data...)
-				break
+	for _, chunkID := range mockMeta.CreateFileCalls[0].ChunkIDs {
+		for _, call := range mockStorage.WriteCalls {
+			if call.Header.ChunkID != chunkID {
+				continue
 			}
+			first := mockStorage.Chunks[call.Chain[0].Addr+":"+chunkID]
+			for _, n := range call.Chain[1:] {
+				if !bytes.Equal(mockStorage.Chunks[n.Addr+":"+chunkID], first) {
+					t.Errorf("chunk %s differs on %s", chunkID, n.ID)
+				}
+			}
+			reassembled = append(reassembled, first...)
 		}
 	}
 
@@ -369,23 +426,26 @@ func TestUpload_ChecksumComputed(t *testing.T) {
 
 	svc := NewUploadService(cfg, mockMeta, mockStorage, mgr)
 
-	filePath, _ := createTestFile(t, 1024) // 1 chunk
+	filePath, data := createTestFile(t, 1024) // 1 chunk
 
 	_, err := svc.Upload(context.Background(), filePath, "checksum.bin", nil)
 	if err != nil {
 		t.Fatalf("Upload failed: %v", err)
 	}
 
-	// Verify checksum was passed to PutChunk
-	if len(mockStorage.PutCalls) != 1 {
-		t.Fatalf("expected 1 PutCall, got %d", len(mockStorage.PutCalls))
+	// Verify the chunk's SHA-256 travels in the header and the commit
+	if len(mockStorage.WriteCalls) != 1 {
+		t.Fatalf("expected 1 WriteCall, got %d", len(mockStorage.WriteCalls))
 	}
-	if len(mockStorage.PutCalls[0].Checksum) == 0 {
-		t.Error("PutChunk should receive a checksum")
+	want := checksum.Compute(data)
+	if got := mockStorage.WriteCalls[0].Header.SHA256; !bytes.Equal(got, want) {
+		t.Errorf("header sha256: got %x, want %x", got, want)
 	}
-	// Checksum should be 32 bytes (raw SHA-256)
-	if len(mockStorage.PutCalls[0].Checksum) != 32 {
-		t.Errorf("checksum should be 32 bytes, got %d", len(mockStorage.PutCalls[0].Checksum))
+	if len(mockMeta.CommitChunkCalls) != 1 {
+		t.Fatalf("expected 1 CommitChunk, got %d", len(mockMeta.CommitChunkCalls))
+	}
+	if got := mockMeta.CommitChunkCalls[0].SHA256; !bytes.Equal(got, want) {
+		t.Errorf("commit checksum: got %x, want %x", got, want)
 	}
 }
 
@@ -408,9 +468,9 @@ func setupMockFileForDownload(
 	fileID := "dl-file-001"
 	totalSize := int64(len(data))
 
-	// Compute chunk count
+	// Compute chunk count. An empty file is one empty chunk, as uploaded.
 	numChunks := int(totalSize / chunkSize)
-	if totalSize%chunkSize != 0 {
+	if totalSize%chunkSize != 0 || totalSize == 0 {
 		numChunks++
 	}
 
@@ -653,6 +713,109 @@ func TestDownload_LargerFile_MultipleChunks(t *testing.T) {
 	}
 }
 
+func TestDownload_FailureKeepsExistingFile(t *testing.T) {
+	cfg := testConfig(t)
+	mockMeta := metadataclient.NewMockClient()
+	mockStorage := storageclient.NewMockClient()
+
+	svc := NewDownloadService(cfg, mockMeta, mockStorage)
+
+	setupMockFileForDownload(t, mockMeta, mockStorage, "keep.bin", make([]byte, 3*1024), 1024)
+	mockStorage.FailAddrs["node-a:4000"] = true
+	mockStorage.FailAddrs["node-b:4000"] = true
+
+	dir := t.TempDir()
+	outputPath := filepath.Join(dir, "keep.bin")
+	if err := os.WriteFile(outputPath, []byte("old"), 0644); err != nil {
+		t.Fatalf("failed to write existing file: %v", err)
+	}
+
+	if _, err := svc.Download(context.Background(), "keep.bin", outputPath, nil); err == nil {
+		t.Fatal("expected error when all replicas fail, got nil")
+	}
+
+	got, err := os.ReadFile(outputPath)
+	if err != nil {
+		t.Fatalf("existing file gone after failed download: %v", err)
+	}
+	if string(got) != "old" {
+		t.Errorf("existing file: got %q, want %q", got, "old")
+	}
+	temps, err := filepath.Glob(filepath.Join(dir, ".*.dfs-*"))
+	if err != nil {
+		t.Fatalf("glob: %v", err)
+	}
+	if len(temps) != 0 {
+		t.Errorf("temp files left behind: %v", temps)
+	}
+}
+
+func TestDownload_EmptyFile(t *testing.T) {
+	cfg := testConfig(t)
+	mockMeta := metadataclient.NewMockClient()
+	mockStorage := storageclient.NewMockClient()
+
+	svc := NewDownloadService(cfg, mockMeta, mockStorage)
+
+	setupMockFileForDownload(t, mockMeta, mockStorage, "empty.bin", nil, 1024)
+
+	outputPath := filepath.Join(t.TempDir(), "empty.bin")
+	result, err := svc.Download(context.Background(), "empty.bin", outputPath, nil)
+	if err != nil {
+		t.Fatalf("Download failed: %v", err)
+	}
+	if result.TotalSize != 0 {
+		t.Errorf("TotalSize: got %d, want 0", result.TotalSize)
+	}
+
+	info, err := os.Stat(outputPath)
+	if err != nil {
+		t.Fatalf("output file missing: %v", err)
+	}
+	if info.Size() != 0 {
+		t.Errorf("output size: got %d, want 0", info.Size())
+	}
+}
+
+func TestResolveOutputPath(t *testing.T) {
+	existingDir := t.TempDir()
+
+	tests := []struct {
+		name      string
+		outputDir string
+		out       string
+		want      string
+	}{
+		{
+			name:      "empty out joins output dir and base name",
+			outputDir: "downloads",
+			out:       "",
+			want:      filepath.Join("downloads", "c.txt"),
+		},
+		{
+			name:      "existing directory gets base name",
+			outputDir: "downloads",
+			out:       existingDir,
+			want:      filepath.Join(existingDir, "c.txt"),
+		},
+		{
+			name:      "file path is used as is",
+			outputDir: "downloads",
+			out:       filepath.Join(existingDir, "renamed.txt"),
+			want:      filepath.Join(existingDir, "renamed.txt"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ResolveOutputPath(tt.outputDir, "a/b/c.txt", tt.out); got != tt.want {
+				t.Errorf("ResolveOutputPath(%q, %q, %q): got %q, want %q",
+					tt.outputDir, "a/b/c.txt", tt.out, got, tt.want)
+			}
+		})
+	}
+}
+
 // =======================================================================
 // LIST TESTS
 // =======================================================================
@@ -726,7 +889,10 @@ func TestListFiles_PrefixFilter(t *testing.T) {
 		t.Fatalf("ListFiles failed: %v", err)
 	}
 	if len(files) != 2 {
-		t.Errorf("expected 2 files with prefix 'report', got %d", len(files))
+		t.Fatalf("expected 2 files with prefix 'report', got %d", len(files))
+	}
+	if files[0].FileName != "report-v2.pdf" || files[1].FileName != "report.pdf" {
+		t.Errorf("expected files sorted by name, got %q, %q", files[0].FileName, files[1].FileName)
 	}
 }
 
@@ -764,8 +930,8 @@ func TestUploadThenDownload_EndToEnd(t *testing.T) {
 		t.Fatalf("Upload failed: %v", err)
 	}
 
-	// Now set up metadata for download by populating chunks from the upload's
-	// CommitChunk calls and storage mock data
+	// Now set up metadata for download by populating chunks from the
+	// storage mock's WriteChunk calls
 	fileID := ""
 	for fid, fi := range mockMeta.Files {
 		if fi.FileName == "e2e.bin" {
@@ -777,14 +943,18 @@ func TestUploadThenDownload_EndToEnd(t *testing.T) {
 		t.Fatal("file not found in mock metadata after upload")
 	}
 
-	// Populate chunk info in mock metadata from PutChunk calls
+	// Populate chunk info in mock metadata from WriteChunk calls
 	fi := mockMeta.Files[fileID]
 	for i, chunkID := range fi.ChunkIDs {
-		// Find the matching PutCall
+		// Find the matching WriteCall
 		var chunkChecksum []byte
-		for _, pc := range mockStorage.PutCalls {
-			if pc.ChunkID == chunkID {
-				chunkChecksum = pc.Checksum
+		var replicas []string
+		for _, wc := range mockStorage.WriteCalls {
+			if wc.Header.ChunkID == chunkID {
+				chunkChecksum = wc.Header.SHA256
+				for _, n := range wc.Chain {
+					replicas = append(replicas, n.Addr)
+				}
 				break
 			}
 		}
@@ -800,7 +970,7 @@ func TestUploadThenDownload_EndToEnd(t *testing.T) {
 			ChunkIndex: i,
 			Size:       chunkSize,
 			Checksum:   chunkChecksum,
-			Replicas:   []string{"storage-node-1:4000"},
+			Replicas:   replicas,
 		}
 	}
 

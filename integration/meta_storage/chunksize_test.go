@@ -35,23 +35,22 @@ func TestChunkSizePersisted(t *testing.T) {
 	fileID := "chunksize-persist-file"
 	chunkID := "chunksize-persist-chunk"
 	var chunkSize int64 = 4 * 1024 * 1024 // 4 MB
+	payload := []byte("chunks")
 
 	createResp, err := tc.MetaC.CreateFile(ctx, &pb_meta.CreateFileRequest{
 		FileId:    fileID,
 		FileName:  "chunksize-test.dat",
-		FileSize:  10 * 1024 * 1024, // 10 MB file
+		FileSize:  int64(len(payload)),
 		ChunkSize: chunkSize,
 		ChunkIds:  []string{chunkID},
 	})
 	require.NoError(t, err, "CreateFile should succeed")
 
-	primaryClient := testutil.DialStorage(t, createResp.Placements[0].Primary.Address)
-	testutil.PutChunkData(t, ctx, primaryClient, chunkID, fileID, []byte("chunks"), nil)
-	time.Sleep(500 * time.Millisecond)
+	testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(createResp.Placements[0]), fileID, chunkID, payload)
 
 	_, err = tc.MetaC.CommitFile(ctx, &pb_meta.CommitFileRequest{
 		FileId:   fileID,
-		FileSize: 10 * 1024 * 1024,
+		FileSize: int64(len(payload)),
 	})
 	require.NoError(t, err)
 
@@ -81,23 +80,22 @@ func TestChunkSizePersistedDifferentValues(t *testing.T) {
 		{"cs-diff-file-16mb", 16 * 1024 * 1024}, // 16 MB
 	}
 
+	payload := []byte("chunks")
 	for _, tt := range tests {
 		createResp, err := tc.MetaC.CreateFile(ctx, &pb_meta.CreateFileRequest{
 			FileId:    tt.fileID,
 			FileName:  tt.fileID + ".dat",
-			FileSize:  100 * 1024 * 1024, // 100 MB
+			FileSize:  int64(len(payload)),
 			ChunkSize: tt.chunkSize,
 			ChunkIds:  []string{tt.fileID + "-chunk-0"},
 		})
 		require.NoError(t, err, "CreateFile(%s) should succeed", tt.fileID)
 
-		primaryClient := testutil.DialStorage(t, createResp.Placements[0].Primary.Address)
-		testutil.PutChunkData(t, ctx, primaryClient, tt.fileID+"-chunk-0", tt.fileID, []byte("chunks"), nil)
-		time.Sleep(500 * time.Millisecond)
+		testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(createResp.Placements[0]), tt.fileID, tt.fileID+"-chunk-0", payload)
 
 		_, err = tc.MetaC.CommitFile(ctx, &pb_meta.CommitFileRequest{
 			FileId:   tt.fileID,
-			FileSize: 100 * 1024 * 1024,
+			FileSize: int64(len(payload)),
 		})
 		require.NoError(t, err)
 	}
@@ -121,23 +119,22 @@ func TestChunkSizeInListFiles(t *testing.T) {
 
 	fileID := "cs-list-file"
 	var chunkSize int64 = 2 * 1024 * 1024 // 2 MB
+	payload := []byte("cs-list")
 
 	createResp, err := tc.MetaC.CreateFile(ctx, &pb_meta.CreateFileRequest{
 		FileId:    fileID,
 		FileName:  "cs-list-test.dat",
-		FileSize:  20 * 1024 * 1024,
+		FileSize:  int64(len(payload)),
 		ChunkSize: chunkSize,
 		ChunkIds:  []string{fileID + "-chunk-0"},
 	})
 	require.NoError(t, err)
 
-	primaryClient := testutil.DialStorage(t, createResp.Placements[0].Primary.Address)
-	testutil.PutChunkData(t, ctx, primaryClient, fileID+"-chunk-0", fileID, []byte("cs-list"), nil)
-	time.Sleep(500 * time.Millisecond)
+	testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(createResp.Placements[0]), fileID, fileID+"-chunk-0", payload)
 
 	_, err = tc.MetaC.CommitFile(ctx, &pb_meta.CommitFileRequest{
 		FileId:   fileID,
-		FileSize: 20 * 1024 * 1024,
+		FileSize: int64(len(payload)),
 	})
 	require.NoError(t, err)
 
@@ -180,9 +177,10 @@ func TestMultiChunkDownloadOffsetCorrectness(t *testing.T) {
 	}
 	// Use a valid chunk size (minimum 64KB) — the actual payload per chunk
 	// is small (10 bytes) but the chunk_size metadata must still be persisted
-	// correctly for offset computation during download.
+	// correctly for offset computation during download. The declared size
+	// must imply three chunks, so it spans two full chunks plus a tail.
 	var chunkSize int64 = 64 * 1024 // 64 KB — minimum valid size
-	var totalSize int64 = 30
+	var totalSize = 2*chunkSize + 10
 
 	// ── 1. CreateFile with chunk_size = 64KB ──
 	createResp, err := tc.MetaC.CreateFile(ctx, &pb_meta.CreateFileRequest{
@@ -197,15 +195,8 @@ func TestMultiChunkDownloadOffsetCorrectness(t *testing.T) {
 
 	// ── 2. Upload each chunk ──
 	for i, pl := range createResp.Placements {
-		primaryClient := testutil.DialStorage(t, pl.Primary.Address)
-		var replicaAddrs []string
-		for _, r := range pl.Replicas {
-			replicaAddrs = append(replicaAddrs, r.Address)
-		}
-		testutil.PutChunkData(t, ctx, primaryClient, chunkIDs[i], fileID, payloads[i], replicaAddrs)
+		testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(pl), fileID, chunkIDs[i], payloads[i])
 	}
-
-	time.Sleep(1 * time.Second) // let commits propagate
 
 	// ── 2.5 Commit the file ──
 	_, err = tc.MetaC.CommitFile(ctx, &pb_meta.CommitFileRequest{
@@ -327,7 +318,7 @@ func TestCreateFileAcceptsValidChunkSizeRange(t *testing.T) {
 			_, err := tc.MetaC.CreateFile(ctx, &pb_meta.CreateFileRequest{
 				FileId:    tt.fileID,
 				FileName:  tt.fileID + ".dat",
-				FileSize:  100 * 1024 * 1024,
+				FileSize:  tt.chunkSize, // exactly one full chunk
 				ChunkSize: tt.chunkSize,
 				ChunkIds:  []string{tt.fileID + "-chunk-0"},
 			})

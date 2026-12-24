@@ -2,16 +2,20 @@
 // nodes. Business logic depends on the Client interface, not on gRPC stubs.
 package storageclient
 
-import "context"
+import (
+	"context"
+
+	"github.com/satyam709/distributed-fs/internal/pipeline"
+)
 
 // Client defines storage node operations.
-// The addr parameter is passed per-call — the implementation manages
-// connection pooling internally.
+// Node addresses are passed per call; the implementation pools connections.
 type Client interface {
-	// PutChunk uploads a chunk to a storage node. The implementation handles
-	// framing (splitting data into 32KB frames) and streaming.
-	// replicateTo contains addresses of nodes the primary should replicate to.
-	PutChunk(ctx context.Context, addr string, chunkID, fileID string, chunkIndex int, data []byte, checksum []byte, replicateTo []string) error
+	// WriteChunk writes one chunk through chain over the WriteChunk
+	// pipeline. The error is non-nil only when ctx is done or the write
+	// cannot start locally (such as an invalid chain); every remote failure
+	// is reported in the Result.
+	WriteChunk(ctx context.Context, chain []pipeline.Node, h pipeline.Header, data []byte) (pipeline.Result, error)
 
 	// GetChunk downloads a chunk from a storage node. The implementation
 	// handles stream frame assembly.

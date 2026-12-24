@@ -12,15 +12,16 @@ import (
 )
 
 // StorageMetadataClientInterface is the subset of MetadataServiceClient
-// used by storage nodes (registration, heartbeat, repair reporting, chunk
-// commit). Both the production LeaderAwareClient-backed implementation
+// used by storage nodes (registration, heartbeat, repair reporting,
+// corruption reporting). Storage nodes never commit chunks: the writer does.
+// Both the production LeaderAwareClient-backed implementation
 // and the in-memory MockMetaForNode satisfy this interface.
 type StorageMetadataClientInterface interface {
 	RegisterNode(ctx context.Context, in *pb_meta.RegisterNodeRequest, opts ...grpc.CallOption) (*pb_meta.RegisterNodeResponse, error)
 	DeregisterNode(ctx context.Context, in *pb_meta.DeregisterNodeRequest, opts ...grpc.CallOption) (*pb_meta.DeregisterNodeResponse, error)
 	Heartbeat(ctx context.Context, in *pb_meta.HeartbeatRequest, opts ...grpc.CallOption) (*pb_meta.HeartbeatResponse, error)
 	ReportRepairResult(ctx context.Context, in *pb_meta.ReportRepairResultRequest, opts ...grpc.CallOption) (*pb_meta.ReportRepairResultResponse, error)
-	CommitChunk(ctx context.Context, in *pb_meta.CommitChunkRequest, opts ...grpc.CallOption) (*pb_meta.CommitChunkResponse, error)
+	ReportCorruption(ctx context.Context, in *pb_meta.ReportCorruptionRequest, opts ...grpc.CallOption) (*pb_meta.ReportCorruptionResponse, error)
 	Close() error
 }
 
@@ -36,12 +37,13 @@ type StorageMetadataClient struct {
 
 // NewMetadataClient creates a metadata client that connects to the first
 // reachable address from seedAddrs. Redirects are followed transparently;
-// connectivity failures are retried according to the retry policy.
-func NewMetadataClient(seedAddrs []string, rp retry.Policy, timeout time.Duration) (*StorageMetadataClient, error) {
+// connectivity failures are retried according to the retry policy. opts are
+// added to every connection it dials (tests use them to inject faults).
+func NewMetadataClient(seedAddrs []string, rp retry.Policy, timeout time.Duration, opts ...grpc.DialOption) (*StorageMetadataClient, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	lc, err := leaderclient.New(ctx, seedAddrs, rp)
+	lc, err := leaderclient.New(ctx, seedAddrs, rp, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("new metadata client: %w", err)
 	}
@@ -60,7 +62,7 @@ func (m *StorageMetadataClient) RegisterNode(ctx context.Context, in *pb_meta.Re
 	return m.metaClient.RegisterNode(ctx, in, opts...)
 }
 
-// DeregisterNode marks a storage node as draining for graceful shutdown.
+// DeregisterNode marks a storage node as draining (an explicit admin drain).
 func (m *StorageMetadataClient) DeregisterNode(ctx context.Context, in *pb_meta.DeregisterNodeRequest, opts ...grpc.CallOption) (*pb_meta.DeregisterNodeResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, m.timeout)
 	defer cancel()
@@ -83,11 +85,12 @@ func (m *StorageMetadataClient) ReportRepairResult(ctx context.Context, in *pb_m
 	return m.metaClient.ReportRepairResult(ctx, in, opts...)
 }
 
-// CommitChunk confirms that a chunk was stored and replicated successfully.
-func (m *StorageMetadataClient) CommitChunk(ctx context.Context, in *pb_meta.CommitChunkRequest, opts ...grpc.CallOption) (*pb_meta.CommitChunkResponse, error) {
+// ReportCorruption tells the metadata service that this node's replica of a
+// chunk is corrupt, so it is evicted and re-replicated.
+func (m *StorageMetadataClient) ReportCorruption(ctx context.Context, in *pb_meta.ReportCorruptionRequest, opts ...grpc.CallOption) (*pb_meta.ReportCorruptionResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, m.timeout)
 	defer cancel()
-	return m.metaClient.CommitChunk(ctx, in, opts...)
+	return m.metaClient.ReportCorruption(ctx, in, opts...)
 }
 
 func (m *StorageMetadataClient) Close() error {
@@ -117,8 +120,8 @@ func (m *MockMetaForNode) ReportRepairResult(ctx context.Context, in *pb_meta.Re
 	return &pb_meta.ReportRepairResultResponse{}, nil
 }
 
-func (m *MockMetaForNode) CommitChunk(ctx context.Context, in *pb_meta.CommitChunkRequest, opts ...grpc.CallOption) (*pb_meta.CommitChunkResponse, error) {
-	return &pb_meta.CommitChunkResponse{}, nil
+func (m *MockMetaForNode) ReportCorruption(ctx context.Context, in *pb_meta.ReportCorruptionRequest, opts ...grpc.CallOption) (*pb_meta.ReportCorruptionResponse, error) {
+	return &pb_meta.ReportCorruptionResponse{}, nil
 }
 
 func (m *MockMetaForNode) Close() error {

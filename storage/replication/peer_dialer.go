@@ -1,4 +1,5 @@
-// Package replication implements P2P chunk replication for the storage node.
+// Package replication implements chunk repair and peer connections for the
+// storage node.
 //
 // PeerDialer manages a pool of gRPC connections to peer storage nodes.
 // Connections are cached, health-checked on reuse, and guarded by an RWMutex

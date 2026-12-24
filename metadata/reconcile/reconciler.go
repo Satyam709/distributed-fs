@@ -1,308 +1,268 @@
-// Package reconcile implements the Reconciler component which handles
-// storage-node restarts by comparing the node's reported chunk inventory
-// against the canonical replica list in the metadata FSM.
+// Package reconcile applies storage-node block reports to the metadata FSM.
+//
+// A storage node reports the chunks it holds: incrementally on its
+// heartbeats (chunks stored and removed since the last report) and in full
+// on registration, periodically, and when the leader asks for it. The
+// Reconciler compares each report with the FSM's replica lists, proposes
+// the corrections, and returns the chunks the node should delete; the
+// caller sends those back on the heartbeat response.
 package reconcile
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
-	"io"
-	"log/slog"
-	"sync"
+	"slices"
 	"time"
 
-	pb_storage "github.com/satyam709/distributed-fs/gen/proto/storage/v1"
 	"github.com/satyam709/distributed-fs/internal/logging"
 	"github.com/satyam709/distributed-fs/metadata/fsm"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
+	"github.com/satyam709/distributed-fs/metadata/watcher"
 )
 
-// CommandProposer is the subset of Raft operations the reconciler needs.
-type CommandProposer interface {
-	Propose(cmd fsm.MetadataCommand) error
+// Scheduler queues repairs for chunks a report shows to be
+// under-replicated. RequestRepair must not block: the reconciler runs
+// inside the heartbeat and register RPC handlers.
+type Scheduler interface {
+	RequestRepair(chunkID string)
 }
 
-// RepairTriggerer is satisfied by the RepairScheduler (or a mock).
-type RepairTriggerer interface {
-	ScheduleRepairForChunk(chunkID string)
-}
-
-// FSMReader provides read-only access to the FSM state needed for reconciliation.
-type FSMReader interface {
-	GetNode(nodeID string) (*fsm.NodeEntry, error)
-	GetChunksByNode(nodeID string) ([]string, error)
-	GetChunkLocations(chunkID string) ([]fsm.NodeEntry, error)
-}
-
-// StorageClient is the thin gRPC client used to send eviction instructions
-// to storage nodes. This is the only place metadata opens connections to
-// storage nodes.
-type StorageClient interface {
-	DeleteChunk(ctx context.Context, addr, chunkID string) error
-}
-
-// Reconciler compares a node's reported chunk inventory against the
-// canonical FSM state and resolves discrepancies.
+// Reconciler applies block reports. It keeps no state of its own and is
+// safe for concurrent use; it should only be called on the leader.
 type Reconciler struct {
-	fsm               FSMReader
-	proposer          CommandProposer
-	repairer          RepairTriggerer
-	storageClient     StorageClient
-	reconcileDelay    time.Duration
-	replicationFactor int
-	logger            *logging.CLogger
-
-	mu     sync.Mutex
-	timers map[string]*time.Timer
+	fsm       *fsm.MetadataFSM
+	proposer  watcher.Proposer
+	scheduler Scheduler
+	rf        int
+	logger    *logging.CLogger
 }
 
-// NewReconciler constructs a Reconciler. delay is the time to wait after
-// node registration before running reconciliation. rf is the target
-// replication factor; if <= 0 it defaults to 3.
-func NewReconciler(
-	fsm FSMReader,
-	proposer CommandProposer,
-	repairer RepairTriggerer,
-	storageClient StorageClient,
-	delay time.Duration,
-	rf int,
-) (*Reconciler, error) {
-	if rf <= 0 {
-		return nil, errors.New("NewReconciler: replication factor invalid")
-	}
+// NewReconciler returns a Reconciler that reads f, proposes corrections
+// through p, queues repairs on s, and keeps chunks at replication factor rf.
+func NewReconciler(f *fsm.MetadataFSM, p watcher.Proposer, s Scheduler, rf int) *Reconciler {
 	return &Reconciler{
-		fsm:               fsm,
-		proposer:          proposer,
-		repairer:          repairer,
-		storageClient:     storageClient,
-		reconcileDelay:    delay,
-		replicationFactor: rf,
-		logger:            logging.NewCLogger().With(slog.String("component", "Reconciler")),
-		timers:            make(map[string]*time.Timer),
-	}, nil
+		fsm:       f,
+		proposer:  p,
+		scheduler: s,
+		rf:        rf,
+		logger:    logging.NewCLogger().With("component", "Reconciler"),
+	}
 }
 
-// Schedule starts a delayed reconciliation for the given node. If a timer
-// for this node already exists it is stopped and replaced. The chunk list
-// is captured at call time (the node reports its inventory during
-// RegisterNode).
-func (r *Reconciler) Schedule(nodeID string, reportedChunks []string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if old, ok := r.timers[nodeID]; ok {
-		stopped := old.Stop()
-		if stopped {
-			r.logger.Debug("cancelled previous reconciliation timer", slog.String("nodeID", nodeID))
+// ApplyIncremental applies an incremental block report: nodeID stored the
+// added chunks and removed the removed ones since its last report. A chunk
+// in both lists counts as removed. It returns the sorted IDs of the chunks
+// the node should delete.
+func (r *Reconciler) ApplyIncremental(nodeID string, added, removed []string) (deletes []string) {
+	node, ok := r.node(nodeID)
+	if !ok {
+		return nil
+	}
+	removed = sortedUnique(removed)
+	for _, id := range removed {
+		chunk, err := r.fsm.GetChunk(id)
+		if err != nil || !slices.Contains(chunk.Replicas, nodeID) {
+			continue
+		}
+		r.evictMissing(nodeID, chunk, "node reported the chunk removed")
+	}
+	for _, id := range sortedUnique(added) {
+		if _, gone := slices.BinarySearch(removed, id); gone {
+			continue
+		}
+		if r.shouldDelete(node, id) {
+			deletes = append(deletes, id)
 		}
 	}
-
-	reported := make([]string, len(reportedChunks))
-	copy(reported, reportedChunks)
-
-	r.timers[nodeID] = time.AfterFunc(r.reconcileDelay, func() {
-		r.ReconcileNode(nodeID, reported)
-
-		r.mu.Lock()
-		delete(r.timers, nodeID)
-		r.mu.Unlock()
-	})
-
-	r.logger.Info("scheduled reconciliation", slog.String("nodeID", nodeID), slog.Duration("delay", r.reconcileDelay))
+	return deletes
 }
 
-// Cancel stops any pending reconciliation timer for the node.
-func (r *Reconciler) Cancel(nodeID string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if old, ok := r.timers[nodeID]; ok {
-		old.Stop()
-		delete(r.timers, nodeID)
-		r.logger.Debug("cancelled reconciliation timer", slog.String("nodeID", nodeID))
+// ApplyFull applies a full block report: all lists every chunk nodeID held
+// at reportTime. Each reported chunk is handled as an added one. Each chunk
+// the FSM lists on the node but the report lacks is evicted, provided it was
+// committed before reportTime: one committed later may have been stored
+// after the report was taken. It returns the sorted IDs of the chunks the
+// node should delete.
+func (r *Reconciler) ApplyFull(nodeID string, all []string, reportTime time.Time) (deletes []string) {
+	node, ok := r.node(nodeID)
+	if !ok {
+		return nil
 	}
+	reported := sortedUnique(all)
+	listed, err := r.fsm.GetChunksByNode(nodeID)
+	if err != nil {
+		r.logger.Error("cannot list the node's chunks", err, "nodeID", nodeID)
+	}
+	for _, id := range listed {
+		if _, found := slices.BinarySearch(reported, id); found {
+			continue
+		}
+		chunk, err := r.fsm.GetChunk(id)
+		if err != nil || !chunk.CommittedAt.Before(reportTime) {
+			continue
+		}
+		r.evictMissing(nodeID, chunk, "chunk missing from full block report")
+	}
+	for _, id := range reported {
+		if r.shouldDelete(node, id) {
+			deletes = append(deletes, id)
+		}
+	}
+	return deletes
 }
 
-// ReconcileNode compares the node's reported inventory against the
-// canonical FSM state and resolves discrepancies.
+// verdict is what the rules say to do with a copy a node reports holding.
+type verdict int
+
+const (
+	keepCopy    verdict = iota // leave it as it is
+	deleteCopy                 // the node should delete it
+	listCopy                   // list it as a replica of the chunk
+	recoverCopy                // list it and return the lost chunk to complete
+)
+
+// judge applies the rules for a copy of chunkID that node reports holding,
+// without changing anything. When a read fails the copy is kept; a later
+// report judges it again.
 //
-// Two cases:
-//  1. Node has chunk but FSM does not expect it there → stale replica.
-//     Evict from FSM and send DeleteChunk RPC to node.
-//  2. FSM expects chunk on node but node does not have it → missing replica.
-//     Evict from FSM (cleans stale record) and schedule repair if now
-//     under-replicated.
-func (r *Reconciler) ReconcileNode(nodeID string, reportedChunks []string) {
-	r.logger.Info("starting reconciliation", slog.String("nodeID", nodeID), slog.Int("reportedChunks", len(reportedChunks)))
-
-	node, err := r.fsm.GetNode(nodeID)
+//   - Unknown (an orphan, e.g. of a purged file) or deleting: delete.
+//   - Allocated: keep; an upload is in flight and its commit lists the node.
+//   - Lost: recover, if node is a valid repair source.
+//   - Complete and listed on node, or without a checksum: keep.
+//   - Complete and not listed: delete only a surplus copy, one whose
+//     chunk's alive replicas alone meet the replication factor (suspect
+//     ones may yet die). List it when node is alive and the chunk is below
+//     its replication factor, e.g. after a revived node's replicas were
+//     evicted. Otherwise keep it unlisted, e.g. on a draining node.
+func (r *Reconciler) judge(node fsm.NodeEntry, chunkID string) verdict {
+	chunk, err := r.fsm.GetChunk(chunkID)
+	if errors.Is(err, fsm.ErrChunkNotFound) {
+		return deleteCopy
+	}
 	if err != nil {
-		r.logger.Warn("reconciliation aborted: node not found in FSM", slog.String("nodeID", nodeID))
-		return
+		r.logger.Warn("cannot read reported chunk", "chunkID", chunkID, "err", err)
+		return keepCopy
 	}
-
-	expectedChunks, err := r.fsm.GetChunksByNode(nodeID)
-	if err != nil {
-		r.logger.Warn("reconciliation aborted: cannot read expected chunks", slog.String("nodeID", nodeID), slog.Any("err", err))
-		return
-	}
-
-	reportedSet := make(map[string]struct{}, len(reportedChunks))
-	for _, cid := range reportedChunks {
-		reportedSet[cid] = struct{}{}
-	}
-
-	expectedSet := make(map[string]struct{}, len(expectedChunks))
-	for _, cid := range expectedChunks {
-		expectedSet[cid] = struct{}{}
-	}
-
-	// Case 1: stale replicas — node has them, FSM does not expect them.
-	for _, cid := range reportedChunks {
-		if _, expected := expectedSet[cid]; expected {
-			continue
+	switch chunk.Status {
+	case fsm.ChunkStatusDeleting:
+		return deleteCopy
+	case fsm.ChunkStatusLost:
+		if node.Status.IsSource() {
+			return recoverCopy
 		}
-		r.evictStaleReplica(nodeID, node.Address, cid)
-	}
-
-	// Case 2: missing replicas — FSM expects them, node does not have them.
-	for _, cid := range expectedChunks {
-		if _, reported := reportedSet[cid]; reported {
-			continue
+		return keepCopy
+	case fsm.ChunkStatusComplete:
+		if len(chunk.Checksum) == 0 {
+			return keepCopy
 		}
-		r.handleMissingReplica(nodeID, cid)
-	}
-
-	r.logger.Info("reconciliation complete", slog.String("nodeID", nodeID))
-}
-
-// evictStaleReplica removes a chunk from the FSM's replica list for this
-// node and instructs the storage node to delete it.
-func (r *Reconciler) evictStaleReplica(nodeID, nodeAddr, chunkID string) {
-	r.logger.Info("evicting stale replica", slog.String("chunkID", chunkID), slog.String("nodeID", nodeID))
-
-	// Propose eviction. If the chunk is unknown to the FSM (common for
-	// stale replicas) the proposal will fail — we still send the DeleteChunk
-	// RPC to clean up the storage node.
-	if err := r.proposeEvictChunk(chunkID, nodeID, "stale replica during reconciliation"); err != nil {
-		r.logger.Warn("FSM eviction failed for stale replica (chunk may not be known to FSM)", slog.String("chunkID", chunkID), slog.String("nodeID", nodeID), slog.Any("err", err))
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	if err := r.storageClient.DeleteChunk(ctx, nodeAddr, chunkID); err != nil {
-		r.logger.Error("DeleteChunk RPC failed for stale replica", err, slog.String("chunkID", chunkID), slog.String("nodeAddr", nodeAddr))
-		// We do not return here — the FSM eviction is already proposed and
-		// the RPC failure is logged. A subsequent reconciliation or repair
-		// will clean up if needed.
+		// The listing and the counts come from one consistent read, so a
+		// copy listed meanwhile is never counted toward its own surplus.
+		view, err := r.fsm.ReplicaView(chunkID)
+		switch {
+		case err != nil, slices.Contains(view.Replicas, node.NodeID):
+			return keepCopy
+		case view.Alive >= r.rf:
+			return deleteCopy
+		case node.Status == fsm.NodeStatusAlive && view.Durable < r.rf:
+			return listCopy
+		default:
+			return keepCopy
+		}
+	default:
+		return keepCopy
 	}
 }
 
-// handleMissingReplica removes the stale FSM record for a chunk on this
-// node and schedules repair if the chunk becomes under-replicated.
-func (r *Reconciler) handleMissingReplica(nodeID, chunkID string) {
-	r.logger.Info("handling missing replica", slog.String("chunkID", chunkID), slog.String("nodeID", nodeID))
-
-	if err := r.proposeEvictChunk(chunkID, nodeID, "missing replica during reconciliation"); err != nil {
-		r.logger.Error("failed to propose eviction for missing replica", err, slog.String("chunkID", chunkID), slog.String("nodeID", nodeID))
-		return
+// shouldDelete judges node's copy of chunkID, carries out the verdict, and
+// reports whether the node should delete the copy.
+func (r *Reconciler) shouldDelete(node fsm.NodeEntry, chunkID string) bool {
+	switch r.judge(node, chunkID) {
+	case deleteCopy:
+		return true
+	case listCopy:
+		r.adoptCopy(node.NodeID, chunkID)
+	case recoverCopy:
+		r.recoverLost(node.NodeID, chunkID)
 	}
-
-	liveReplicas, err := r.fsm.GetChunkLocations(chunkID)
-	if err != nil {
-		r.logger.Warn("cannot check replication status after missing replica", slog.String("chunkID", chunkID), slog.Any("err", err))
-		return
-	}
-
-	// The eviction we just proposed may or may not have been applied to
-	// the FSM yet (depends on whether the proposer is synchronous). We
-	// check whether this node is still present in the live replica list
-	// and adjust the expected count accordingly.
-	currentLiveCount := len(liveReplicas)
-	stillListed := false
-	for _, n := range liveReplicas {
-		if n.NodeID == nodeID {
-			stillListed = true
-			break
-		}
-	}
-	expectedLiveCount := currentLiveCount
-	if stillListed {
-		expectedLiveCount = currentLiveCount - 1
-	}
-
-	if expectedLiveCount < r.replicationFactor {
-		// There is a narrow race window: if the FSM eviction has not been
-		// applied when the scheduler reads it, the scheduler may see the
-		// old replica count and decide no repair is needed. The scheduler
-		// worker runs asynchronously, so in practice the eviction is usually
-		// applied by then. If not, a subsequent periodic scan (or manual
-		// intervention) would catch it.
-		r.repairer.ScheduleRepairForChunk(chunkID)
-	}
+	return false
 }
 
-func (r *Reconciler) proposeEvictChunk(chunkID, nodeID, reason string) error {
-	cmd := fsm.CommandEvictChunkFromNode{
-		ChunkID:   chunkID,
+// Unwanted returns the chunks of ids that nodeID should still delete under
+// the current state: a delete decided earlier is only sent if the rules
+// still call for it, so a copy that has become needed since is kept. None
+// is returned for an unknown node.
+func (r *Reconciler) Unwanted(nodeID string, ids []string) []string {
+	node, ok := r.node(nodeID)
+	if !ok {
+		return nil
+	}
+	return slices.DeleteFunc(slices.Clone(ids), func(id string) bool {
+		return r.judge(node, id) != deleteCopy
+	})
+}
+
+// adoptCopy lists nodeID's copy as a replica of the complete chunkID.
+func (r *Reconciler) adoptCopy(nodeID, chunkID string) {
+	if err := r.propose(fsm.CmdAddChunkReplica, fsm.CommandAddChunkReplica{ChunkID: chunkID, NodeID: nodeID}); err != nil {
+		r.logger.Warn("cannot restore reported replica", "chunkID", chunkID, "nodeID", nodeID, "err", err)
+		return
+	}
+	r.logger.Info("restored reported replica", "chunkID", chunkID, "nodeID", nodeID)
+}
+
+// recoverLost lists nodeID's copy of a lost chunk, returns the chunk to
+// complete and queues its re-replication.
+func (r *Reconciler) recoverLost(nodeID, chunkID string) {
+	err := r.propose(fsm.CmdMarkChunkRecovered, fsm.CommandMarkChunkRecovered{ChunkID: chunkID, NodeID: nodeID})
+	if err != nil {
+		r.logger.Warn("cannot recover lost chunk", "chunkID", chunkID, "nodeID", nodeID, "err", err)
+		return
+	}
+	r.logger.Info("recovered lost chunk", "chunkID", chunkID, "nodeID", nodeID)
+	r.scheduler.RequestRepair(chunkID)
+}
+
+// evictMissing removes nodeID from the replicas of a chunk it no longer
+// holds and queues the repair of a complete chunk. Evicting the last holder
+// of a deleting chunk purges it.
+func (r *Reconciler) evictMissing(nodeID string, chunk *fsm.ChunkRecord, reason string) {
+	err := r.propose(fsm.CmdEvictChunkFromNode, fsm.CommandEvictChunkFromNode{
+		ChunkID:   chunk.ChunkID,
 		NodeID:    nodeID,
 		EvictedAt: time.Now(),
 		Reason:    reason,
-	}
-	payload, err := json.Marshal(cmd)
-	if err != nil {
-		return err
-	}
-	return r.proposer.Propose(fsm.MetadataCommand{
-		Type:    fsm.CmdEvictChunkFromNode,
-		Payload: payload,
 	})
+	if err != nil {
+		r.logger.Warn("cannot evict missing replica", "chunkID", chunk.ChunkID, "nodeID", nodeID, "err", err)
+		return
+	}
+	r.logger.Info("evicted missing replica", "chunkID", chunk.ChunkID, "nodeID", nodeID, "reason", reason)
+	if chunk.Status == fsm.ChunkStatusComplete {
+		r.scheduler.RequestRepair(chunk.ChunkID)
+	}
 }
 
-// ---------------------------------------------------------------------------
-// Thin gRPC storage client
-// ---------------------------------------------------------------------------
-
-// ThinStorageClient implements StorageClient using a simple per-RPC dial.
-// It is intentionally lightweight — reconciliation is rare so connection
-// pooling is unnecessary.
-type ThinStorageClient struct{}
-
-// NewThinStorageClient creates a new ThinStorageClient.
-func NewThinStorageClient() *ThinStorageClient {
-	return &ThinStorageClient{}
+// node returns the reporting node's entry; reports from an unknown node are
+// ignored.
+func (r *Reconciler) node(nodeID string) (fsm.NodeEntry, bool) {
+	node, err := r.fsm.GetNode(nodeID)
+	if err != nil {
+		r.logger.Warn("ignoring block report from unknown node", "nodeID", nodeID, "err", err)
+		return fsm.NodeEntry{}, false
+	}
+	return *node, true
 }
 
-// DeleteChunk dials the storage node at addr and asks it to delete chunkID.
-func (c *ThinStorageClient) DeleteChunk(ctx context.Context, addr, chunkID string) error {
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+func (r *Reconciler) propose(typ fsm.MetadataCmdType, payload any) error {
+	data, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = conn.Close() }()
+	return r.proposer.Propose(fsm.MetadataCommand{Type: typ, Payload: data})
+}
 
-	client := pb_storage.NewStorageServiceClient(conn)
-	stream, err := client.DeleteChunk(ctx, &pb_storage.DeleteChunkRequest{ChunkId: chunkID})
-	if err != nil {
-		return err
-	}
-
-	for {
-		resp, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if resp.GetResponse() != nil && resp.GetResponse().GetError() != "" {
-			return errors.New(resp.GetResponse().GetError())
-		}
-		if !resp.GetSuccess() {
-			return errors.New("storage node reported delete failure")
-		}
-	}
+// sortedUnique returns a sorted copy of ids without duplicates.
+func sortedUnique(ids []string) []string {
+	out := slices.Clone(ids)
+	slices.Sort(out)
+	return slices.Compact(out)
 }

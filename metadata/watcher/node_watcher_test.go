@@ -28,6 +28,12 @@ func (m *mockProposer) IsLeader() bool {
 	return m.leader
 }
 
+func (m *mockProposer) setLeader(v bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.leader = v
+}
+
 func (m *mockProposer) Propose(cmd fsm.MetadataCommand) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -66,6 +72,28 @@ func (m *mockRepairTriggerer) getTriggered() []string {
 	return cp
 }
 
+// fakeClock is a manually advanced clock for deterministic sweeps.
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func newFakeClock() *fakeClock {
+	return &fakeClock{t: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}
+
 // helpers
 
 func newTestFSM(t *testing.T) *fsm.MetadataFSM {
@@ -73,203 +101,262 @@ func newTestFSM(t *testing.T) *fsm.MetadataFSM {
 	return fsm.NewEmptyMetadataFsm(logging.NewCLogger())
 }
 
-func addNodeToFsm(t *testing.T, mockFsm *fsm.MetadataFSM, nodes ...*fsm.NodeEntry) {
-	for _, val := range nodes {
-		addNodeCmd := fsm.CommandRegisterNode{
-			NodeID:     val.NodeID,
-			Address:    val.Address,
-			FreeSpace:  val.FreeSpace,
-			ChunkCount: val.ChunkCount,
-			CreatedAt:  val.RegisteredAt,
-		}
-		data, err := json.Marshal(addNodeCmd)
-		require.NoError(t, err, "failed to marshal add node")
-		cmd := fsm.MetadataCommand{
-			Type:    fsm.CmdRegisterNode,
-			Payload: data,
-		}
-		data, err = json.Marshal(cmd)
-		require.NoError(t, err, "failed to marshal add node")
-
-		res := mockFsm.Apply(&raft.Log{
-			Index: 1,
-			Term:  1,
-			Data:  data,
-		})
-
-		require.Nil(t, res, "res of addnode apply not nil")
-	}
+func applyCmd(t *testing.T, m *fsm.MetadataFSM, typ fsm.MetadataCmdType, payload any) {
+	t.Helper()
+	p, err := json.Marshal(payload)
+	require.NoError(t, err)
+	data, err := json.Marshal(fsm.MetadataCommand{Type: typ, Payload: p})
+	require.NoError(t, err)
+	require.Nil(t, m.Apply(&raft.Log{Index: 1, Term: 1, Data: data}))
 }
 
-func markNodeDead(t *testing.T, mockFsm *fsm.MetadataFSM, nodeID string, updatedAt time.Time) {
-	addNodeCmd := fsm.CommandMarkNodeDead{
+func seedAliveNode(t *testing.T, m *fsm.MetadataFSM, nodeID string, at time.Time) {
+	t.Helper()
+	applyCmd(t, m, fsm.CmdRegisterNode, fsm.CommandRegisterNode{
 		NodeID:    nodeID,
-		UpdatedAt: updatedAt,
-	}
-	data, err := json.Marshal(addNodeCmd)
-	require.NoError(t, err, "failed to marshal markdead node")
-	cmd := fsm.MetadataCommand{
-		Type:    fsm.CmdMarkNodeDead,
-		Payload: data,
-	}
-	data, err = json.Marshal(cmd)
-	require.NoError(t, err, "failed to marshal markdead node")
-
-	res := mockFsm.Apply(&raft.Log{
-		Index: 1,
-		Term:  1,
-		Data:  data,
+		Address:   nodeID + ":8000",
+		FreeSpace: 1000,
+		CreatedAt: at,
 	})
-
-	require.Nil(t, res, "res of marknode-dead apply not nil")
 }
 
-func seedAliveNode(t *testing.T, m *fsm.MetadataFSM, nodeID string, lastSeen time.Time) {
+func seedDeadNode(t *testing.T, m *fsm.MetadataFSM, nodeID string, at time.Time) {
 	t.Helper()
-	node := &fsm.NodeEntry{
-		NodeID:       nodeID,
-		Address:      nodeID + ":8000",
-		Status:       fsm.NodeStatusAlive,
-		FreeSpace:    1000,
-		LastSeen:     lastSeen,
-		RegisteredAt: lastSeen,
-		UpdatedAt:    lastSeen,
-	}
-	addNodeToFsm(t, m, node)
-	require.NoError(t, m.UpdateLastSeen(nodeID, lastSeen), "lastseen update failed")
+	seedAliveNode(t, m, nodeID, at)
+	applyCmd(t, m, fsm.CmdMarkNodeDead, fsm.CommandMarkNodeDead{NodeID: nodeID, UpdatedAt: at})
 }
 
-func seedDeadNode(t *testing.T, m *fsm.MetadataFSM, nodeID string, lastSeen time.Time) {
-	t.Helper()
-	node := &fsm.NodeEntry{
-		NodeID:       nodeID,
-		Address:      nodeID + ":8000",
-		Status:       fsm.NodeStatusDead,
-		FreeSpace:    1000,
-		LastSeen:     lastSeen,
-		RegisteredAt: lastSeen,
-		UpdatedAt:    lastSeen,
-	}
-	addNodeToFsm(t, m, node)
-	require.NoError(t, m.UpdateLastSeen(nodeID, lastSeen), "lastseen update failed")
+type harness struct {
+	fsm      *fsm.MetadataFSM
+	clock    *fakeClock
+	proposer *mockProposer
+	repair   *mockRepairTriggerer
+	nw       *NodeWatcher
+}
 
-	// mark it dead
-	markNodeDead(t, m, nodeID, lastSeen)
+func newHarness(t *testing.T, leader bool) *harness {
+	t.Helper()
+	h := &harness{
+		fsm:      newTestFSM(t),
+		clock:    newFakeClock(),
+		proposer: &mockProposer{leader: leader},
+		repair:   &mockRepairTriggerer{},
+	}
+	h.nw = NewNodeWatcher(h.fsm, h.proposer, h.repair, WatcherConfig{
+		SuspectTimeout: 10 * time.Second,
+		DeadTimeout:    30 * time.Second,
+		Interval:       5 * time.Second,
+		Now:            h.clock.Now,
+	})
+	return h
+}
+
+// proposedFor returns the node IDs of all proposed commands of type typ.
+func proposedFor(t *testing.T, cmds []fsm.MetadataCommand, typ fsm.MetadataCmdType) []string {
+	t.Helper()
+	var ids []string
+	for _, c := range cmds {
+		if c.Type != typ {
+			continue
+		}
+		var p struct {
+			NodeID string `json:"node_id"`
+		}
+		require.NoError(t, json.Unmarshal(c.Payload, &p))
+		ids = append(ids, p.NodeID)
+	}
+	return ids
 }
 
 // Tests
 
 func TestSweep_SkipsWhenNotLeader(t *testing.T) {
-	f := newTestFSM(t)
-	stale := time.Now().Add(-1 * time.Minute)
-	seedAliveNode(t, f, "node-1", stale)
+	h := newHarness(t, false)
+	seedAliveNode(t, h.fsm, "node-1", h.clock.Now())
+	h.nw.OnLeadershipGained()
+	h.clock.Advance(time.Minute)
+	h.nw.Sweep()
 
-	proposer := &mockProposer{leader: false}
-	repair := &mockRepairTriggerer{}
-
-	nw := NewNodeWatcher(f, proposer, repair, 10*time.Second, 5*time.Second)
-	nw.sweep()
-
-	assert.Empty(t, proposer.getProposed(), "should not propose commands when not leader")
-	assert.Empty(t, repair.getTriggered(), "should not trigger repair when not leader")
+	assert.Empty(t, h.proposer.getProposed())
+	assert.Empty(t, h.repair.getTriggered())
 }
 
-func TestSweep_MarksStaleNodeDead(t *testing.T) {
-	f := newTestFSM(t)
-	suspectTimeout := 10 * time.Second
-	stale := time.Now().Add(-20 * time.Second) // well past timeout
-	seedAliveNode(t, f, "node-stale", stale)
+func TestSweep_NoDeathDuringLeadershipGrace(t *testing.T) {
+	h := newHarness(t, true)
+	for _, id := range []string{"a", "b", "c"} {
+		seedAliveNode(t, h.fsm, id, h.clock.Now())
+	}
+	h.nw.OnLeadershipGained() // t0; nodes never observed
 
-	proposer := &mockProposer{leader: true}
-	repair := &mockRepairTriggerer{}
+	h.clock.Advance(25 * time.Second) // > Suspect(10s), < Dead(30s)
+	h.nw.Sweep()
 
-	nw := NewNodeWatcher(f, proposer, repair, suspectTimeout, 5*time.Second)
-	nw.sweep()
+	proposed := h.proposer.getProposed()
+	assert.ElementsMatch(t, []string{"a", "b", "c"}, proposedFor(t, proposed, fsm.CmdMarkNodeSuspect))
+	assert.Empty(t, proposedFor(t, proposed, fsm.CmdMarkNodeDead), "no node may die inside the grace period")
+	assert.Empty(t, h.repair.getTriggered())
+}
 
-	proposed := proposer.getProposed()
-	require.Len(t, proposed, 1, "should propose exactly one CmdMarkNodeDead")
+// A sweep tick can land after this node regains leadership but before the
+// async LeaderCh consumer calls OnLeadershipGained. Sweep must detect the
+// false->true transition itself and reset the grace period.
+func TestSweep_ResetsGraceOnLeadershipTransition(t *testing.T) {
+	h := newHarness(t, true)
+	seedAliveNode(t, h.fsm, "a", h.clock.Now())
+	h.nw.OnLeadershipGained()
+	h.nw.Observe("a") // t0, while leader
+	h.nw.Sweep()
+	require.Empty(t, h.proposer.getProposed())
+
+	h.proposer.setLeader(false)
+	h.nw.Sweep() // sees follower state
+
+	h.clock.Advance(40 * time.Second)
+	h.proposer.setLeader(true)
+	// OnLeadershipGained deliberately NOT called: LeaderCh consumer is late.
+	h.nw.Sweep()
+
+	assert.Empty(t, h.proposer.getProposed(), "stale lastSeen must not be used after regaining leadership")
+	assert.Empty(t, h.repair.getTriggered())
+}
+
+func TestSweep_ObservedNodeStaysAlive(t *testing.T) {
+	h := newHarness(t, true)
+	seedAliveNode(t, h.fsm, "a", h.clock.Now())
+	h.nw.OnLeadershipGained()
+
+	h.clock.Advance(29 * time.Second)
+	h.nw.Observe("a")
+	h.clock.Advance(2 * time.Second) // t0+31s, last seen 2s ago
+	h.nw.Sweep()
+
+	assert.Empty(t, h.proposer.getProposed())
+	assert.Empty(t, h.repair.getTriggered())
+}
+
+func TestSweep_SuspectThenDead(t *testing.T) {
+	h := newHarness(t, true)
+	seedAliveNode(t, h.fsm, "a", h.clock.Now())
+	h.nw.OnLeadershipGained()
+
+	h.clock.Advance(11 * time.Second)
+	h.nw.Sweep()
+	proposed := h.proposer.getProposed()
+	require.Len(t, proposed, 1)
+	assert.Equal(t, fsm.CmdMarkNodeSuspect, proposed[0].Type)
+	assert.Empty(t, h.repair.getTriggered())
+
+	// The mock proposer does not apply commands; mirror the commit.
+	applyCmd(t, h.fsm, fsm.CmdMarkNodeSuspect, fsm.CommandMarkNodeSuspect{NodeID: "a", UpdatedAt: h.clock.Now()})
+
+	// Still suspect and within the dead timeout: nothing new is proposed.
+	h.clock.Advance(10 * time.Second) // t0+21s
+	h.nw.Sweep()
+	assert.Len(t, h.proposer.getProposed(), 1)
+
+	h.clock.Advance(10 * time.Second) // t0+31s
+	h.nw.Sweep()
+	proposed = h.proposer.getProposed()
+	require.Len(t, proposed, 2)
+	assert.Equal(t, fsm.CmdMarkNodeDead, proposed[1].Type)
+	assert.Equal(t, []string{"a"}, h.repair.getTriggered())
+}
+
+func TestSweep_AliveStraightToDeadWhenVeryStale(t *testing.T) {
+	h := newHarness(t, true)
+	seedAliveNode(t, h.fsm, "a", h.clock.Now())
+	h.nw.OnLeadershipGained()
+	h.clock.Advance(time.Minute)
+	h.nw.Sweep()
+
+	proposed := h.proposer.getProposed()
+	require.Len(t, proposed, 1)
 	assert.Equal(t, fsm.CmdMarkNodeDead, proposed[0].Type)
-
-	triggered := repair.getTriggered()
-	require.Len(t, triggered, 1, "should trigger repair for the dead node")
-	assert.Equal(t, "node-stale", triggered[0])
+	assert.Equal(t, []string{"a"}, h.repair.getTriggered())
 }
 
-func TestSweep_IgnoresFreshNodes(t *testing.T) {
-	f := newTestFSM(t)
-	suspectTimeout := 10 * time.Second
-	recent := time.Now().Add(-2 * time.Second) // well within timeout
-	seedAliveNode(t, f, "node-fresh", recent)
+func TestSweep_IgnoresDeadNodes(t *testing.T) {
+	h := newHarness(t, true)
+	seedDeadNode(t, h.fsm, "dead", h.clock.Now())
 
-	proposer := &mockProposer{leader: true}
-	repair := &mockRepairTriggerer{}
+	h.nw.OnLeadershipGained()
+	h.clock.Advance(time.Minute)
+	h.nw.Sweep()
 
-	nw := NewNodeWatcher(f, proposer, repair, suspectTimeout, 5*time.Second)
-	nw.sweep()
-
-	assert.Empty(t, proposer.getProposed(), "should not propose for fresh nodes")
-	assert.Empty(t, repair.getTriggered(), "should not trigger repair for fresh nodes")
+	assert.Empty(t, h.proposer.getProposed())
+	assert.Empty(t, h.repair.getTriggered())
 }
 
-func TestSweep_IgnoresAlreadyDeadNodes(t *testing.T) {
-	f := newTestFSM(t)
-	suspectTimeout := 10 * time.Second
-	stale := time.Now().Add(-1 * time.Minute)
-	seedDeadNode(t, f, "node-dead", stale)
+func TestSweep_DrainingNodeBecomesDeadAfterDeadTimeout(t *testing.T) {
+	h := newHarness(t, true)
+	seedAliveNode(t, h.fsm, "drain", h.clock.Now())
+	applyCmd(t, h.fsm, fsm.CmdDeregisterNode, fsm.CommandDeregisterNode{NodeID: "drain", UpdatedAt: h.clock.Now()})
+	h.nw.OnLeadershipGained()
 
-	proposer := &mockProposer{leader: true}
-	repair := &mockRepairTriggerer{}
+	// Past the suspect timeout: a draining node is never made suspect.
+	h.clock.Advance(25 * time.Second)
+	h.nw.Sweep()
+	assert.Empty(t, h.proposer.getProposed())
+	assert.Empty(t, h.repair.getTriggered())
 
-	nw := NewNodeWatcher(f, proposer, repair, suspectTimeout, 5*time.Second)
-	nw.sweep()
+	h.clock.Advance(10 * time.Second) // t0+35s
+	h.nw.Sweep()
+	proposed := h.proposer.getProposed()
+	assert.Equal(t, []string{"drain"}, proposedFor(t, proposed, fsm.CmdMarkNodeDead))
+	assert.Empty(t, proposedFor(t, proposed, fsm.CmdMarkNodeSuspect))
+	assert.Equal(t, []string{"drain"}, h.repair.getTriggered())
+}
 
-	assert.Empty(t, proposer.getProposed(), "should not re-propose for already dead nodes")
-	assert.Empty(t, repair.getTriggered(), "should not trigger repair for already dead nodes")
+func TestSweep_HeartbeatingDrainingNodeStaysDraining(t *testing.T) {
+	h := newHarness(t, true)
+	seedAliveNode(t, h.fsm, "drain", h.clock.Now())
+	applyCmd(t, h.fsm, fsm.CmdDeregisterNode, fsm.CommandDeregisterNode{NodeID: "drain", UpdatedAt: h.clock.Now()})
+	h.nw.OnLeadershipGained()
+
+	h.clock.Advance(29 * time.Second)
+	h.nw.Observe("drain")
+	h.clock.Advance(29 * time.Second)
+	h.nw.Sweep()
+
+	assert.Empty(t, h.proposer.getProposed())
+	assert.Empty(t, h.repair.getTriggered())
 }
 
 func TestSweep_MultipleNodes(t *testing.T) {
-	f := newTestFSM(t)
-	suspectTimeout := 10 * time.Second
-
-	seedAliveNode(t, f, "node-a", time.Now().Add(-20*time.Second)) // stale
-	seedAliveNode(t, f, "node-b", time.Now().Add(-2*time.Second))  // fresh
-	seedAliveNode(t, f, "node-c", time.Now().Add(-30*time.Second)) // stale
-	seedDeadNode(t, f, "node-d", time.Now().Add(-1*time.Minute))   // already dead
-
-	proposer := &mockProposer{leader: true}
-	repair := &mockRepairTriggerer{}
-
-	nw := NewNodeWatcher(f, proposer, repair, suspectTimeout, 5*time.Second)
-	nw.sweep()
-
-	proposed := proposer.getProposed()
-	assert.Len(t, proposed, 2, "should propose CmdMarkNodeDead for two stale nodes")
-	for _, cmd := range proposed {
-		assert.Equal(t, fsm.CmdMarkNodeDead, cmd.Type)
+	h := newHarness(t, true)
+	for _, id := range []string{"a", "b", "c"} {
+		seedAliveNode(t, h.fsm, id, h.clock.Now())
 	}
+	seedDeadNode(t, h.fsm, "d", h.clock.Now())
+	h.nw.OnLeadershipGained()
 
-	triggered := repair.getTriggered()
-	assert.Len(t, triggered, 2, "should trigger repair for two dead nodes")
+	h.clock.Advance(20 * time.Second)
+	h.nw.Observe("b")
+	h.clock.Advance(15 * time.Second) // a, c are 35s stale; b is 15s stale
+	h.nw.Sweep()
+
+	proposed := h.proposer.getProposed()
+	assert.ElementsMatch(t, []string{"a", "c"}, proposedFor(t, proposed, fsm.CmdMarkNodeDead))
+	assert.ElementsMatch(t, []string{"b"}, proposedFor(t, proposed, fsm.CmdMarkNodeSuspect))
+	assert.ElementsMatch(t, []string{"a", "c"}, h.repair.getTriggered())
 }
 
-func TestUpdateLastSeen(t *testing.T) {
-	f := newTestFSM(t)
-	oldTime := time.Now().Add(-1 * time.Hour)
-	seedAliveNode(t, f, "node-1", oldTime)
+func TestOnLeadershipGained_ClearsLastSeenAndResetsGrace(t *testing.T) {
+	h := newHarness(t, true)
+	seedAliveNode(t, h.fsm, "a", h.clock.Now())
+	h.nw.Observe("a")
+	ts, ok := h.nw.LastSeen("a")
+	require.True(t, ok)
+	assert.Equal(t, h.clock.Now(), ts)
 
-	newTime := time.Now()
-	err := f.UpdateLastSeen("node-1", newTime)
-	require.NoError(t, err)
+	h.clock.Advance(time.Minute)
+	h.nw.OnLeadershipGained()
+	_, ok = h.nw.LastSeen("a")
+	assert.False(t, ok)
 
-	node, err := f.GetNode("node-1")
-	require.NoError(t, err)
-	assert.Equal(t, newTime, node.LastSeen, "LastSeen should be updated")
-}
-
-func TestUpdateLastSeen_NodeNotFound(t *testing.T) {
-	f := newTestFSM(t)
-	err := f.UpdateLastSeen("nonexistent", time.Now())
-	assert.ErrorIs(t, err, fsm.ErrNodeNotFound)
+	h.clock.Advance(5 * time.Second)
+	h.nw.Sweep()
+	assert.Empty(t, h.proposer.getProposed(), "fresh leadership must not condemn nodes")
 }
 
 func TestGetAllNodes(t *testing.T) {
@@ -279,16 +366,16 @@ func TestGetAllNodes(t *testing.T) {
 	seedAliveNode(t, f, "node-2", now)
 	seedDeadNode(t, f, "node-3", now)
 
-	all := f.GetAllNodes()
-	assert.Len(t, all, 3, "should return all nodes regardless of status")
+	assert.Len(t, f.GetAllNodes(), 3, "should return all nodes regardless of status")
 }
 
 func TestStartAndStop(t *testing.T) {
 	f := newTestFSM(t)
-	proposer := &mockProposer{leader: false}
-	repair := &mockRepairTriggerer{}
-
-	nw := NewNodeWatcher(f, proposer, repair, 10*time.Second, 50*time.Millisecond)
+	nw := NewNodeWatcher(f, &mockProposer{leader: false}, &mockRepairTriggerer{}, WatcherConfig{
+		SuspectTimeout: 10 * time.Second,
+		DeadTimeout:    30 * time.Second,
+		Interval:       50 * time.Millisecond,
+	})
 
 	done := make(chan struct{})
 	go func() {
@@ -296,15 +383,53 @@ func TestStartAndStop(t *testing.T) {
 		close(done)
 	}()
 
-	// Let the ticker fire a couple of times.
 	time.Sleep(150 * time.Millisecond)
-
 	nw.Stop()
 
 	select {
 	case <-done:
-		// goroutine exited cleanly
 	case <-time.After(2 * time.Second):
 		t.Fatal("NodeWatcher did not stop within timeout")
 	}
+}
+
+func TestSweep_DeadProposalExpectsTheStatusSeen(t *testing.T) {
+	h := newHarness(t, true)
+	seedAliveNode(t, h.fsm, "a", h.clock.Now())
+	applyCmd(t, h.fsm, fsm.CmdMarkNodeSuspect, fsm.CommandMarkNodeSuspect{NodeID: "a", UpdatedAt: h.clock.Now()})
+	h.nw.OnLeadershipGained()
+	h.clock.Advance(time.Minute)
+
+	h.nw.Sweep()
+
+	proposed := h.proposer.getProposed()
+	require.Len(t, proposed, 1)
+	require.Equal(t, fsm.CmdMarkNodeDead, proposed[0].Type)
+	var cmd fsm.CommandMarkNodeDead
+	require.NoError(t, json.Unmarshal(proposed[0].Payload, &cmd))
+	assert.Equal(t, fsm.NodeStatusSuspect, cmd.ExpectStatus,
+		"a node revived since the sweep read it is left alone by the FSM")
+}
+
+func TestSweep_HeartbeatDuringSweepSparesNode(t *testing.T) {
+	h := newHarness(t, true)
+	seedAliveNode(t, h.fsm, "a", h.clock.Now())
+	h.nw.OnLeadershipGained()
+	h.clock.Advance(time.Minute)
+	// "a" heartbeats after the sweep judged it silent but before the sweep
+	// proposes: the sweep reads the clock once when it starts and again
+	// just before proposing.
+	calls := 0
+	h.nw.cfg.Now = func() time.Time {
+		calls++
+		if calls == 2 {
+			h.nw.Observe("a")
+		}
+		return h.clock.Now()
+	}
+
+	h.nw.Sweep()
+
+	assert.Empty(t, h.proposer.getProposed(), "the node was heard from just before the proposal")
+	assert.Empty(t, h.repair.getTriggered())
 }

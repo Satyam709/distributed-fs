@@ -1,11 +1,11 @@
 package chunker
 
 import (
-	"math"
 	"os"
 
 	"github.com/google/uuid"
 	"github.com/satyam709/distributed-fs/internal/checksum" // Use your internal helper
+	"github.com/satyam709/distributed-fs/internal/chunking"
 )
 
 type ChunkDescriptor struct {
@@ -24,7 +24,7 @@ func GenerateDescriptors(filePath string, chunkSize int64) ([]ChunkDescriptor, e
 
 	totalSize := fileInfo.Size()
 	fileID := uuid.New().String() // Section 2: UUID once per file
-	numChunks := int(math.Ceil(float64(totalSize) / float64(chunkSize)))
+	numChunks := int(chunking.ExpectedChunkCount(totalSize, chunkSize))
 
 	var descriptors []ChunkDescriptor
 	for i := 0; i < numChunks; i++ {

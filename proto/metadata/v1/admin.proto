@@ -1,0 +1,120 @@
+syntax = "proto3";
+package proto.metadata.v1;
+
+import "proto/metadata/v1/metadata.proto";
+
+option go_package = "github.com/satyam709/gen/pb_meta";
+
+// AdminService serves read-only views of the cluster for operators and the
+// web console. Every RPC is a leader-only read: a follower answers with the
+// same FailedPrecondition redirect as MetadataService.
+service AdminService {
+  // ClusterStatus reports the raft state, the metadata peers, the storage
+  // nodes and a chunk health summary.
+  rpc ClusterStatus(ClusterStatusRequest) returns (ClusterStatusResponse);
+  // ListRepairJobs lists repair jobs, newest first by update time.
+  rpc ListRepairJobs(ListRepairJobsRequest) returns (ListRepairJobsResponse);
+  // FileLayout reports where each chunk of one file is stored.
+  rpc FileLayout(FileLayoutRequest) returns (FileLayoutResponse);
+}
+
+message ClusterStatusRequest {}
+
+message ClusterStatusResponse {
+  RaftStatus raft = 1;
+  repeated MetadataPeer metadata_nodes = 2;
+  repeated StorageNodeStatus storage_nodes = 3; // sorted by node_id
+  ChunkHealth chunk_health = 4;
+  int32 replication_factor = 5;
+  int32 min_write_replicas = 6;
+  int64 generated_at_unix_ms = 7;
+}
+
+message RaftStatus {
+  string leader_id = 1;
+  uint64 term = 2;
+  uint64 commit_index = 3;
+  uint64 applied_index = 4;
+}
+
+// A member of the raft configuration. grpc_addr and location are empty
+// until the member has registered itself.
+message MetadataPeer {
+  string node_id = 1;
+  string raft_addr = 2;
+  string grpc_addr = 3;
+  bool leader = 4;
+  string suffrage = 5; // Voter, Nonvoter or Staging
+  Location location = 6;
+}
+
+message StorageNodeStatus {
+  string node_id = 1;
+  string address = 2;
+  string status = 3; // alive, suspect, dead or draining
+  uint64 free_space = 4;
+  uint64 chunk_count = 5;
+  Location location = 6;
+  int64 last_heartbeat_unix_ms = 7; // 0 when the leader has not seen one
+}
+
+// Chunk counts by health. A complete chunk is lost with no serving
+// replica, under-replicated below the replication factor, else healthy.
+message ChunkHealth {
+  int64 healthy = 1;
+  int64 under_replicated = 2;
+  int64 lost = 3;
+  int64 allocated = 4;
+  int64 deleting = 5;
+}
+
+message ListRepairJobsRequest {
+  string status = 1; // empty for every status
+  int32 limit = 2; // <= 0 means 100; capped at 1000
+}
+
+message ListRepairJobsResponse {
+  repeated RepairJobInfo jobs = 1;
+}
+
+message RepairJobInfo {
+  string job_id = 1;
+  string chunk_id = 2;
+  string source_node_id = 3;
+  string target_node_id = 4;
+  string status = 5; // pending, in-progress, done, failed or abandoned
+  uint64 attempts = 6;
+  string error = 7;
+  int64 created_at_unix_ms = 8;
+  int64 updated_at_unix_ms = 9;
+}
+
+// Exactly one of file_id and file_name must be set.
+message FileLayoutRequest {
+  string file_id = 1;
+  string file_name = 2;
+}
+
+message FileLayoutResponse {
+  FileInfo file = 1;
+  repeated ChunkLayout chunks = 2; // in chunk index order
+}
+
+message ChunkLayout {
+  string chunk_id = 1;
+  int32 index = 2;
+  int64 size = 3;
+  string status = 4;
+  // In the order the client confirmed them at commit, which is the write
+  // chain order; replicas added later by repair follow.
+  repeated ReplicaInfo replicas = 5;
+}
+
+// A replica's node. address, node_status and location are empty when the
+// node is no longer registered.
+message ReplicaInfo {
+  string node_id = 1;
+  string address = 2;
+  string node_status = 3;
+  Location location = 4;
+}

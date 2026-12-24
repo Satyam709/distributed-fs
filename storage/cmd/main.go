@@ -11,6 +11,7 @@ import (
 	"github.com/satyam709/distributed-fs/internal/retry"
 	"github.com/satyam709/distributed-fs/storage"
 	"github.com/satyam709/distributed-fs/storage/metaclient"
+	"github.com/satyam709/distributed-fs/storage/service"
 	"github.com/satyam709/distributed-fs/storage/store"
 )
 
@@ -49,17 +50,37 @@ func main() {
 	}
 	logger.Info("checksum index opened")
 
+	// The journal records every chunk the store adds or removes, so
+	// heartbeats can report them. It must be attached before Recover.
+	journal := service.NewJournal()
+
 	logger.Info("creating disk store")
 	diskStore, err := store.NewDiskStore(
 		store.WithChecksumStore(boltDb),
 		store.WithRootDir(rootDataDir),
 		store.WithTempDir(filepath.Join(rootDataDir, "tmp")),
+		store.WithCapacityLimit(cfg.CapacityBytes),
 		store.WithDiskStoreLogger(logger),
+		store.WithChangeListener(journal),
 	)
 	if err != nil {
 		logger.FatalError("failed to create disk store", err)
 	}
-	logger.Info("disk store ready", slog.String("rootDir", rootDataDir))
+
+	// Reconcile disk and index before serving: purge half-written temp
+	// files, re-index chunks renamed but never indexed, and restore usedSpace.
+	report, err := diskStore.Recover()
+	if err != nil {
+		logger.FatalError("disk store recovery failed", err)
+	}
+	logger.Info("disk store ready",
+		slog.String("rootDir", rootDataDir),
+		slog.Uint64("capacityBytes", cfg.CapacityBytes),
+		slog.Int("tempRemoved", report.TempRemoved),
+		slog.Int("reindexed", report.Reindexed),
+		slog.Int("danglingIndex", report.DanglingIndex),
+		slog.Uint64("usedBytes", report.UsedBytes),
+	)
 
 	retryPolicy := retry.Policy{
 		MaxAttempts: cfg.RetryMaxAttempts,
@@ -73,7 +94,7 @@ func main() {
 	}
 	logger.Info("metadata client ready", slog.Any("metadataAddrs", cfg.MetadataAddrs))
 
-	node, err := storage.NewStorageNode(*cfg, logger, diskStore, metaClient)
+	node, err := storage.NewStorageNode(*cfg, logger, diskStore, metaClient, journal)
 	if err != nil {
 		logger.FatalError("failed to create storage node", err)
 	}

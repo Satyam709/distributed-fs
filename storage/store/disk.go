@@ -6,19 +6,25 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 
+	"github.com/google/uuid"
 	dfserrors "github.com/satyam709/distributed-fs/internal/errors"
 	"github.com/satyam709/distributed-fs/internal/logging"
+	"golang.org/x/sys/unix"
 )
 
 type DiskStore struct {
 	// rootDir is the base directory path where all chunks are stored
 	rootDir string
 
+	// tempDir holds in-progress chunk files. It must be on the same
+	// filesystem as rootDir (Commit renames across them) and must be neither
+	// rootDir nor an ancestor of it, because Recover purges it.
 	tempDir string
 
 	// splitLevel determines the depth of directory sharding for chunk storage.
@@ -29,15 +35,24 @@ type DiskStore struct {
 
 	checksumStore ChecksumIndexStore[[]byte]
 
-	// stores totalspace in bytes
-	// def = 4Gib => 4 * (2^30) bytes
-	totalSpace uint64
+	// capacityLimit caps the bytes the store may hold. 0 means the store is
+	// limited only by the free space of the filesystem under rootDir.
+	capacityLimit uint64
 
-	// mu guards usedSpace and all multi-step operations that read-then-modify it.
-	// Write lock: Write, Rename, Delete (they mutate usedSpace).
-	// Read lock:  FreeSpace, Size.
+	// mu guards usedSpace, reserved and committing.
+	// Commit and Quarantine hold it only to claim a chunk id and to settle;
+	// their file I/O runs outside the lock.
 	mu        sync.RWMutex
 	usedSpace uint64
+	// reserved counts bytes of in-flight commits that passed the capacity
+	// check but are not yet part of usedSpace.
+	reserved uint64
+	// committing holds the ids of chunks with a commit or quarantine in
+	// flight.
+	committing map[string]struct{}
+
+	// listener is told about added and removed chunks, under mu.
+	listener ChangeListener
 
 	logger *logging.CLogger
 }
@@ -51,8 +66,10 @@ var (
 )
 
 const (
-	DEFAULT_STORE_SIZE = 4 * (1 << 30) // 4Gib in bytes
-	DIR_SHARD_LEVEL    = 2
+	DIR_SHARD_LEVEL = 2
+
+	chunkFileExt = ".chunk"
+	tempFileExt  = ".tmp"
 )
 
 // Sentinel errors — canonical definitions live in internal/errors; these
@@ -64,6 +81,8 @@ var (
 	FailedToDeleteChunk = dfserrors.ErrFailedToDelete
 	VerifyFailed        = dfserrors.ErrVerifyFailed
 	InsufficientSpace   = dfserrors.ErrInsufficientSpace
+	ErrChunkExists      = dfserrors.ErrChunkExists
+	ErrCommitInProgress = dfserrors.ErrCommitInProgress
 )
 
 // WithRootDir sets the root directory for the DiskStore.
@@ -73,7 +92,8 @@ func WithRootDir(dir string) DiskStoreOptions {
 	}
 }
 
-// WithTempDir sets the root directory for the DiskStore.
+// WithTempDir sets the directory for in-progress chunk files. It defaults to
+// <rootDir>/tmp and must be neither rootDir nor an ancestor of it.
 func WithTempDir(dir string) DiskStoreOptions {
 	return func(ds *DiskStore) {
 		ds.tempDir = dir
@@ -87,10 +107,11 @@ func WithSplitLevel(level uint16) DiskStoreOptions {
 	}
 }
 
-// WithTotalSpace sets the maximum space the store may use (in bytes).
-func WithTotalSpace(bytes uint64) DiskStoreOptions {
+// WithCapacityLimit caps the bytes the store may hold. 0 (the default)
+// leaves the store limited only by the filesystem's free space.
+func WithCapacityLimit(bytes uint64) DiskStoreOptions {
 	return func(ds *DiskStore) {
-		ds.totalSpace = bytes
+		ds.capacityLimit = bytes
 	}
 }
 
@@ -110,17 +131,19 @@ func WithDiskStoreLogger(l *logging.CLogger) DiskStoreOptions {
 
 // NewDiskStore constructs a DiskStore with sensible defaults:
 //   - rootDir = "." (current directory)
+//   - tempDir = <rootDir>/tmp
 //   - splitLevel = DIR_SHARD_LEVEL (2)
-//   - totalSpace = DEFAULT_STORE_SIZE (4 GiB)
+//   - no capacity limit (filesystem-limited)
 //
 // Callers must supply a checksumStore via WithChecksumStore and call
-// checksumStore.Open() before using the DiskStore.
+// checksumStore.Open() before using the DiskStore, then call Recover before
+// serving traffic.
 func NewDiskStore(opts ...DiskStoreOptions) (*DiskStore, error) {
 	ds := &DiskStore{
 		rootDir:    ".",
-		tempDir:    ".",
 		splitLevel: DIR_SHARD_LEVEL,
-		totalSpace: DEFAULT_STORE_SIZE,
+		committing: make(map[string]struct{}),
+		listener:   noopListener{},
 		logger:     logging.NewCLogger(),
 	}
 	ds.logger = ds.logger.With(slog.String("component", "DiskStore"))
@@ -128,13 +151,22 @@ func NewDiskStore(opts ...DiskStoreOptions) (*DiskStore, error) {
 	for _, opt := range opts {
 		opt(ds)
 	}
+	if ds.tempDir == "" {
+		ds.tempDir = filepath.Join(ds.rootDir, "tmp")
+	}
 
 	ds.logger.Info("initialising DiskStore",
 		slog.String("rootDir", ds.rootDir),
 		slog.String("tempDir", ds.tempDir),
-		slog.Uint64("totalSpaceBytes", ds.totalSpace),
+		slog.Uint64("capacityLimitBytes", ds.capacityLimit),
 		slog.Int("splitLevel", int(ds.splitLevel)),
 	)
+
+	if within, err := isWithin(ds.rootDir, ds.tempDir); err != nil {
+		return nil, err
+	} else if within {
+		return nil, errors.New("DiskStore: tempDir must be neither rootDir nor an ancestor of it (Recover purges tempDir)")
+	}
 
 	if err := os.MkdirAll(ds.rootDir, 0700); err != nil {
 		ds.logger.Error("failed to create rootDir", err, slog.String("path", ds.rootDir))
@@ -175,7 +207,10 @@ func (ds *DiskStore) validateChunkId(chunkId string) error {
 
 // Delete removes a chunk from the disk store.
 // It removes the on-disk file, deletes the checksum index entry, and
-// decrements usedSpace. Returns ChunkNotFound if the chunk does not exist.
+// decrements usedSpace. Returns ChunkNotFound if the chunk does not exist;
+// an indexed chunk whose file has vanished is forgotten first, so it is not
+// listed again. Returns ErrCommitInProgress while chunkId is being committed or quarantined,
+// so an in-flight commit cannot land after its bytes were already freed.
 func (ds *DiskStore) Delete(chunkId string) error {
 	ds.logger.Debug("Delete", slog.String("chunkId", chunkId))
 
@@ -186,6 +221,9 @@ func (ds *DiskStore) Delete(chunkId string) error {
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
 
+	if _, busy := ds.committing[chunkId]; busy {
+		return ErrCommitInProgress
+	}
 	if !ds.Exists(chunkId) {
 		ds.logger.Debug("Delete: chunk not found", slog.String("chunkId", chunkId))
 		return ChunkNotFound
@@ -197,10 +235,10 @@ func (ds *DiskStore) Delete(chunkId string) error {
 	}
 
 	info, err := os.Stat(chunkPath)
+	if os.IsNotExist(err) {
+		return ds.forgetMissingLocked(chunkId)
+	}
 	if err != nil {
-		if os.IsNotExist(err) {
-			return ChunkNotFound
-		}
 		return err
 	}
 	fileSize := uint64(info.Size())
@@ -210,18 +248,15 @@ func (ds *DiskStore) Delete(chunkId string) error {
 		return fmt.Errorf("%w: %v", FailedToDeleteChunk, err)
 	}
 
-	// Remove from checksum index; best-effort — if this fails we log
-	// but don't return an error since the file is already gone.
-	if err := ds.checksumStore.Delete(chunkId); err != nil && err != ErrKeyNotFound {
+	// The file is gone, so the chunk is deleted even if its index entry
+	// survives; Recover drops such a dangling entry on restart.
+	if err := ds.dropIndexEntry(chunkId); err != nil {
 		ds.logger.Error("Delete: checksum index removal failed (non-fatal)", err,
 			slog.String("chunkId", chunkId))
 	}
 
-	if ds.usedSpace >= fileSize {
-		ds.usedSpace -= fileSize
-	} else {
-		ds.usedSpace = 0
-	}
+	ds.freeLocked(fileSize)
+	ds.notifyLocked(chunkId, chunkRemoved)
 
 	ds.logger.Info("Delete: chunk removed",
 		slog.String("chunkId", chunkId),
@@ -229,6 +264,34 @@ func (ds *DiskStore) Delete(chunkId string) error {
 		slog.Uint64("usedSpaceBytes", ds.usedSpace),
 	)
 	return nil
+}
+
+// forgetMissingLocked drops the index entry of a chunk whose file has
+// vanished, so List and full block reports stop listing it, and returns
+// ChunkNotFound. The caller must hold mu.
+func (ds *DiskStore) forgetMissingLocked(chunkId string) error {
+	meta, metaErr := ds.lookupMeta(chunkId)
+	if err := ds.dropIndexEntry(chunkId); err != nil {
+		return fmt.Errorf("delete %s: file missing, drop index entry: %w", chunkId, err)
+	}
+	if metaErr == nil {
+		ds.freeLocked(uint64(meta.Size))
+	}
+	ds.notifyLocked(chunkId, chunkRemoved)
+	ds.logger.Warn("Delete: chunk file was missing, index entry dropped", slog.String("chunkId", chunkId))
+	return ChunkNotFound
+}
+
+// dropIndexEntry deletes chunkId's index entry, retrying once. A missing
+// entry is not an error.
+func (ds *DiskStore) dropIndexEntry(chunkId string) error {
+	var err error
+	for range 2 {
+		if err = ds.checksumStore.Delete(chunkId); err == nil || errors.Is(err, ErrKeyNotFound) {
+			return nil
+		}
+	}
+	return err
 }
 
 // List returns all keys in the disk store
@@ -246,11 +309,10 @@ func (ds *DiskStore) Exists(chunkId string) bool {
 	return err == nil
 }
 
-// Write stores a value in the disk store.
-// Although this func is not to be used often
-// Since we use ChunkWriter to write our frames
-// To add entry to DiskStore
-// We Should Use DiskStore.Move/Rename
+// Write stores value as chunkId in one call, overwriting any existing chunk.
+// It is a convenience for tests and small payloads: it writes directly to the
+// shard path without a crash-safe temp file. Uploads go through ChunkWriter
+// and Commit instead.
 func (ds *DiskStore) Write(chunkId string, value []byte) error {
 	ds.logger.Debug("Write", slog.String("chunkId", chunkId), slog.Int("bytes", len(value)))
 
@@ -283,7 +345,11 @@ func (ds *DiskStore) Write(chunkId string, value []byte) error {
 	}
 
 	// Check if we have enough space for the *net* increase.
-	freeSpace := ds.totalSpace - ds.usedSpace
+	diskFree, err := ds.diskAvailable()
+	if err != nil {
+		return err
+	}
+	freeSpace := min(ds.capacityHeadroomLocked(), diskFree)
 	if netDelta > freeSpace {
 		ds.logger.Error("Write: insufficient space", nil,
 			slog.String("chunkId", chunkId),
@@ -308,15 +374,15 @@ func (ds *DiskStore) Write(chunkId string, value []byte) error {
 	}
 
 	// Write the chunk file
-	chunkPath := filepath.Join(fullDirPath, fmt.Sprintf("%s.%s", chunkId, "chunk"))
+	chunkPath := filepath.Join(fullDirPath, chunkId+chunkFileExt)
 	if err := os.WriteFile(chunkPath, value, 0644); err != nil {
 		ds.logger.Error("Write: os.WriteFile failed", err, slog.String("path", chunkPath))
 		return err
 	}
 
-	// Calculate and store checksum
-	checksum := sha256.Sum256(value)
-	if err := ds.checksumStore.Put(chunkId, checksum[:]); err != nil {
+	meta := NewMetaBuilder()
+	_, _ = meta.Write(value)
+	if err := ds.checksumStore.Put(chunkId, EncodeChunkMeta(meta.Meta())); err != nil {
 		ds.logger.Error("Write: checksum put failed", err, slog.String("chunkId", chunkId))
 		return err
 	}
@@ -327,128 +393,11 @@ func (ds *DiskStore) Write(chunkId string, value []byte) error {
 	} else {
 		ds.usedSpace -= (existingSize - newSize)
 	}
+	ds.notifyLocked(chunkId, chunkAdded)
 
 	ds.logger.Info("Write: chunk stored",
 		slog.String("chunkId", chunkId),
 		slog.Int("bytes", len(value)),
-		slog.Uint64("usedSpaceBytes", ds.usedSpace),
-	)
-	return nil
-}
-
-// Rename takes the source file and renames it to the destination chunk path,
-// then records the checksum and updates usedSpace.
-// NOTE: this function accepts a chunkId only as store manages the dir structure on its own
-// so direct movement among directories is not allowed.
-// example:
-//
-//	from source = /store/temp/xyz.tmp
-//	to dest     = chunkId
-//
-// This func is crucial to finalise a chunk written via ChunkWriter.
-func (ds *DiskStore) Rename(source, chunkId string) error {
-	ds.logger.Debug("Rename", slog.String("source", source), slog.String("chunkId", chunkId))
-
-	if err := ds.validateChunkId(chunkId); err != nil {
-		return err
-	}
-
-	if _, err := os.Stat(source); err != nil {
-		ds.logger.Error("Rename: source stat failed", err, slog.String("source", source))
-		return err
-	}
-
-	ds.mu.Lock()
-	defer ds.mu.Unlock()
-
-	dest, err := ds.PathForChunk(chunkId)
-	if err != nil {
-		return err
-	}
-	destDir := filepath.Dir(dest)
-	if err := os.MkdirAll(destDir, 0755); err != nil {
-		ds.logger.Error("Rename: failed to create dest dir", err, slog.String("destDir", destDir))
-		return err
-	}
-
-	// Determine existing destination size (for overwrite delta accounting).
-	var existingDestSize uint64
-	if ds.Exists(chunkId) {
-		if info, err := os.Stat(dest); err == nil {
-			existingDestSize = uint64(info.Size())
-		}
-	}
-
-	// Determine incoming source size for the free-space check.
-	srcInfo, err := os.Stat(source)
-	if err != nil {
-		return err
-	}
-	srcSize := uint64(srcInfo.Size())
-
-	// Net bytes we need: new size minus whatever the old chunk was using.
-	var netDelta uint64
-	if srcSize > existingDestSize {
-		netDelta = srcSize - existingDestSize
-	}
-
-	freeSpace := ds.totalSpace - ds.usedSpace
-	if netDelta > freeSpace {
-		ds.logger.Error("Rename: insufficient space", nil,
-			slog.String("chunkId", chunkId),
-			slog.Uint64("netNeeded", netDelta),
-			slog.Uint64("available", freeSpace),
-		)
-		return InsufficientSpace
-	}
-
-	// fsync the source file before rename for durability.
-	f, err := os.Open(source)
-	if err != nil {
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-
-	if err := os.Rename(source, dest); err != nil {
-		ds.logger.Error("Rename: os.Rename failed", err,
-			slog.String("src", source), slog.String("dst", dest))
-		return err
-	}
-
-	// fsync the destination directory so the rename is visible after crash.
-	if dirFd, err := os.Open(destDir); err == nil {
-		_ = dirFd.Sync()
-		_ = dirFd.Close()
-	}
-
-	// Read the newly-placed file to compute its checksum.
-	data, err := os.ReadFile(dest)
-	if err != nil {
-		return err
-	}
-	checksum := sha256.Sum256(data)
-	if err := ds.checksumStore.Put(chunkId, checksum[:]); err != nil {
-		ds.logger.Error("Rename: checksum put failed", err, slog.String("chunkId", chunkId))
-		return err
-	}
-
-	// Adjust usedSpace by the net delta.
-	if srcSize >= existingDestSize {
-		ds.usedSpace += (srcSize - existingDestSize)
-	} else {
-		ds.usedSpace -= (existingDestSize - srcSize)
-	}
-
-	ds.logger.Info("Rename: chunk committed",
-		slog.String("chunkId", chunkId),
-		slog.String("dest", dest),
-		slog.Uint64("bytes", srcSize),
 		slog.Uint64("usedSpaceBytes", ds.usedSpace),
 	)
 	return nil
@@ -490,7 +439,7 @@ func (ds *DiskStore) Verify(chunkId string) ([]byte, error) {
 		return nil, err
 	}
 
-	val, err := ds.checksumStore.Get(chunkId)
+	meta, err := ds.lookupMeta(chunkId)
 	if err != nil {
 		return nil, err
 	}
@@ -500,23 +449,51 @@ func (ds *DiskStore) Verify(chunkId string) ([]byte, error) {
 	}
 	calculatedHash := sha256.Sum256(data)
 
-	if !bytes.Equal(calculatedHash[:], val) {
+	if !bytes.Equal(calculatedHash[:], meta.SHA256) {
 		ds.logger.Error("Verify: checksum mismatch", dfserrors.ErrVerifyFailed,
 			slog.String("chunkId", chunkId))
 		return nil, VerifyFailed
 	}
 
 	ds.logger.Debug("Verify: ok", slog.String("chunkId", chunkId))
-	return val, nil
+	return meta.SHA256, nil
 }
 
-// TempDir returns the filepath for tempStoring of chunk.
+// Meta returns the metadata recorded for chunkId when it was committed, or
+// ChunkNotFound. Chunks indexed before block CRCs existed have only SHA256.
+func (ds *DiskStore) Meta(chunkId string) (ChunkMeta, error) {
+	if err := ds.validateChunkId(chunkId); err != nil {
+		return ChunkMeta{}, err
+	}
+	return ds.lookupMeta(chunkId)
+}
+
+// lookupMeta reads and decodes chunkId's index entry, mapping a missing
+// entry to ChunkNotFound.
+func (ds *DiskStore) lookupMeta(chunkId string) (ChunkMeta, error) {
+	raw, err := ds.checksumStore.Get(chunkId)
+	if errors.Is(err, ErrKeyNotFound) {
+		return ChunkMeta{}, ChunkNotFound
+	}
+	if err != nil {
+		return ChunkMeta{}, err
+	}
+	meta, err := DecodeChunkMeta(raw)
+	if err != nil {
+		return ChunkMeta{}, fmt.Errorf("index entry for %s: %w", chunkId, err)
+	}
+	return meta, nil
+}
+
+// TempPath returns a fresh path <tempDir>/<chunkId>.<uuid>.tmp for staging
+// chunkId. Every call yields a distinct path, so concurrent writers of the
+// same chunk never share a temp file.
 // Returns InvalidChunkId if chunkId fails validation.
-func (ds *DiskStore) TempDir(chunkId string) (string, error) {
+func (ds *DiskStore) TempPath(chunkId string) (string, error) {
 	if err := ds.validateChunkId(chunkId); err != nil {
 		return "", err
 	}
-	return filepath.Join(ds.tempDir, fmt.Sprintf("%s.%s", chunkId, ".tmp")), nil
+	return filepath.Join(ds.tempDir, chunkId+"."+uuid.NewString()+tempFileExt), nil
 }
 
 // PathForChunk returns the absolute path on disk for the given chunk.
@@ -538,18 +515,53 @@ func (ds *DiskStore) PathForChunk(chunkId string) (string, error) {
 
 	// Return the full absolute path so callers can open the file directly
 	// without knowing rootDir.
-	absPath := filepath.Join(ds.rootDir, shardDir, fmt.Sprintf("%s.chunk", chunkId))
+	absPath := filepath.Join(ds.rootDir, shardDir, chunkId+chunkFileExt)
 	return absPath, nil
 }
 
-// FreeSpace returns the available space on disk
+// FreeSpace returns how many more bytes the store can accept: the smaller of
+// the remaining capacity limit (if one is set) and the filesystem's free
+// space available to unprivileged users.
 func (ds *DiskStore) FreeSpace() (uint64, error) {
 	ds.mu.RLock()
-	defer ds.mu.RUnlock()
-	if ds.usedSpace > ds.totalSpace {
-		return 0, nil
+	headroom := ds.capacityHeadroomLocked()
+	ds.mu.RUnlock()
+
+	diskFree, err := ds.diskAvailable()
+	if err != nil {
+		return 0, err
 	}
-	return ds.totalSpace - ds.usedSpace, nil
+	return min(headroom, diskFree), nil
+}
+
+// freeLocked deducts freed bytes from usedSpace, clamping at zero. The
+// caller must hold mu.
+func (ds *DiskStore) freeLocked(freed uint64) {
+	ds.usedSpace -= min(ds.usedSpace, freed)
+}
+
+// capacityHeadroomLocked returns how many more bytes the capacity limit
+// admits, counting in-flight reservations, or math.MaxUint64 when no limit
+// is set. The caller must hold mu.
+func (ds *DiskStore) capacityHeadroomLocked() uint64 {
+	if ds.capacityLimit == 0 {
+		return math.MaxUint64
+	}
+	committed := ds.usedSpace + ds.reserved
+	if committed >= ds.capacityLimit {
+		return 0
+	}
+	return ds.capacityLimit - committed
+}
+
+// diskAvailable returns the free bytes available to unprivileged users on
+// the filesystem holding rootDir.
+func (ds *DiskStore) diskAvailable() (uint64, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(ds.rootDir, &st); err != nil {
+		return 0, fmt.Errorf("statfs %s: %w", ds.rootDir, err)
+	}
+	return st.Bavail * uint64(st.Bsize), nil
 }
 
 // Size returns the total size used by the store
@@ -579,4 +591,23 @@ func getDirForChunkId(chunkId string, shardLvl uint16) (string, error) {
 	}
 
 	return pathBuilder.String(), nil
+}
+
+// isWithin reports whether path is base itself or lies beneath it, comparing
+// absolute, cleaned paths.
+func isWithin(path, base string) (bool, error) {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return false, err
+	}
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return false, err
+	}
+	rel, err := filepath.Rel(absBase, absPath)
+	if err != nil {
+		return false, err
+	}
+	outside := rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	return !outside, nil
 }

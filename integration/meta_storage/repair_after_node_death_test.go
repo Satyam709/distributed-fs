@@ -34,7 +34,7 @@ func startRepairCluster(t *testing.T, numStorage, rf int) *repairCluster {
 	// Build metadata config with custom replication factor.
 	raftDir := t.TempDir()
 	metaCfg := testutil.BuildMetaConfig("meta-repair-1", testutil.NextRaftAddr(), raftDir, true, rf,
-		3*time.Second, 6*time.Second, 1*time.Second, 2*time.Second)
+		3*time.Second, 6*time.Second, 1*time.Second)
 
 	app, err := testutil.NewMetadataApp(metaCfg)
 	require.NoError(t, err)
@@ -52,22 +52,14 @@ func startRepairCluster(t *testing.T, numStorage, rf int) *repairCluster {
 	metaAddrs := []string{rc.MetaAddr}
 	for i := range numStorage {
 		node, addr := testutil.StartStorageNodeAt(t, i, metaAddrs, rf, &rc.cleanups)
-		conn, storageC, replC := testutil.DialStorageFull(addr)
+		conn, storageC := testutil.DialStorageFull(addr)
 		rc.StorageNodes = append(rc.StorageNodes, node)
 		rc.StorageAddrs = append(rc.StorageAddrs, addr)
 		rc.StorageConns = append(rc.StorageConns, conn)
 		rc.StorageCs = append(rc.StorageCs, storageC)
-		rc.ReplCs = append(rc.ReplCs, replC)
 	}
 
 	time.Sleep(500 * time.Millisecond)
-
-	// Wait for initial reconciler runs to complete (ReconcileDelay=2s).
-	// The reconciler uses chunk lists captured at registration time,
-	// which are always empty for newly started nodes. Uploading chunks
-	// before the reconciler completes causes false "missing replica"
-	// evictions.
-	time.Sleep(3 * time.Second)
 
 	return rc
 }
@@ -122,8 +114,7 @@ func TestRepairAfterNodeDeathConverges(t *testing.T) {
 	}
 	require.Len(t, replicaAddrs, 2, "RF=3 should assign 2 replicas")
 
-	primaryClient := testutil.DialStorage(t, primary.Address)
-	testutil.PutChunkData(t, ctx, primaryClient, chunkID, fileID, payload, replicaAddrs)
+	testutil.UploadChunkData(t, ctx, rc.MetaC, testutil.PlacementChain(placement), fileID, chunkID, payload)
 
 	time.Sleep(2 * time.Second)
 
@@ -268,9 +259,9 @@ func TestRepairAfterNodeDeathConverges(t *testing.T) {
 // TestNoTooManyPingsSent verifies that storage nodes do not trigger
 // "too_many_pings" GoAway errors during normal cluster operation.
 // This is verified implicitly — if the gRPC server had the default
-// restrictive MinTime of 5 minutes, P2P connections (with 5s pings)
+// restrictive MinTime of 5 minutes, peer connections (with 5s pings)
 // would be kicked immediately after the first keepalive ping,
-// causing all replication to fail.
+// causing chain forwarding between storage nodes to fail.
 func TestNoTooManyPingsSent(t *testing.T) {
 	const numStorage = 3
 	const rf = 3
@@ -281,8 +272,8 @@ func TestNoTooManyPingsSent(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// Upload several chunks to ensure P2P replication happens between
-	// all storage nodes, exercising the PeerDialer keepalive pings.
+	// Upload several chunks through 3-node chains so every storage node
+	// forwards to a peer, exercising the PeerDialer keepalive pings.
 	for i := 0; i < 3; i++ {
 		chunkID := "too-many-pings-ck-" + string(rune('0'+i))
 		fileID := "too-many-pings-file-" + string(rune('0'+i))
@@ -290,7 +281,7 @@ func TestNoTooManyPingsSent(t *testing.T) {
 
 		createResp, err := rc.MetaC.CreateFile(ctx, &pb_meta.CreateFileRequest{
 			FileId:    fileID,
-			FileName:  "tmp.dat",
+			FileName:  fileID + ".dat", // names are unique among live files
 			FileSize:  int64(len(payload)),
 			ChunkSize: 4 * 1024 * 1024,
 			ChunkIds:  []string{chunkID},
@@ -298,19 +289,14 @@ func TestNoTooManyPingsSent(t *testing.T) {
 		require.NoError(t, err)
 
 		placement := createResp.Placements[0]
-		primaryClient := testutil.DialStorage(t, placement.Primary.Address)
-		var replAddrs []string
-		for _, r := range placement.Replicas {
-			replAddrs = append(replAddrs, r.Address)
-		}
-		testutil.PutChunkData(t, ctx, primaryClient, chunkID, fileID, payload, replAddrs)
+		testutil.UploadChunkData(t, ctx, rc.MetaC, testutil.PlacementChain(placement), fileID, chunkID, payload)
 	}
 
 	// Let keepalive pings cycle several times (5s interval, wait 20s).
 	time.Sleep(20 * time.Second)
 
 	// Verify all chunks are fully replicated. If "too_many_pings"
-	// had kicked P2P connections, replication would have failed.
+	// had kicked peer connections, chain writes would have failed.
 	for i := 0; i < 3; i++ {
 		chunkID := "too-many-pings-ck-" + string(rune('0'+i))
 		chunk, err := rc.MetaApp.FSM.GetChunk(chunkID)
@@ -328,10 +314,6 @@ func TestCountAllRepairJobsHelper(t *testing.T) {
 	total := countAllRepairJobs(tc.MetaApp.FSM)
 	assert.GreaterOrEqual(t, total, 0)
 }
-
-// Ensure testutil helpers are accessible.
-var _ = testutil.DialStorage
-var _ = testutil.PutChunkData
 
 // TestPlacementExcludesFullNodes verifies that the MostFreeSpaceStrategy
 // used for repair placement excludes nodes with insufficient free space
@@ -361,13 +343,7 @@ func TestPlacementExcludesFullNodes(t *testing.T) {
 	require.NoError(t, err)
 
 	placement := createResp.Placements[0]
-	primaryClient := testutil.DialStorage(t, placement.Primary.Address)
-
-	var replAddrs []string
-	for _, r := range placement.Replicas {
-		replAddrs = append(replAddrs, r.Address)
-	}
-	testutil.PutChunkData(t, ctx, primaryClient, chunkID, fileID, payload, replAddrs)
+	testutil.UploadChunkData(t, ctx, rc.MetaC, testutil.PlacementChain(placement), fileID, chunkID, payload)
 
 	time.Sleep(2 * time.Second)
 

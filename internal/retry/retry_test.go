@@ -75,3 +75,24 @@ func TestRetry_ContextCancelledDuringBackoff(t *testing.T) {
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, 1, calls)
 }
+
+func TestBackoff_GrowsWithJitterAndCaps(t *testing.T) {
+	p := Policy{MaxAttempts: 5, Base: 100 * time.Millisecond, Max: 350 * time.Millisecond, Multiplier: 2.0}
+	cases := []struct {
+		attempt  int
+		min, max time.Duration
+	}{
+		{1, 100 * time.Millisecond, 150 * time.Millisecond},
+		{2, 200 * time.Millisecond, 300 * time.Millisecond},
+		{3, 350 * time.Millisecond, 350 * time.Millisecond}, // 400ms capped at Max
+		{10, 350 * time.Millisecond, 350 * time.Millisecond},
+	}
+	for _, tc := range cases {
+		for range 20 {
+			d := p.Backoff(tc.attempt)
+			assert.GreaterOrEqual(t, d, tc.min, "attempt %d", tc.attempt)
+			assert.LessOrEqual(t, d, tc.max, "attempt %d", tc.attempt)
+		}
+	}
+	assert.Zero(t, Policy{Multiplier: 2.0}.Backoff(1), "a zero Base never sleeps")
+}

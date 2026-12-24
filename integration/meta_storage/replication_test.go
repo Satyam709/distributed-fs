@@ -3,6 +3,7 @@
 package meta_storage
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -44,7 +45,7 @@ func countAllRepairJobs(f *fsm.MetadataFSM) int {
 // TestNoSpuriousRepairJobs verifies that after uploading a chunk with full
 // replication (RF=3 on a 3-node cluster), no repair jobs are created.
 //
-// Bug being exposed: CommitChunk unconditionally calls ScheduleRepairForChunk,
+// Bug being exposed: CommitChunk unconditionally requests a chunk repair,
 // and the reconciler may also trigger spurious repair on fresh node registration.
 func TestNoSpuriousRepairJobs(t *testing.T) {
 	if len(tc.StorageNodes) < 3 {
@@ -80,10 +81,9 @@ func TestNoSpuriousRepairJobs(t *testing.T) {
 	}
 	require.Len(t, replicaAddrs, 2, "placement should give 2 replicas with RF=3")
 
-	primaryClient := testutil.DialStorage(t, primary.Address)
-	testutil.PutChunkData(t, ctx, primaryClient, chunkID, fileID, payload, replicaAddrs)
+	testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(placement), fileID, chunkID, payload)
 
-	// Wait for CommitChunk Raft proposal + replication to finish.
+	// Let the commit settle before sampling repair jobs.
 	time.Sleep(2 * time.Second)
 
 	fileHash := sha256.Sum256(payload)
@@ -150,16 +150,44 @@ func TestUnderReplicationDetected(t *testing.T) {
 	primary := placement.Primary
 	require.NotNil(t, primary)
 
-	// Upload to PRIMARY ONLY — explicitly skip replicas.
-	primaryClient := testutil.DialStorage(t, primary.Address)
-	testutil.PutChunkData(t, ctx, primaryClient, chunkID, fileID, payload, nil)
-	// The storage handler will still auto-replicate to the assigned replicas.
-	// We can't prevent that from here, so we skip this test if auto-replication
-	// is unavoidable.
+	// Write to the first W nodes of the chain only and commit with just
+	// them: the smallest commit the write quorum allows, one replica short
+	// of the replication factor.
+	w := int(createResp.GetMinWriteReplicas())
+	require.Less(t, w, len(tc.StorageNodes), "W must be below RF to leave the chunk under-replicated")
+	short := testutil.PlacementChain(placement)[:w]
+	require.Equal(t, primary.NodeId, short[0].ID)
+	testutil.UploadChunkData(t, ctx, tc.MetaC, short, fileID, chunkID, payload)
 
-	t.Skip("TODO: need a way to suppress auto-replication to test deficit detection. " +
-		"The storage handler currently always replicates. This test is a placeholder " +
-		"for when single-node write capability is verified separately.")
+	ck, err := tc.MetaApp.FSM.GetChunk(chunkID)
+	require.NoError(t, err)
+	require.Equal(t, fsm.ChunkStatusComplete, ck.Status)
+	require.ElementsMatch(t, testutil.NodeIDs(short), ck.Replicas, "committed with the first W chain nodes alone")
+
+	// The repair scheduler notices the deficit and schedules jobs for it...
+	require.Eventually(t, func() bool {
+		for _, s := range []fsm.RepairStatus{
+			fsm.RepairStatusPending, fsm.RepairStatusInProgress, fsm.RepairStatusDone, fsm.RepairStatusFailed,
+		} {
+			jobs, err := tc.MetaApp.FSM.GetJobsByStatus(s)
+			if err != nil {
+				return false
+			}
+			for _, j := range jobs {
+				if j.ChunkID == chunkID {
+					return true
+				}
+			}
+		}
+		return false
+	}, 20*time.Second, 100*time.Millisecond, "no repair job scheduled for the under-replicated chunk")
+
+	// ...and they bring the chunk back to the replication factor.
+	rf := len(tc.StorageNodes)
+	require.Eventually(t, func() bool {
+		v, err := tc.MetaApp.FSM.ReplicaView(chunkID)
+		return err == nil && v.Durable == rf
+	}, 20*time.Second, 100*time.Millisecond, "repair never restored RF=%d", rf)
 }
 
 // TestUnderReplicationTriggersRepair submits a chunk with incomplete replication
@@ -189,17 +217,16 @@ func TestUnderReplicationTriggersRepair(t *testing.T) {
 	require.Len(t, createResp.Placements, 1)
 
 	placement := createResp.Placements[0]
-	primary := placement.Primary
-	primaryClient := testutil.DialStorage(t, primary.Address)
 
-	// Upload via primary — this will auto-commit and auto-replicate.
-	testutil.PutChunkData(t, ctx, primaryClient, chunkID, fileID, payload, nil)
+	// Write through the full chain and commit, as a client does.
+	testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(placement), fileID, chunkID, payload)
 	time.Sleep(2 * time.Second)
 
 	// The chunk should be adequately replicated (RF=3 → 3 replicas).
 	// Now trigger manual under-replication.
 	scheduler := tc.MetaApp.Scheduler
-	scheduler.ScheduleRepairForChunk(chunkID)
+	scheduler.RequestRepair(chunkID)
+	scheduler.Tick()
 
 	time.Sleep(2 * time.Second)
 
@@ -244,7 +271,7 @@ func TestUnderReplicationTriggersRepair(t *testing.T) {
 // TestRepairDoesNotLoop verifies that the repair system converges — it does
 // not keep creating new repair jobs indefinitely for adequately replicated chunks.
 //
-// Bug being exposed: unconditional ScheduleRepairForChunk + potential repair
+// Bug being exposed: unconditional repair requests + potential repair
 // cascade from mixed node-ID/address formats in replica lists.
 func TestRepairDoesNotLoop(t *testing.T) {
 	if len(tc.StorageNodes) < 3 {
@@ -259,9 +286,11 @@ func TestRepairDoesNotLoop(t *testing.T) {
 		chunkID string
 		payload []byte
 	}
+	// Chunks 0 and 1 are full so the declared size implies three chunks.
+	const chunkSize = 64 * 1024
 	specs := []chunkSpec{
-		{"loop-chunk-0", []byte("loop test chunk zero.")},
-		{"loop-chunk-1", []byte("loop test chunk one.")},
+		{"loop-chunk-0", bytes.Repeat([]byte("0"), chunkSize)},
+		{"loop-chunk-1", bytes.Repeat([]byte("1"), chunkSize)},
 		{"loop-chunk-2", []byte("loop test chunk two.")},
 	}
 
@@ -277,20 +306,15 @@ func TestRepairDoesNotLoop(t *testing.T) {
 		FileId:    fileID,
 		FileName:  "no-loop.dat",
 		FileSize:  totalSize,
-		ChunkSize: 4 * 1024 * 1024,
+		ChunkSize: chunkSize,
 		ChunkIds:  chunkIDs,
 	})
 	require.NoError(t, err)
 	require.Len(t, createResp.Placements, 3)
 
 	for i, pl := range createResp.Placements {
-		primaryClient := testutil.DialStorage(t, pl.Primary.Address)
-		var replAddrs []string
-		for _, r := range pl.Replicas {
-			replAddrs = append(replAddrs, r.Address)
-		}
-		testutil.PutChunkData(t, ctx, primaryClient, chunkIDs[i], fileID, specs[i].payload, replAddrs)
-		t.Logf("uploaded %s → %s (+ %d replicas)", chunkIDs[i], pl.Primary.Address, len(replAddrs))
+		testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(pl), fileID, chunkIDs[i], specs[i].payload)
+		t.Logf("uploaded %s → %s (+ %d replicas)", chunkIDs[i], pl.Primary.Address, len(pl.Replicas))
 	}
 
 	time.Sleep(2 * time.Second)
@@ -384,9 +408,9 @@ func isAddress(v string) bool {
 // TestChunkReplicasInFSMAreNodeIDsOnly verifies that ChunkRecord.Replicas in
 // the FSM contains only valid node IDs (not raw gRPC addresses).
 //
-// Bug being exposed: storage_handler.go stores s.NodeID for self but
-// ReplicatorToNodes returns raw addresses — mixing IDs and addresses in the
-// same slice. This prevents GetChunkLocations from resolving all replicas.
+// Regression: the old fan-out write path committed the primary's node ID
+// alongside raw replica addresses, mixing IDs and addresses in the same
+// slice, which kept GetChunkLocations from resolving every replica.
 func TestChunkReplicasInFSMAreNodeIDsOnly(t *testing.T) {
 	if len(tc.StorageNodes) < 3 {
 		t.Skip("needs 3+ storage nodes")
@@ -409,12 +433,7 @@ func TestChunkReplicasInFSMAreNodeIDsOnly(t *testing.T) {
 	require.NoError(t, err)
 
 	placement := createResp.Placements[0]
-	primaryClient := testutil.DialStorage(t, placement.Primary.Address)
-	var replAddrs []string
-	for _, r := range placement.Replicas {
-		replAddrs = append(replAddrs, r.Address)
-	}
-	testutil.PutChunkData(t, ctx, primaryClient, chunkID, fileID, payload, replAddrs)
+	testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(placement), fileID, chunkID, payload)
 
 	time.Sleep(2 * time.Second)
 
@@ -467,12 +486,7 @@ func TestGetFileChunkReplicasAreAddresses(t *testing.T) {
 	require.NoError(t, err)
 
 	placement := createResp.Placements[0]
-	primaryClient := testutil.DialStorage(t, placement.Primary.Address)
-	var replAddrs []string
-	for _, r := range placement.Replicas {
-		replAddrs = append(replAddrs, r.Address)
-	}
-	testutil.PutChunkData(t, ctx, primaryClient, chunkID, fileID, payload, replAddrs)
+	testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(placement), fileID, chunkID, payload)
 
 	time.Sleep(2 * time.Second)
 
@@ -534,13 +548,8 @@ func TestGetChunkLocationsResolvesAllReplicas(t *testing.T) {
 	require.NoError(t, err)
 
 	placement := createResp.Placements[0]
-	primaryClient := testutil.DialStorage(t, placement.Primary.Address)
-	var replAddrs []string
-	for _, r := range placement.Replicas {
-		replAddrs = append(replAddrs, r.Address)
-	}
-	require.Len(t, replAddrs, 2, "RF=3 should give 2 replicas in placement")
-	testutil.PutChunkData(t, ctx, primaryClient, chunkID, fileID, payload, replAddrs)
+	require.Len(t, placement.Replicas, 2, "RF=3 should give 2 replicas in placement")
+	testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(placement), fileID, chunkID, payload)
 
 	time.Sleep(2 * time.Second)
 

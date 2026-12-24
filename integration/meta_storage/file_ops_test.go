@@ -69,9 +69,7 @@ func TestListFiles(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		primaryClient := testutil.DialStorage(t, createResp.Placements[0].Primary.Address)
-		testutil.PutChunkData(t, ctx, primaryClient, id+"-chunk", id, []byte{42}, nil)
-		time.Sleep(500 * time.Millisecond)
+		testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(createResp.Placements[0]), id, id+"-chunk", []byte{42})
 
 		_, err = tc.MetaC.CommitFile(ctx, &pb_meta.CommitFileRequest{
 			FileId:   id,
@@ -111,9 +109,7 @@ func TestDeleteFile(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	primaryClient := testutil.DialStorage(t, createResp.Placements[0].Primary.Address)
-	testutil.PutChunkData(t, ctx, primaryClient, "delete-me-chunk", fileID, []byte{42}, nil)
-	time.Sleep(500 * time.Millisecond)
+	testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(createResp.Placements[0]), fileID, "delete-me-chunk", []byte{42})
 
 	_, err = tc.MetaC.CommitFile(ctx, &pb_meta.CommitFileRequest{
 		FileId:   fileID,
@@ -139,18 +135,17 @@ func TestDeleteFile(t *testing.T) {
 	_ = getResp
 }
 
-// TestDeleteFileNotFound verifies deleting a non-existent file returns NotFound.
-func TestDeleteFileNotFound(t *testing.T) {
+// TestDeleteFileUnknownSucceeds verifies DeleteFile is idempotent: an ID it
+// cannot find (never created, or deleted and purged) is reported deleted.
+func TestDeleteFileUnknownSucceeds(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	_, err := tc.MetaC.DeleteFile(ctx, &pb_meta.DeleteFileRequest{
+	resp, err := tc.MetaC.DeleteFile(ctx, &pb_meta.DeleteFileRequest{
 		FileId: "no-such-file-ever",
 	})
-	require.Error(t, err)
-	st, ok := status.FromError(err)
-	require.True(t, ok)
-	assert.Equal(t, codes.NotFound, st.Code())
+	require.NoError(t, err)
+	assert.True(t, resp.Success)
 }
 
 // TestGetFileNotFound verifies that GetFile for a non-existent ID returns NotFound.
@@ -188,17 +183,8 @@ func TestGetChunkLocationsAfterUpload(t *testing.T) {
 	require.NoError(t, err)
 	pl := createResp.Placements[0]
 
-	var replicaAddrs []string
-	for _, r := range pl.Replicas {
-		replicaAddrs = append(replicaAddrs, r.Address)
-	}
-
-	// Upload to primary with fan-out.
-	primaryClient := testutil.DialStorage(t, pl.Primary.Address)
-	testutil.PutChunkData(t, ctx, primaryClient, chunkID, fileID, payload, replicaAddrs)
-
-	// Wait for CommitChunk to propagate through Raft.
-	time.Sleep(2 * time.Second)
+	// Write through the placement chain and commit, as a client does.
+	testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(pl), fileID, chunkID, payload)
 
 	// GetChunkLocations should now return nodes.
 	locResp, err := tc.MetaC.GetChunkLocations(ctx, &pb_meta.GetChunkLocationsRequest{
@@ -234,9 +220,8 @@ func TestChunkVerifyAfterUpload(t *testing.T) {
 	require.NoError(t, err)
 	pl := createResp.Placements[0]
 
-	// Upload to primary.
-	primaryClient := testutil.DialStorage(t, pl.Primary.Address)
-	checksum := testutil.PutChunkData(t, ctx, primaryClient, chunkID, fileID, payload, nil)
+	// Write through the placement chain and commit.
+	checksum := testutil.UploadChunkData(t, ctx, tc.MetaC, testutil.PlacementChain(pl), fileID, chunkID, payload)
 
 	// VerifyChunk — try each storage node since we know which one is primary.
 	var verifyResp *pb_storage.VerifyChunkResponse

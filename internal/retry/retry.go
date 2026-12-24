@@ -25,9 +25,8 @@ func DefaultPolicy() Policy {
 
 func (p Policy) Do(ctx context.Context, fn func() error) error {
 	var lastErr error
-	delay := p.Base
 
-	for attempt := 0; attempt < p.MaxAttempts; attempt++ {
+	for attempt := 1; attempt <= p.MaxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -37,25 +36,31 @@ func (p Policy) Do(ctx context.Context, fn func() error) error {
 			return nil
 		}
 
-		if attempt == p.MaxAttempts-1 {
+		if attempt == p.MaxAttempts {
 			break
 		}
-
-		jitter := time.Duration(0)
-		if half := int64(delay / 2); half > 0 {
-			jitter = time.Duration(rand.Int64N(half))
-		}
-		sleep := min(delay+jitter, p.Max)
 
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(sleep):
+		case <-time.After(p.Backoff(attempt)):
 		}
-
-		next := min(time.Duration(float64(delay)*p.Multiplier), p.Max)
-		delay = next
 	}
 
 	return errors.Join(errors.New("all retry attempts exhausted"), lastErr)
+}
+
+// Backoff returns how long to wait after failed attempt number attempt
+// (counted from 1): Base grown by Multiplier per earlier attempt, plus up to
+// 50% jitter, never more than Max.
+func (p Policy) Backoff(attempt int) time.Duration {
+	delay := p.Base
+	for i := 1; i < attempt && delay < p.Max; i++ {
+		delay = min(time.Duration(float64(delay)*p.Multiplier), p.Max)
+	}
+	jitter := time.Duration(0)
+	if half := int64(delay / 2); half > 0 {
+		jitter = time.Duration(rand.Int64N(half))
+	}
+	return min(delay+jitter, p.Max)
 }

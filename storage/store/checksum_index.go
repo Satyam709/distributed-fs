@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -42,15 +43,17 @@ func (StringCodec) Unmarshal(b []byte) (string, error) {
 	return string(b), nil
 }
 
-// []ByteCodec is a Codec[[]byte] its a stub as by-default bblot stores vals in []byte
+// ByteCodec is a Codec[[]byte] that stores values as-is.
 type ByteCodec struct{}
 
 func (ByteCodec) Marshal(v []byte) ([]byte, error) {
 	return v, nil
 }
 
+// Unmarshal copies b: bbolt values are only valid for the life of their
+// transaction.
 func (ByteCodec) Unmarshal(b []byte) ([]byte, error) {
-	return b, nil
+	return bytes.Clone(b), nil
 }
 
 // Sha256Codec is a Codec[[32]byte] for SHA-256 checksums.

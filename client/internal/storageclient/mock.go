@@ -2,8 +2,14 @@ package storageclient
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
+	"slices"
 	"sync"
+
+	pb "github.com/satyam709/distributed-fs/gen/proto/storage/v1"
+	"github.com/satyam709/distributed-fs/internal/pipeline"
 )
 
 // MockClient is an in-memory implementation of Client for testing.
@@ -14,31 +20,36 @@ type MockClient struct {
 	// Stored chunks: key = "addr:chunkID", value = data
 	Chunks map[string][]byte
 
-	// Track all PutChunk calls for verification
-	PutCalls []PutCall
+	// Track all WriteChunk calls for verification
+	WriteCalls []WriteCall
 
 	// Track all GetChunk calls for verification
 	GetCalls []GetCall
 
-	// Error injection: if a chunkID is in this set, PutChunk returns an error
-	PutFailChunks map[string]int // chunkID → remaining failures (decremented each call)
+	// FailNode makes a node, by ID, fail WriteChunk with its Code while
+	// Times > 0 (decremented each time the node fails a write).
+	// CHECKSUM_MISMATCH is reported in the final ack, as a node detects it
+	// once the whole chunk arrived; any other code is an error ack that
+	// ends the write mid-stream at the first failing node of the chain.
+	FailNode map[string]FailSpec
 
 	// Error injection: if a chunkID is in this set, GetChunk returns an error
 	GetFailChunks map[string]int // chunkID → remaining failures
 
-	// Error injection: if an addr is in this set, all operations to it fail
+	// Error injection: if an addr is in this set, GetChunk to it fails
 	FailAddrs map[string]bool
 }
 
-// PutCall records a single PutChunk invocation.
-type PutCall struct {
-	Addr        string
-	ChunkID     string
-	FileID      string
-	ChunkIndex  int
-	DataLen     int
-	Checksum    []byte
-	ReplicateTo []string
+// FailSpec is an injected WriteChunk failure of one node.
+type FailSpec struct {
+	Code  pb.WriteStatus
+	Times int
+}
+
+// WriteCall records a single WriteChunk invocation.
+type WriteCall struct {
+	Chain  []pipeline.Node
+	Header pipeline.Header
 }
 
 // GetCall records a single GetChunk invocation.
@@ -51,42 +62,61 @@ type GetCall struct {
 func NewMockClient() *MockClient {
 	return &MockClient{
 		Chunks:        make(map[string][]byte),
-		PutFailChunks: make(map[string]int),
+		FailNode:      make(map[string]FailSpec),
 		GetFailChunks: make(map[string]int),
 		FailAddrs:     make(map[string]bool),
 	}
 }
 
-func (m *MockClient) PutChunk(_ context.Context, addr string, chunkID, fileID string, chunkIndex int, data []byte, checksum []byte, replicateTo []string) error {
+// WriteChunk simulates the pipeline. Nodes that succeed store data and
+// report OK with sha256(data) in the final ack.
+func (m *MockClient) WriteChunk(ctx context.Context, chain []pipeline.Node, h pipeline.Header, data []byte) (pipeline.Result, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.PutCalls = append(m.PutCalls, PutCall{
-		Addr:        addr,
-		ChunkID:     chunkID,
-		FileID:      fileID,
-		ChunkIndex:  chunkIndex,
-		DataLen:     len(data),
-		Checksum:    checksum,
-		ReplicateTo: replicateTo,
-	})
+	m.WriteCalls = append(m.WriteCalls, WriteCall{Chain: slices.Clone(chain), Header: h})
 
-	if m.FailAddrs[addr] {
-		return fmt.Errorf("mock: storage node %s is unreachable", addr)
+	if err := ctx.Err(); err != nil {
+		return pipeline.Result{}, err
+	}
+	if len(chain) == 0 {
+		return pipeline.Result{}, errors.New("mock: empty chain")
 	}
 
-	if remaining, ok := m.PutFailChunks[chunkID]; ok && remaining > 0 {
-		m.PutFailChunks[chunkID] = remaining - 1
-		return fmt.Errorf("mock: PutChunk failed for chunk %s (injected failure)", chunkID)
+	// An error ack from the first node failing mid-stream ends the write.
+	for i, n := range chain {
+		spec, ok := m.FailNode[n.ID]
+		if !ok || spec.Times <= 0 || spec.Code == pb.WriteStatus_WRITE_STATUS_CHECKSUM_MISMATCH {
+			continue
+		}
+		m.consumeFailure(n.ID)
+		statuses := make([]pipeline.NodeStatus, 0, i+1)
+		for _, up := range chain[:i] {
+			statuses = append(statuses, pipeline.NodeStatus{Node: up, Code: pb.WriteStatus_WRITE_STATUS_OK})
+		}
+		statuses = append(statuses, pipeline.NodeStatus{Node: n, Code: spec.Code, Message: "mock: injected failure"})
+		return pipeline.Result{Statuses: statuses}, nil
 	}
 
-	// Store the chunk data
-	key := addr + ":" + chunkID
-	dataCopy := make([]byte, len(data))
-	copy(dataCopy, data)
-	m.Chunks[key] = dataCopy
+	// The final ack: every node reports, failing or not.
+	sum := sha256.Sum256(data)
+	statuses := make([]pipeline.NodeStatus, 0, len(chain))
+	for _, n := range chain {
+		if spec, ok := m.FailNode[n.ID]; ok && spec.Times > 0 {
+			m.consumeFailure(n.ID)
+			statuses = append(statuses, pipeline.NodeStatus{Node: n, Code: spec.Code, Message: "mock: injected failure"})
+			continue
+		}
+		m.Chunks[n.Addr+":"+h.ChunkID] = slices.Clone(data)
+		statuses = append(statuses, pipeline.NodeStatus{Node: n, Code: pb.WriteStatus_WRITE_STATUS_OK, SHA256: sum[:]})
+	}
+	return pipeline.Result{Statuses: statuses, Final: true}, nil
+}
 
-	return nil
+func (m *MockClient) consumeFailure(nodeID string) {
+	spec := m.FailNode[nodeID]
+	spec.Times--
+	m.FailNode[nodeID] = spec
 }
 
 func (m *MockClient) GetChunk(_ context.Context, addr string, chunkID string) ([]byte, error) {

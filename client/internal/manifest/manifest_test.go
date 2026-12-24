@@ -1,9 +1,17 @@
 package manifest
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/satyam709/distributed-fs/client/internal/metadataclient"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func newTestManager(t *testing.T) *Manager {
@@ -13,10 +21,13 @@ func newTestManager(t *testing.T) *Manager {
 
 func sampleManifest() *UploadManifest {
 	return &UploadManifest{
-		FileID:    "test-file-id-001",
-		Filename:  "report.pdf",
-		TotalSize: 10 * 1024 * 1024,
-		ChunkSize: 4 * 1024 * 1024,
+		Version:    Version,
+		FileID:     "test-file-id-001",
+		Filename:   "report.pdf",
+		SourcePath: "/data/report.pdf",
+		SourceSize: 10 * 1024 * 1024,
+		ChunkSize:  4 * 1024 * 1024,
+		ChunkIDs:   []string{"chunk-aaa", "chunk-bbb", "chunk-ccc"},
 		ChunkStatus: map[string]bool{
 			"chunk-aaa": false,
 			"chunk-bbb": false,
@@ -44,8 +55,8 @@ func TestCreateAndLoad(t *testing.T) {
 	if loaded.Filename != m.Filename {
 		t.Errorf("Filename: got %s, want %s", loaded.Filename, m.Filename)
 	}
-	if loaded.TotalSize != m.TotalSize {
-		t.Errorf("TotalSize: got %d, want %d", loaded.TotalSize, m.TotalSize)
+	if loaded.SourceSize != m.SourceSize {
+		t.Errorf("SourceSize: got %d, want %d", loaded.SourceSize, m.SourceSize)
 	}
 	if loaded.ChunkSize != m.ChunkSize {
 		t.Errorf("ChunkSize: got %d, want %d", loaded.ChunkSize, m.ChunkSize)
@@ -202,9 +213,10 @@ func TestConcurrentMarkChunkDone(t *testing.T) {
 		chunks[fmt.Sprintf("chunk-%03d", i)] = false
 	}
 	m := &UploadManifest{
+		Version:     Version,
 		FileID:      "concurrent-test",
 		Filename:    "big.dat",
-		TotalSize:   20 * 1024,
+		SourceSize:  20 * 1024,
 		ChunkSize:   1024,
 		ChunkStatus: chunks,
 	}
@@ -249,4 +261,100 @@ func TestLoadNonExistent(t *testing.T) {
 	if err == nil {
 		t.Error("Load non-existent should return error")
 	}
+}
+
+// tmpFiles returns the leftover temp files in dir.
+func tmpFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(dir, "*.tmp"))
+	require.NoError(t, err)
+	return matches
+}
+
+// Every write goes through a temp file renamed over the manifest, so a
+// crash never leaves a torn manifest and no temp file survives a write.
+func TestManifest_AtomicWrite(t *testing.T) {
+	dir := t.TempDir()
+	mgr := NewManager(dir)
+	m := sampleManifest()
+	m.Pipelines = map[string][]metadataclient.Node{"chunk-aaa": {{ID: "n1", Addr: "n1:4000"}}}
+	m.SourceModTime = time.Date(2026, 12, 4, 10, 30, 0, 123456789, time.UTC)
+
+	require.NoError(t, mgr.Create(m))
+	assert.Empty(t, tmpFiles(t, dir))
+
+	require.NoError(t, mgr.MarkChunkDone(m.FileID, "chunk-aaa"))
+	assert.Empty(t, tmpFiles(t, dir))
+	before, err := os.Stat(filepath.Join(dir, m.FileID+".json"))
+	require.NoError(t, err)
+
+	m.Created = true
+	m.MinWriteReplicas, m.ReplicationFactor = 2, 3
+	m.ChunkStatus["chunk-aaa"] = true
+	require.NoError(t, mgr.Update(m))
+	assert.Empty(t, tmpFiles(t, dir))
+	after, err := os.Stat(filepath.Join(dir, m.FileID+".json"))
+	require.NoError(t, err)
+	assert.False(t, os.SameFile(before, after), "a write replaces the manifest file rather than rewriting it in place")
+
+	loaded, err := mgr.Load(m.FileID)
+	require.NoError(t, err)
+	assert.Equal(t, m.ChunkIDs, loaded.ChunkIDs)
+	assert.True(t, loaded.Created)
+	assert.True(t, loaded.ChunkStatus["chunk-aaa"])
+	assert.Equal(t, m.Pipelines, loaded.Pipelines)
+	assert.Equal(t, 2, loaded.MinWriteReplicas)
+	assert.Equal(t, 3, loaded.ReplicationFactor)
+	assert.True(t, m.SourceModTime.Equal(loaded.SourceModTime), "mod time survives the round trip")
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Len(t, entries, 1, "only the manifest itself is left")
+}
+
+func TestFindResumable_MatchesPathAndName(t *testing.T) {
+	mgr := newTestManager(t)
+
+	_, err := mgr.FindResumable("/data/report.pdf", "report.pdf")
+	require.ErrorIs(t, err, ErrNoManifest, "no manifest directory yet")
+
+	want := sampleManifest()
+	require.NoError(t, mgr.Create(want))
+
+	otherName := sampleManifest()
+	otherName.FileID, otherName.Filename = "other-name", "copy.pdf"
+	require.NoError(t, mgr.Create(otherName))
+
+	otherPath := sampleManifest()
+	otherPath.FileID, otherPath.SourcePath = "other-path", "/data/elsewhere.pdf"
+	require.NoError(t, mgr.Create(otherPath))
+
+	got, err := mgr.FindResumable("/data/report.pdf", "report.pdf")
+	require.NoError(t, err)
+	assert.Equal(t, want.FileID, got.FileID)
+
+	_, err = mgr.FindResumable("/data/report.pdf", "missing.pdf")
+	require.ErrorIs(t, err, ErrNoManifest)
+}
+
+// A manifest from before resumable uploads lacks the source identity a
+// resume needs, so it is never offered.
+func TestFindResumable_IgnoresV1(t *testing.T) {
+	dir := t.TempDir()
+	mgr := NewManager(dir)
+
+	v1 := map[string]any{
+		"file_id":      "legacy",
+		"filename":     "report.pdf",
+		"source_path":  "/data/report.pdf",
+		"total_size":   1024,
+		"chunk_size":   1024,
+		"chunk_status": map[string]bool{"c": false},
+	}
+	data, err := json.Marshal(v1)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "legacy.json"), data, 0o644))
+
+	_, err = mgr.FindResumable("/data/report.pdf", "report.pdf")
+	require.ErrorIs(t, err, ErrNoManifest)
 }

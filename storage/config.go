@@ -13,6 +13,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/satyam709/distributed-fs/internal/logging"
+	wire "github.com/satyam709/distributed-fs/internal/pipeline"
+	"github.com/satyam709/distributed-fs/internal/topology"
 )
 
 const (
@@ -26,6 +28,12 @@ const (
 	DefaultStorageRetryMaxAttempts  = 5
 	DefaultStorageRetryBaseBackoff  = 100 * time.Millisecond
 	DefaultStorageRetryMaxBackoff   = 5 * time.Second
+
+	DefaultStorageFullBlockReportInterval = 10 * time.Minute
+	DefaultStorageShutdownTimeout         = 15 * time.Second
+
+	DefaultStoragePipelineWindow     = wire.DefaultWindow
+	DefaultStoragePipelineAckTimeout = wire.DefaultAckTimeout
 )
 
 const (
@@ -41,7 +49,13 @@ const (
 	EnvStorageRetryBaseBackoff  string = "STORAGE_RETRY_BASE_BACKOFF"
 	EnvStorageRetryMaxBackoff   string = "STORAGE_RETRY_MAX_BACKOFF"
 	EnvStorageAdvertiseAddr     string = "STORAGE_ADVERTISE_ADDR"
+	EnvStorageCapacityBytes     string = "STORAGE_CAPACITY_BYTES"
 	EnvStorageJsonConfigPath    string = "STORAGE_CONFIG"
+
+	EnvStorageFullBlockReportInterval string = "STORAGE_FULL_BLOCK_REPORT_INTERVAL"
+	EnvStorageShutdownTimeout         string = "STORAGE_SHUTDOWN_TIMEOUT"
+	EnvStoragePipelineWindow          string = "STORAGE_PIPELINE_WINDOW"
+	EnvStoragePipelineAckTimeout      string = "STORAGE_PIPELINE_ACK_TIMEOUT"
 )
 
 type StorageNodeConfig struct {
@@ -53,8 +67,19 @@ type StorageNodeConfig struct {
 
 	Timeout           time.Duration `json:"timeout"`
 	HeartbeatInterval time.Duration `json:"heartbeat_interval"`
+	// FullBlockReportInterval is how often a heartbeat carries a full block
+	// report even when metadata has not asked for one.
+	FullBlockReportInterval time.Duration `json:"full_block_report_interval"`
+	// ShutdownTimeout bounds the graceful drain of in-flight RPCs on Stop,
+	// after which remaining RPCs are cancelled.
+	ShutdownTimeout time.Duration `json:"shutdown_timeout"`
 
 	DataDir string `json:"data_dir"`
+
+	// CapacityBytes caps how many bytes of chunk data the node stores.
+	// 0 (the default) means the node is limited only by the free space of
+	// the filesystem holding DataDir.
+	CapacityBytes uint64 `json:"capacity_bytes"`
 
 	ReplicationFactor int `json:"replication_factor"`
 
@@ -62,6 +87,18 @@ type StorageNodeConfig struct {
 	RetryMaxAttempts int           `json:"retry_max_attempts"`
 	RetryBaseBackoff time.Duration `json:"retry_base_backoff"`
 	RetryMaxBackoff  time.Duration `json:"retry_max_backoff"`
+
+	// PipelineWindow is the most WriteChunk packets a pipeline stage holds
+	// received but not yet acked upstream.
+	PipelineWindow int `json:"pipeline_window"`
+	// PipelineAckTimeout is the base ack timeout of a pipeline stage: it
+	// waits pipeline.ChainAckTimeout(base, len(downstream)) for a downstream
+	// ack, and base for the next packet from upstream mid-chunk.
+	PipelineAckTimeout time.Duration `json:"pipeline_ack_timeout"`
+
+	// Location is where this node runs, from DFS_ZONE, DFS_REGION and
+	// DFS_GEO (JSON keys zone, region and geo). Every field is optional.
+	Location topology.Location `json:"-"`
 }
 
 func DefaultStorageNodeConfig() *StorageNodeConfig {
@@ -105,18 +142,26 @@ func (c *StorageNodeConfig) ApplyJSON(path string) error {
 	}
 
 	var raw struct {
-		NodeID            *string   `json:"node_id"`
-		GRPCAddr          *string   `json:"grpc_addr"`
-		AdvertiseAddr     *string   `json:"advertise_addr"`
-		MetadataAddrs     *[]string `json:"metadata_addrs"`
-		Timeout           *string   `json:"timeout"`
-		HeartbeatInterval *string   `json:"heartbeat_interval"`
-		DataDir           *string   `json:"data_dir"`
-		ReplicationFactor *int      `json:"replication_factor"`
-		RPCTimeout        *string   `json:"rpc_timeout"`
-		RetryMaxAttempts  *int      `json:"retry_max_attempts"`
-		RetryBaseBackoff  *string   `json:"retry_base_backoff"`
-		RetryMaxBackoff   *string   `json:"retry_max_backoff"`
+		NodeID                  *string   `json:"node_id"`
+		GRPCAddr                *string   `json:"grpc_addr"`
+		AdvertiseAddr           *string   `json:"advertise_addr"`
+		MetadataAddrs           *[]string `json:"metadata_addrs"`
+		Timeout                 *string   `json:"timeout"`
+		HeartbeatInterval       *string   `json:"heartbeat_interval"`
+		FullBlockReportInterval *string   `json:"full_block_report_interval"`
+		ShutdownTimeout         *string   `json:"shutdown_timeout"`
+		DataDir                 *string   `json:"data_dir"`
+		CapacityBytes           *uint64   `json:"capacity_bytes"`
+		ReplicationFactor       *int      `json:"replication_factor"`
+		RPCTimeout              *string   `json:"rpc_timeout"`
+		RetryMaxAttempts        *int      `json:"retry_max_attempts"`
+		RetryBaseBackoff        *string   `json:"retry_base_backoff"`
+		RetryMaxBackoff         *string   `json:"retry_max_backoff"`
+		PipelineWindow          *int      `json:"pipeline_window"`
+		PipelineAckTimeout      *string   `json:"pipeline_ack_timeout"`
+		Zone                    *string   `json:"zone"`
+		Region                  *string   `json:"region"`
+		Geo                     *string   `json:"geo"`
 	}
 
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -138,11 +183,28 @@ func (c *StorageNodeConfig) ApplyJSON(path string) error {
 	if raw.DataDir != nil {
 		c.DataDir = *raw.DataDir
 	}
+	if raw.CapacityBytes != nil {
+		c.CapacityBytes = *raw.CapacityBytes
+	}
 	if raw.ReplicationFactor != nil {
 		c.ReplicationFactor = *raw.ReplicationFactor
 	}
 	if raw.RetryMaxAttempts != nil {
 		c.RetryMaxAttempts = *raw.RetryMaxAttempts
+	}
+	if raw.PipelineWindow != nil {
+		c.PipelineWindow = *raw.PipelineWindow
+	}
+	if raw.Zone != nil {
+		c.Location.Zone = *raw.Zone
+	}
+	if raw.Region != nil {
+		c.Location.Region = *raw.Region
+	}
+	if raw.Geo != nil {
+		if c.Location.Geo, err = topology.ParseGeo(*raw.Geo); err != nil {
+			return fmt.Errorf("config: geo: %w", err)
+		}
 	}
 
 	if raw.Timeout != nil {
@@ -153,6 +215,16 @@ func (c *StorageNodeConfig) ApplyJSON(path string) error {
 	if raw.HeartbeatInterval != nil {
 		if c.HeartbeatInterval, err = time.ParseDuration(*raw.HeartbeatInterval); err != nil {
 			return fmt.Errorf("config: heartbeat_interval: %w", err)
+		}
+	}
+	if raw.FullBlockReportInterval != nil {
+		if c.FullBlockReportInterval, err = time.ParseDuration(*raw.FullBlockReportInterval); err != nil {
+			return fmt.Errorf("config: full_block_report_interval: %w", err)
+		}
+	}
+	if raw.ShutdownTimeout != nil {
+		if c.ShutdownTimeout, err = time.ParseDuration(*raw.ShutdownTimeout); err != nil {
+			return fmt.Errorf("config: shutdown_timeout: %w", err)
 		}
 	}
 	if raw.RPCTimeout != nil {
@@ -168,6 +240,11 @@ func (c *StorageNodeConfig) ApplyJSON(path string) error {
 	if raw.RetryMaxBackoff != nil {
 		if c.RetryMaxBackoff, err = time.ParseDuration(*raw.RetryMaxBackoff); err != nil {
 			return fmt.Errorf("config: retry_max_backoff: %w", err)
+		}
+	}
+	if raw.PipelineAckTimeout != nil {
+		if c.PipelineAckTimeout, err = time.ParseDuration(*raw.PipelineAckTimeout); err != nil {
+			return fmt.Errorf("config: pipeline_ack_timeout: %w", err)
 		}
 	}
 
@@ -190,6 +267,13 @@ func (c *StorageNodeConfig) ApplyEnv() error {
 	if v := os.Getenv(EnvStorageDataDir); v != "" {
 		c.DataDir = v
 	}
+	if v := os.Getenv(EnvStorageCapacityBytes); v != "" {
+		parsed, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid env var %s: %w", EnvStorageCapacityBytes, err)
+		}
+		c.CapacityBytes = parsed
+	}
 	if v := os.Getenv(EnvStorageReplicationFactor); v != "" {
 		if parsed, err := strconv.Atoi(v); err == nil {
 			c.ReplicationFactor = parsed
@@ -204,10 +288,23 @@ func (c *StorageNodeConfig) ApplyEnv() error {
 			return fmt.Errorf("invalid env var %s: %w", EnvStorageRetryMaxAttempts, err)
 		}
 	}
+	if v := os.Getenv(EnvStoragePipelineWindow); v != "" {
+		parsed, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid env var %s: %w", EnvStoragePipelineWindow, err)
+		}
+		c.PipelineWindow = parsed
+	}
 	if err := c.applyDurationEnv(EnvStorageTimeout, &c.Timeout); err != nil {
 		return err
 	}
 	if err := c.applyDurationEnv(EnvStorageHeartbeatInterval, &c.HeartbeatInterval); err != nil {
+		return err
+	}
+	if err := c.applyDurationEnv(EnvStorageFullBlockReportInterval, &c.FullBlockReportInterval); err != nil {
+		return err
+	}
+	if err := c.applyDurationEnv(EnvStorageShutdownTimeout, &c.ShutdownTimeout); err != nil {
 		return err
 	}
 	if err := c.applyDurationEnv(EnvStorageRPCTimeout, &c.RPCTimeout); err != nil {
@@ -219,7 +316,10 @@ func (c *StorageNodeConfig) ApplyEnv() error {
 	if err := c.applyDurationEnv(EnvStorageRetryMaxBackoff, &c.RetryMaxBackoff); err != nil {
 		return err
 	}
-	return nil
+	if err := c.applyDurationEnv(EnvStoragePipelineAckTimeout, &c.PipelineAckTimeout); err != nil {
+		return err
+	}
+	return c.Location.ApplyEnv()
 }
 
 func (c *StorageNodeConfig) applyDurationEnv(key string, target *time.Duration) error {
@@ -248,6 +348,12 @@ func (c *StorageNodeConfig) Default() {
 	if c.HeartbeatInterval <= 0 {
 		c.HeartbeatInterval = DefaultStorageHeartbeatInterval
 	}
+	if c.FullBlockReportInterval <= 0 {
+		c.FullBlockReportInterval = DefaultStorageFullBlockReportInterval
+	}
+	if c.ShutdownTimeout <= 0 {
+		c.ShutdownTimeout = DefaultStorageShutdownTimeout
+	}
 	if c.DataDir == "" {
 		c.DataDir = DefaultStorageDataDir
 	}
@@ -265,6 +371,12 @@ func (c *StorageNodeConfig) Default() {
 	}
 	if c.RetryMaxBackoff <= 0 {
 		c.RetryMaxBackoff = DefaultStorageRetryMaxBackoff
+	}
+	if c.PipelineWindow <= 0 {
+		c.PipelineWindow = DefaultStoragePipelineWindow
+	}
+	if c.PipelineAckTimeout <= 0 {
+		c.PipelineAckTimeout = DefaultStoragePipelineAckTimeout
 	}
 }
 
@@ -293,6 +405,21 @@ func (c *StorageNodeConfig) Validate() error {
 	}
 	if c.RPCTimeout <= 0 {
 		return fmt.Errorf("StorageNodeConfig: RPCTimeout must be > 0, got %v", c.RPCTimeout)
+	}
+	if c.HeartbeatInterval <= 0 {
+		return fmt.Errorf("StorageNodeConfig: HeartbeatInterval must be > 0, got %v", c.HeartbeatInterval)
+	}
+	if c.FullBlockReportInterval <= 0 {
+		return fmt.Errorf("StorageNodeConfig: FullBlockReportInterval must be > 0, got %v", c.FullBlockReportInterval)
+	}
+	if c.ShutdownTimeout <= 0 {
+		return fmt.Errorf("StorageNodeConfig: ShutdownTimeout must be > 0, got %v", c.ShutdownTimeout)
+	}
+	if c.PipelineWindow <= 0 {
+		return fmt.Errorf("StorageNodeConfig: PipelineWindow must be > 0, got %d", c.PipelineWindow)
+	}
+	if c.PipelineAckTimeout <= 0 {
+		return fmt.Errorf("StorageNodeConfig: PipelineAckTimeout must be > 0, got %v", c.PipelineAckTimeout)
 	}
 	return nil
 }
